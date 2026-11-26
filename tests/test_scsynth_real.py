@@ -103,7 +103,7 @@ def render_song(instrument: ScsynthInstrument, tmp_path: Path, song: Song, name:
     assert isinstance(resolved, ResolvedSound), resolved
     performance = perform(song.graph(), song.tracks[0])
     path = tmp_path / name
-    assert instrument.render(RenderRequest(resolved, performance, path), 120.0) is None
+    assert instrument.render(RenderRequest(resolved, performance, path)) is None
     audio = read_raw_audio(path, performance.samples)
     assert isinstance(audio, Audio), audio
     return audio
@@ -210,7 +210,7 @@ def test_real_fractional_pitch_sounds_at_its_frequency(
     assert strongest_frequency(instrument, tmp_path, 69.5) == pytest.approx(452.893, abs=1)
 
 
-def test_real_polyphony_renders_inside_the_timeout(
+def test_real_polyphony_renders_inside_the_limits(
     instrument: ScsynthInstrument, tmp_path: Path
 ) -> None:
     """64 overlapping voices, 128 events. The probe measures; only completion is asserted."""
@@ -227,7 +227,7 @@ def test_real_polyphony_renders_inside_the_timeout(
     performance = perform(song.graph(), song.tracks[0])
     path = tmp_path / "poly.npy"
     started = time.monotonic()
-    failure = instrument.render(RenderRequest(resolved, performance, path), 120.0)
+    failure = instrument.render(RenderRequest(resolved, performance, path))
     elapsed = time.monotonic() - started
     print(f"polyphony probe: 64 overlapping voices rendered in {elapsed:.2f} s")
     assert failure is None, failure
@@ -258,8 +258,8 @@ def test_real_controller_reaches_the_voice(tmp_path: Path, monkeypatch: pytest.M
         (NoteOn(0, 60, 100), Control(SAMPLE_RATE // 4, 1, 30), NoteOff(SAMPLE_RATE // 2, 60)),
     )
     plain_path, steered_path = tmp_path / "plain.npy", tmp_path / "steered.npy"
-    assert instrument.render(RenderRequest(resolved, plain, plain_path), 120.0) is None
-    assert instrument.render(RenderRequest(resolved, steered, steered_path), 120.0) is None
+    assert instrument.render(RenderRequest(resolved, plain, plain_path)) is None
+    assert instrument.render(RenderRequest(resolved, steered, steered_path)) is None
     plain_audio = read_raw_audio(plain_path, plain.samples)
     steered_audio = read_raw_audio(steered_path, steered.samples)
     assert isinstance(plain_audio, Audio)
@@ -290,7 +290,7 @@ def test_real_initial_controls_and_polyphonic_broadcast(tmp_path: Path) -> None:
     controlled = Performance(SAMPLE_RATE, (Control(0, 1, 0), *notes, Control(12000, 1, 60), *offs))
     paths = [tmp_path / "plain.npy", tmp_path / "controlled.npy"]
     for performance, path in zip((plain, controlled), paths, strict=True):
-        assert instrument.render(RenderRequest(resolved, performance, path), 120) is None
+        assert instrument.render(RenderRequest(resolved, performance, path)) is None
     first = read_raw_audio(paths[0], SAMPLE_RATE)
     second = read_raw_audio(paths[1], SAMPLE_RATE)
     assert isinstance(first, Audio)
@@ -323,7 +323,7 @@ def test_real_unknown_ugen_is_load_failed_not_silent_success(
     recipe = SoundRecipe(emit(replace(voice, ugens=(missing, *voice.ugens[1:]))), Json.of({}))
     sound = ResolvedSound(SoundRef(Identifier("sc")), "missing-ugen", recipe.payload)
     performance = Performance(SAMPLE_RATE, (NoteOn(0, 60, 100), NoteOff(24000, 60)))
-    result = instrument.render(RenderRequest(sound, performance, tmp_path / "bad.npy"), 120)
+    result = instrument.render(RenderRequest(sound, performance, tmp_path / "bad.npy"))
     assert isinstance(result, RenderFailure)
     assert result.status is RenderFailureStatus.LOAD_FAILED
     assert "PoserUnavailableUGen" in result.detail
@@ -386,7 +386,6 @@ def two_engine_song(plugin_instrument: str) -> Song:
 
 
 def render(composition: Composition, song: Song, song_id: str, *, force: bool) -> list[TrackResult]:
-    from poser.cli.common import RENDER_TIMEOUT_S
     from poser.core.rendering import render_song
 
     return render_song(
@@ -397,7 +396,6 @@ def render(composition: Composition, song: Song, song_id: str, *, force: bool) -
         composition.audio_files(),
         effects=composition.effects(),
         scratch=composition.context.scratch,
-        timeout_s=RENDER_TIMEOUT_S,
         force=force,
     )
 

@@ -6,12 +6,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
+from poser.core.audio import SAMPLE_RATE
+from poser.core.graph import BUFFER_SIZE
 from poser.core.jsonvalue import JsonValue
 from poser.core.names import Identifier
 from poser.core.ports import ConfigError
+from poser.core.watching import Watch
 
 INITIALIZATION_TIMEOUT_S = 30.0
+# An instrument renders in chunks of this many samples, and a cycle group reports its progress
+# this often: the whole blocks in one second, so a chunk boundary is always a block boundary.
+RENDER_CHUNK_SAMPLES = (SAMPLE_RATE // BUFFER_SIZE) * BUFFER_SIZE
 # How long a render waits, after restoring a sound and before playing, on each attempt the core
 # makes. A plugin can load a sound's samples in the background after its state is restored, and
 # notes played before they arrive stay silent. Pedalboard's own warm-up runs only when the plugin
@@ -23,6 +30,72 @@ SAVED_SOURCE = "saved"
 DEFAULT_FORMATS = ("fxp", "saved")
 OPTION_KEYS = frozenset({"path", "plugin_name", "sources", "formats"})
 EFFECT_OPTION_KEYS = frozenset({"path", "builtin", "parameters"})
+
+
+# The phases a worker reports, in the order they occur.
+LOAD = "load"
+RENDER = "render"
+PROCESS = "process"
+WRITE = "write"
+
+JobKind = Literal["instrument", "effect", "group"]
+
+
+@dataclass(frozen=True)
+class PedalboardLimits:
+    """How long a Pedalboard worker may go without progress in each phase, in seconds, before
+    `[render] patience` scales them. The defaults are judgments: a chunk is about one second of
+    audio, so they tolerate rendering 60 times slower than realtime, and loading leaves room for
+    Pedalboard's warm-up on a slow disk."""
+
+    # Process start, imports, and reading the job.
+    start_s: float = 60.0
+    # One plugin's load, state restore, no-MIDI block, and settle wait.
+    load_s: float = 180.0
+    # One instrument chunk, or one chunk's worth of a cycle group's blocks.
+    render_s: float = 60.0
+    # One effect call, which reports nothing: a fixed part, and a part per second of audio.
+    process_s: float = 120.0
+    process_s_per_audio_s: float = 60.0
+    # Writing the output files: a fixed part, and a part per second of audio.
+    write_s: float = 60.0
+    write_s_per_audio_s: float = 1.0
+    # What the overall cap allows a `render` phase per second of audio: twice the pace the
+    # `render` allowance tolerates, so the quiet limits fire first on a worker that keeps going.
+    total_render_s_per_audio_s: float = 120.0
+
+
+def render_chunks(samples: int) -> list[tuple[int, int]]:
+    """Split `[0, samples)` into consecutive `(start, end)` chunks of `RENDER_CHUNK_SAMPLES`; the
+    last holds the remainder."""
+    return [
+        (start, min(start + RENDER_CHUNK_SAMPLES, samples))
+        for start in range(0, samples, RENDER_CHUNK_SAMPLES)
+    ]
+
+
+def job_watch(limits: PedalboardLimits, kind: JobKind, audio_s: float, plugins: int) -> Watch:
+    """Return the watch for one worker job, before patience scales it.
+
+    `audio_s` is the request's length in seconds, and `plugins` the number of `load` markers the
+    job makes, one per plugin it loads. The total is the start, every load, the work, and the
+    write. The work is the `process` allowance for an effect. For a job with a `render` phase it
+    is `total_render_s_per_audio_s` per second of audio, and never less than every chunk taking
+    its whole `render` allowance, which matters only for audio shorter than about half a second.
+    """
+    write_s = limits.write_s + limits.write_s_per_audio_s * audio_s
+    if kind == "effect":
+        work_s = limits.process_s + limits.process_s_per_audio_s * audio_s
+        work = (PROCESS, work_s)
+    else:
+        chunks = len(render_chunks(round(audio_s * SAMPLE_RATE)))
+        work_s = max(limits.total_render_s_per_audio_s * audio_s, limits.render_s * chunks)
+        work = (RENDER, limits.render_s)
+    return Watch(
+        start_s=limits.start_s,
+        phases=((LOAD, limits.load_s), work, (WRITE, write_s)),
+        total_s=limits.start_s + limits.load_s * plugins + work_s + write_s,
+    )
 
 
 def _check_plugin_platform(owner: str, path: Path) -> None:

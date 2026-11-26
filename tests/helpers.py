@@ -15,11 +15,11 @@ import numpy as np
 import pytest
 from pedalboard.io import ReadableAudioFile
 
+from poser.adapters import isolation
 from poser.adapters.pedalboard import worker as pedalboard_worker
 from poser.adapters.pedalboard.formats import PRESET_FORMATS
 from poser.adapters.pedalboard.instrument import PedalboardInstrument
 from poser.adapters.pedalboard.state import decode_state
-from poser.cli.common import RENDER_TIMEOUT_S
 from poser.compose import Composition, InstrumentSpec, load
 from poser.core.analysis import analyze_song
 from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS, measure_peak_dbfs
@@ -114,7 +114,6 @@ def real_render(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) -
         composition.audio_files(),
         effects=composition.effects(),
         scratch=composition.context.scratch,
-        timeout_s=RENDER_TIMEOUT_S,
         force=False,
     )
 
@@ -216,7 +215,7 @@ def assert_sine_saw_pair(sine: HarmonicMetrics, saw: HarmonicMetrics) -> None:
     assert saw.h2_db > -15, f"harmonic class: expected saw H2 > -15 dB, got {saw.h2_db:.2f}"
 
 
-def render_without_restoring_state(job: JsonValue) -> JsonValue:
+def render_without_restoring_state(job: JsonValue, report: isolation.Report) -> JsonValue:
     """Child-only counterfactual: omit raw_state assignment, retaining the original render job.
 
     Import this target via inherited PYTHONPATH. Keeping nonempty state in render_job preserves
@@ -241,7 +240,7 @@ def render_without_restoring_state(job: JsonValue) -> JsonValue:
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(pedalboard_worker, "load", ignore_state)
-        result = pedalboard_worker.render_job(job)
+        result = pedalboard_worker.render_job(job, report)
     assert calls == 1, f"control load wrapper ran {calls} times, expected exactly once"
     return result
 

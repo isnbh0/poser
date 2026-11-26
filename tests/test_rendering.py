@@ -142,7 +142,6 @@ class Setup:
             self.audio_files,
             effects=self.effects,
             scratch=TempScratch(),
-            timeout_s=10.0,
             force=force,
             notify=self.progress.append,
         )
@@ -808,7 +807,6 @@ def test_render_order_is_topological_and_report_order_is_song_order(tmp_path: Pa
         instruments,
         audio_files,
         scratch=TempScratch(),
-        timeout_s=10.0,
         force=False,
     )
     report = analyze_song(
@@ -1472,8 +1470,8 @@ class NoGroupPassEffect:
     def resolve(self, recipe: str) -> ResolvedEffect | SoundFailure:
         return self._inner.resolve(recipe)
 
-    def render(self, request: EffectRenderRequest, timeout_s: float) -> RenderFailure | None:
-        return self._inner.render(request, timeout_s)
+    def render(self, request: EffectRenderRequest) -> RenderFailure | None:
+        return self._inner.render(request)
 
 
 def test_an_adapter_without_a_block_pass_refuses_the_group(tmp_path: Path) -> None:
@@ -1709,8 +1707,8 @@ class FailingGroupEffect(FakeEffect):
     """A fake effect whose block pass writes every output and then reports a crash."""
 
     @override
-    def render_group(self, request: GroupRenderRequest, timeout_s: float) -> RenderFailure | None:
-        super().render_group(request, timeout_s)
+    def render_group(self, request: GroupRenderRequest) -> RenderFailure | None:
+        super().render_group(request)
         return RenderFailure(RenderFailureStatus.CRASHED, "the group crashed")
 
 

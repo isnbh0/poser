@@ -6,6 +6,7 @@ build time — building reads nothing but its arguments, and a missing binary is
 `load_failed`, not a config error.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,12 +15,46 @@ from types import MappingProxyType
 from poser.core.jsonvalue import JsonValue
 from poser.core.names import Identifier
 from poser.core.ports import ConfigError
+from poser.core.watching import Watch
 
 # The source of the sounds this adapter's owner keeps, in `<sounds dir>/<instrument>/`.
 SAVED_SOURCE = "saved"
 # The source this package's own sounds ship under, from phase 2 on. Reserved now.
 BUILTIN_SOURCE = "builtin"
 OPTION_KEYS = frozenset({"scsynth", "sources"})
+# The one phase a render declares: the engine has opened its output file and is writing it.
+RENDER_PHASE = "render"
+
+
+@dataclass(frozen=True)
+class ScsynthLimits:
+    """How long one `scsynth` render may go without progress, in seconds at patience 1.
+
+    The engine writes its output file as it renders, so the file's growth is the progress.
+    """
+
+    # From spawn until the output file first has bytes: the engine started and opened it.
+    start_s: float = 120.0
+    # How much audio the output file must gain to count as one step of progress.
+    step_audio_s: float = 1.0
+    # From one step to the next, which also covers reading the score's first bundle and its
+    # synthdefs.
+    render_s: float = 60.0
+    # The whole run may take `start_s`, this much per second of audio, and `total_margin_s`.
+    total_per_audio_s: float = 120.0
+    total_margin_s: float = 60.0
+
+    def watch(self, audio_s: float) -> Watch:
+        """The limits of a render of `audio_s` seconds of audio.
+
+        The total is never tighter than every step taking its whole quiet allowance, so an
+        engine that keeps within `render_s` is stopped by that limit first. The two extra steps
+        cover the second the engine renders past the request and its exit.
+        """
+        steps = math.ceil(audio_s / self.step_audio_s) + 2
+        work_s = max(self.total_per_audio_s * audio_s, self.render_s * steps)
+        total_s = self.start_s + work_s + self.total_margin_s
+        return Watch(self.start_s, ((RENDER_PHASE, self.render_s),), total_s)
 
 
 @dataclass(frozen=True)

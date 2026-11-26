@@ -122,7 +122,6 @@ class Setup:
             self.audio_files,
             effects=self.effects,
             scratch=TempScratch(),
-            timeout_s=10.0,
             force=False,
         )
         assert all(isinstance(result, Rendered) for result in results)
@@ -739,7 +738,6 @@ def test_a_feedback_graph_analyzes_through_its_group_keys(tmp_path: Path) -> Non
         setup.audio_files,
         effects=setup.effects,
         scratch=TempScratch(),
-        timeout_s=10.0,
         force=False,
     )
     again = setup.analyze_complete(graph)

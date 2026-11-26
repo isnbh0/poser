@@ -23,7 +23,9 @@ from typing import NoReturn, cast
 import pytest
 from interpreter import start_python
 
+from poser.adapters import isolation
 from poser.adapters.isolation import (
+    Report,
     WorkerCrashedError,
     WorkerTimedOutError,
     check_platform,
@@ -31,6 +33,7 @@ from poser.adapters.isolation import (
 )
 from poser.core.jsonvalue import JsonValue
 from poser.core.ports import UnsupportedPlatformError
+from poser.core.watching import TimedOut, Watch
 
 WORKERS = """
 import ctypes
@@ -41,44 +44,44 @@ import time
 from pathlib import Path
 
 
-def echo(job):
+def echo(job, report):
     return {"done": True, "job": job}
 
 
-def done(job):
+def done(job, report):
     return {"done": True}
 
 
-def fail(job):
+def fail(job, report):
     raise RuntimeError("the target broke")
 
 
-def fail_in_text(job):
+def fail_in_text(job, report):
     raise RuntimeError("the target broke: caf\\u00e9 \\ud55c\\uae00")
 
 
-def sleep(job):
+def sleep(job, report):
     time.sleep(job["seconds"])
     return {"slept": job["seconds"]}
 
 
-def mark(job):
+def mark(job, report):
     Path(job["path"]).write_text("ran")
     return {"done": True}
 
 
-def where(job):
+def where(job, report):
     return {"cwd": os.getcwd()}
 
 
-def noisy(job):
+def noisy(job, report):
     print("not json {")
     sys.stdout.flush()
     os.write(1, b"more noise\\n")
     return {"done": True}
 
 
-def silent_exit(job):
+def silent_exit(job, report):
     sys.exit(3)
 
 
@@ -107,13 +110,13 @@ def start_grandchild(job):
         time.sleep(0.01)
 
 
-def spawn_and_sleep(job):
+def spawn_and_sleep(job, report):
     start_grandchild(job)
     time.sleep(job["seconds"])
     return {"slept": job["seconds"]}
 
 
-def spawn_and_hold_the_gil(job):
+def spawn_and_hold_the_gil(job, report):
     start_grandchild(job)
     # A PyDLL call keeps the GIL while it runs.
     if sys.platform == "win32":
@@ -123,22 +126,80 @@ def spawn_and_hold_the_gil(job):
     return {"slept": job["seconds"]}
 
 
-def spawn_and_return(job):
+def spawn_and_return(job, report):
     start_grandchild(job)
     return {"done": True}
 
 
-def spawn_and_fail(job):
+def spawn_and_fail(job, report):
     start_grandchild(job)
     raise RuntimeError("the target broke")
 
 
-def spawn_and_exit_without_a_result(job):
+def spawn_and_exit_without_a_result(job, report):
     start_grandchild(job)
     os._exit(0)
+
+
+def steps(job, report):
+    for step in range(job["steps"]):
+        time.sleep(job["seconds"])
+        report("work", step + 1, job["steps"])
+    return {"done": True}
+
+
+def steps_then_sleep(job, report):
+    report("load")
+    for step in range(job["steps"]):
+        report("work", step + 1, job["steps"])
+    time.sleep(60)
+
+
+def repeat_one_marker(job, report):
+    while True:
+        report("work", 1, 5)
+        time.sleep(0.02)
+
+
+def write_raw_progress(line):
+    # The progress file is the argument after the result file.
+    with open(sys.argv[5], "ab", buffering=0) as progress:
+        progress.write(line)
+
+
+def bad_marker(job, report):
+    if job["kind"] == "undeclared":
+        report("polish")
+    elif job["kind"] == "earlier phase":
+        report("work")
+        report("load")
+    elif job["kind"] == "smaller done":
+        report("work", 2, 5)
+        report("work", 1, 5)
+    elif job["kind"] == "not json":
+        write_raw_progress(b"not json {\\n")
+    elif job["kind"] == "not a marker":
+        write_raw_progress(b'{"phase": "work"}\\n')
+    time.sleep(job["seconds"])
+    return {"done": True}
+
+
+def half_a_marker(job, report):
+    report("work", 1, 5)
+    write_raw_progress(b'{"phase": "wor')
+    time.sleep(job["seconds"])
+    write_raw_progress(b'k", "done": 2, "total": 5}\\n')
+    return {"done": True}
 """
 
-Target = Callable[[JsonValue], JsonValue]
+Target = Callable[[JsonValue, Report], JsonValue]
+
+# A watch no test worker passes unless it hangs: the test then fails instead of waiting forever.
+PATIENT = Watch(start_s=30, phases=(("load", 30), ("work", 30)), total_s=120)
+
+
+def quiet(start_s: float = 30, work_s: float = 30, total_s: float = 120) -> Watch:
+    return Watch(start_s=start_s, phases=(("load", 30), ("work", work_s)), total_s=total_s)
 
 
 @pytest.fixture
@@ -159,13 +220,13 @@ def target(module: ModuleType, name: str) -> Target:
 
 def test_run_isolated_returns_the_result_of_the_job(workers: ModuleType) -> None:
     job: JsonValue = {"text": "é ✓", "numbers": [1, 2.5, None], "nested": {"ok": True}}
-    assert run_isolated(target(workers, "done"), {}, 30) == {"done": True}
-    assert run_isolated(target(workers, "echo"), job, 30) == {"done": True, "job": job}
+    assert run_isolated(target(workers, "done"), {}, PATIENT) == {"done": True}
+    assert run_isolated(target(workers, "echo"), job, PATIENT) == {"done": True, "job": job}
 
 
 def test_run_isolated_raises_the_target_s_exception_as_a_crash(workers: ModuleType) -> None:
     with pytest.raises(WorkerCrashedError, match=r"^exit code 1: .*the target broke$"):
-        run_isolated(target(workers, "fail"), {}, 30)
+        run_isolated(target(workers, "fail"), {}, PATIENT)
 
 
 @pytest.mark.parametrize("encoding", [None, "latin-1", "utf-8"])
@@ -177,27 +238,102 @@ def test_a_crash_s_message_reads_as_the_worker_wrote_it(
     else:
         monkeypatch.setenv("PYTHONIOENCODING", encoding)
     with pytest.raises(WorkerCrashedError, match=r"the target broke: café 한글$"):
-        run_isolated(target(workers, "fail_in_text"), {}, 30)
+        run_isolated(target(workers, "fail_in_text"), {}, PATIENT)
 
 
 def test_run_isolated_reports_an_exit_without_output(workers: ModuleType) -> None:
     with pytest.raises(WorkerCrashedError, match=r"^exit code 3: no error output$"):
-        run_isolated(target(workers, "silent_exit"), {}, 30)
+        run_isolated(target(workers, "silent_exit"), {}, PATIENT)
 
 
-def test_run_isolated_times_out(workers: ModuleType) -> None:
+def test_a_worker_that_reports_nothing_is_stopped_in_the_start_phase(workers: ModuleType) -> None:
     start = time.monotonic()
-    with pytest.raises(WorkerTimedOutError, match=r"^worker exceeded 1 seconds$"):
-        run_isolated(target(workers, "sleep"), {"seconds": 30}, 1)
+    with pytest.raises(
+        WorkerTimedOutError, match=r"^worker timed out: quiet limit in phase start$"
+    ) as raised:
+        run_isolated(target(workers, "sleep"), {"seconds": 30}, quiet(start_s=0.5))
+    assert raised.value.timed_out == TimedOut("quiet", "start", 0, None, 0.5)
     assert time.monotonic() - start < 20
 
 
-def test_run_isolated_without_a_timeout_waits(workers: ModuleType) -> None:
+def test_a_worker_that_keeps_reporting_outlives_its_quiet_allowance(workers: ModuleType) -> None:
+    """Each step is shorter than the quiet allowance, and the steps together are longer."""
+    job: JsonValue = {"steps": 8, "seconds": 0.2}
+    assert run_isolated(target(workers, "steps"), job, quiet(work_s=0.8)) == {"done": True}
+
+
+def test_a_worker_that_stops_reporting_is_stopped_where_its_last_marker_left_it(
+    workers: ModuleType,
+) -> None:
+    with pytest.raises(WorkerTimedOutError) as raised:
+        run_isolated(target(workers, "steps_then_sleep"), {"steps": 3}, quiet(work_s=0.5))
+    assert raised.value.timed_out == TimedOut("quiet", "work", 3, 3, 0.5)
+    assert str(raised.value) == "worker timed out: quiet limit in phase work"
+
+
+def test_a_worker_that_repeats_one_marker_is_stopped_by_the_quiet_limit(
+    workers: ModuleType,
+) -> None:
+    with pytest.raises(WorkerTimedOutError) as raised:
+        run_isolated(target(workers, "repeat_one_marker"), {}, quiet(work_s=0.5))
+    assert raised.value.timed_out == TimedOut("quiet", "work", 1, 5, 0.5)
+
+
+def test_a_worker_that_keeps_progressing_is_stopped_by_the_total_limit(
+    workers: ModuleType,
+) -> None:
+    job: JsonValue = {"steps": 1000, "seconds": 0.05}
+    with pytest.raises(
+        WorkerTimedOutError, match=r"^worker timed out: total limit in phase work$"
+    ) as raised:
+        run_isolated(target(workers, "steps"), job, quiet(total_s=4.0))
+    timed_out = raised.value.timed_out
+    assert (timed_out.limit, timed_out.total, timed_out.allowed_s) == ("total", 1000, 4.0)
+    assert 0 < timed_out.done < 1000
+
+
+@pytest.mark.parametrize(
+    ("kind", "problem"),
+    [
+        ("undeclared", "phase 'polish' is not declared"),
+        ("earlier phase", "phase 'load' comes before the current phase"),
+        ("smaller done", "done moved backwards in phase 'work': 2 to 1"),
+        ("not json", "b'not json {'"),
+        ("not a marker", """b'{"phase": "work"}'"""),
+    ],
+)
+@pytest.mark.parametrize("seconds", [30, 0], ids=["while running", "after exiting"])
+def test_a_malformed_marker_is_a_crash_whenever_it_is_read(
+    workers: ModuleType, monkeypatch: pytest.MonkeyPatch, kind: str, problem: str, seconds: int
+) -> None:
+    """A worker that keeps running is killed for the marker. One that exits at once, with a
+    result, is read to the end of its progress before its exit code or its result counts."""
+    if seconds == 0:
+        # One slice outlasts the worker, so only the read after its exit sees the marker.
+        monkeypatch.setattr(isolation, "WAIT_SLICE_S", 30.0)
+    start = time.monotonic()
+    with pytest.raises(WorkerCrashedError) as raised:
+        run_isolated(target(workers, "bad_marker"), {"kind": kind, "seconds": seconds}, PATIENT)
+    assert str(raised.value) == f"worker reported malformed progress: {problem}"
+    assert time.monotonic() - start < 20
+
+
+def test_half_a_marker_waits_for_its_newline(workers: ModuleType) -> None:
+    job: JsonValue = {"seconds": 0.5}
+    assert run_isolated(target(workers, "half_a_marker"), job, PATIENT) == {"done": True}
+
+
+def test_run_isolated_without_a_watch_waits(workers: ModuleType) -> None:
     assert run_isolated(target(workers, "sleep"), {"seconds": 1.5}, None) == {"slept": 1.5}
 
 
+def test_run_isolated_without_a_watch_reads_no_progress(workers: ModuleType) -> None:
+    job: JsonValue = {"kind": "undeclared", "seconds": 0}
+    assert run_isolated(target(workers, "bad_marker"), job, None) == {"done": True}
+
+
 def test_run_isolated_ignores_what_the_target_prints(workers: ModuleType) -> None:
-    assert run_isolated(target(workers, "noisy"), {}, 30) == {"done": True}
+    assert run_isolated(target(workers, "noisy"), {}, PATIENT) == {"done": True}
 
 
 def test_a_worker_runs_where_child_cwd_says(
@@ -207,15 +343,15 @@ def test_a_worker_runs_where_child_cwd_says(
     whose poser working directory is past CreateProcess's limit starts in the directory that
     holds its job; every other worker inherits poser's working directory."""
     monkeypatch.setattr("poser.adapters.isolation.child_cwd", lambda fallback: str(tmp_path))
-    assert run_isolated(target(workers, "where"), {}, 30) == {"cwd": str(tmp_path)}
+    assert run_isolated(target(workers, "where"), {}, PATIENT) == {"cwd": str(tmp_path)}
 
 
 class Holder:
-    def method(self, job: JsonValue) -> JsonValue:
+    def method(self, job: JsonValue, report: Report) -> JsonValue:
         return job
 
 
-def from_main(job: JsonValue) -> JsonValue:
+def from_main(job: JsonValue, report: Report) -> JsonValue:
     return job
 
 
@@ -226,14 +362,14 @@ def refuse_processes(*args: object, **kwargs: object) -> NoReturn:
 def test_run_isolated_refuses_targets_a_child_cannot_import(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def nested(job: JsonValue) -> JsonValue:
+    def nested(job: JsonValue, report: Report) -> JsonValue:
         return job
 
     monkeypatch.setattr(subprocess, "Popen", refuse_processes)
     monkeypatch.setattr(from_main, "__module__", "__main__")
-    for refused in (lambda job: job, nested, Holder().method, from_main):
+    for refused in (lambda job, report: job, nested, Holder().method, from_main):
         with pytest.raises(ValueError, match="a child process cannot import"):
-            run_isolated(refused, {}, 30)
+            run_isolated(refused, {}, PATIENT)
 
 
 def test_the_child_ignores_modules_in_the_working_directory(
@@ -243,7 +379,7 @@ def test_the_child_ignores_modules_in_the_working_directory(
         "raise SystemExit('the planted json.py ran')\n", encoding="utf-8", newline="\n"
     )
     assert Path.cwd() == tmp_path
-    assert run_isolated(target(workers, "done"), {}, 30) == {"done": True}
+    assert run_isolated(target(workers, "done"), {}, PATIENT) == {"done": True}
 
 
 def read_pids(pid_file: Path) -> tuple[int, int]:
@@ -318,11 +454,11 @@ def assert_left_nothing(pid_file: Path, temp: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "timeout_s", "error"),
+    ("name", "watch", "error"),
     [
-        ("spawn_and_sleep", 5, WorkerTimedOutError),
-        ("spawn_and_fail", 30, WorkerCrashedError),
-        ("spawn_and_exit_without_a_result", 30, WorkerCrashedError),
+        ("spawn_and_sleep", quiet(start_s=5), WorkerTimedOutError),
+        ("spawn_and_fail", PATIENT, WorkerCrashedError),
+        ("spawn_and_exit_without_a_result", PATIENT, WorkerCrashedError),
     ],
 )
 def test_a_worker_that_does_not_return_takes_its_processes_and_files_with_it(
@@ -330,13 +466,13 @@ def test_a_worker_that_does_not_return_takes_its_processes_and_files_with_it(
     tmp_path: Path,
     temp: Path,
     name: str,
-    timeout_s: float,
+    watch: Watch,
     error: type[Exception],
 ) -> None:
     pid_file = tmp_path / "pids"
     job: JsonValue = {"pid_file": str(pid_file), "seconds": 60}
     with pytest.raises(error):
-        run_isolated(target(workers, name), job, timeout_s)
+        run_isolated(target(workers, name), job, watch)
     assert_left_nothing(pid_file, temp)
 
 
@@ -356,7 +492,7 @@ def test_an_interrupt_while_waiting_takes_the_worker_s_processes_and_files_with_
     try:
         job: JsonValue = {"pid_file": str(pid_file), "seconds": 60}
         with pytest.raises(KeyboardInterrupt):
-            run_isolated(target(workers, "spawn_and_sleep"), job, 30)
+            run_isolated(target(workers, "spawn_and_sleep"), job, PATIENT)
         (interrupted_at,) = interrupted
         assert time.monotonic() - interrupted_at < 10
     finally:
@@ -369,7 +505,7 @@ def test_a_normal_exit_leaves_the_processes_the_worker_started(
 ) -> None:
     pid_file = tmp_path / "pids"
     job: JsonValue = {"pid_file": str(pid_file), "seconds": 0}
-    assert run_isolated(target(workers, "spawn_and_return"), job, 30) == {"done": True}
+    assert run_isolated(target(workers, "spawn_and_return"), job, PATIENT) == {"done": True}
     _, grandchild = read_pids(pid_file)
     time.sleep(0.5)
     assert exists(grandchild)
@@ -416,7 +552,7 @@ def test_a_worker_the_job_cannot_hold_is_killed_before_it_runs(
     monkeypatch.setattr(isolation_windows.WorkerJob, "start", refuse)
     marker = tmp_path / "ran"
     with pytest.raises(OSError, match="the job refused the worker"):
-        run_isolated(target(workers, "mark"), {"path": str(marker)}, 30)
+        run_isolated(target(workers, "mark"), {"path": str(marker)}, PATIENT)
     (pid,) = started
     wait_until_gone(pid)
     assert not marker.exists()
@@ -455,7 +591,7 @@ def test_a_job_directory_that_cannot_be_removed_keeps_the_result(
 
     monkeypatch.setattr(shutil, "rmtree", held)
 
-    assert run_isolated(target(workers, "done"), {}, 30) == {"done": True}
+    assert run_isolated(target(workers, "done"), {}, PATIENT) == {"done": True}
     assert len(left) == 1
     assert left[0].is_dir()
     assert str(left[0]) in capsys.readouterr().err

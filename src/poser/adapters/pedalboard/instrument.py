@@ -12,6 +12,7 @@ import xml.parsers.expat
 from collections.abc import Mapping
 from importlib import metadata, resources
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
 from poser.adapters.filesystem import FileSystem, native
@@ -23,12 +24,18 @@ from poser.adapters.isolation import (
 )
 from poser.adapters.loading import load_object
 from poser.adapters.pedalboard.config import (
+    LOAD,
     LOAD_SETTLE_S,
+    PROCESS,
+    RENDER,
     SAVED_SOURCE,
+    WRITE,
     EffectConfig,
     PedalboardConfig,
+    PedalboardLimits,
     effect_from_options,
     from_options,
+    job_watch,
 )
 from poser.adapters.pedalboard.formats import (
     PRESET_FORMATS,
@@ -58,7 +65,7 @@ from poser.adapters.pedalboard.worker import (
     render_group_job,
     render_job,
 )
-from poser.core.audio import write_raw_audio
+from poser.core.audio import SAMPLE_RATE, write_raw_audio
 from poser.core.jsonvalue import Json, JsonValue, digest, json_object
 from poser.core.names import Identifier, Suffix
 from poser.core.performance import PitchSupport, performance_to_data
@@ -82,9 +89,34 @@ from poser.core.ports import (
 )
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
+from poser.core.watching import START, timed_out_detail
 
 LOCK_NAME = ".lock"  # Hidden, so scans skip it.
 MALFORMED_RESULT = "worker wrote a malformed result"
+# What a worker was doing in each phase, as a timeout's detail says it.
+PHASE_WORK: Mapping[str, str] = MappingProxyType(
+    {
+        START: "starting the worker",
+        LOAD: "loading the plugin",
+        RENDER: "rendering",
+        PROCESS: "running the effect",
+        WRITE: "writing the audio",
+    }
+)
+
+
+def _timed_out(error: WorkerTimedOutError, patience: float) -> RenderFailure:
+    """Word a timed-out worker's failure: the phase it was in, and how far it had got."""
+    timed_out = error.timed_out
+    progress: str | None = None
+    if timed_out.total is not None:
+        if timed_out.phase == LOAD:
+            progress = f"{timed_out.done} of {timed_out.total} plugins"
+        elif timed_out.phase == RENDER:
+            done_s, total_s = timed_out.done / SAMPLE_RATE, timed_out.total / SAMPLE_RATE
+            progress = f"{done_s:.1f} of {total_s:.1f} s of audio"
+    detail = timed_out_detail(timed_out, PHASE_WORK[timed_out.phase], progress, patience)
+    return RenderFailure(RenderFailureStatus.TIMED_OUT, detail)
 
 
 def _effect_result(result: JsonValue) -> RenderFailure | None:
@@ -146,7 +178,8 @@ class PedalboardInstrument:
 
     Building one reads nothing and starts nothing. The first `sounds` or `resolve` scans the
     sources, and the instrument keeps that scan for its lifetime, except that `store` rescans the
-    saved source.
+    saved source. A render stops a worker that makes no progress within `limits`, each
+    multiplied by `patience`.
     """
 
     def __init__(
@@ -155,6 +188,8 @@ class PedalboardInstrument:
         sounds_dir: Path,
         formats: Mapping[Suffix, PresetFormat],
         fs: FileSystem,
+        limits: PedalboardLimits,
+        patience: float,
     ) -> None:
         if not formats:
             raise ValueError(f"instrument {config.name!r} needs at least one preset format")
@@ -165,6 +200,8 @@ class PedalboardInstrument:
         self._sounds_dir = sounds_dir
         self._formats = dict(formats)
         self._fs = fs
+        self._limits = limits
+        self._patience = patience
         self._lock = threading.Lock()
         self._configured: SourceScan | None = None
         self._saved: SourceScan | None = None
@@ -177,7 +214,9 @@ class PedalboardInstrument:
     @property
     def adapter_version(self) -> str:
         # 4: process restored state before authored MIDI; stems from 3 may miss the first note.
-        return "4"
+        # 5: render in chunks, so every message lands on its exact sample; stems from 4 longer
+        # than 128 seconds may place a message a sample off.
+        return "5"
 
     @property
     def pitches(self) -> PitchSupport:
@@ -264,15 +303,17 @@ class PedalboardInstrument:
             "state": state,
         }
 
-    def render(self, request: RenderRequest, timeout_s: float) -> RenderFailure | None:
+    def render(self, request: RenderRequest) -> RenderFailure | None:
         job = self._job(payload_state(request.sound.payload))
         job["performance"] = performance_to_data(request.performance)
         job["audio_path"] = str(request.audio_path)
         job["settle_s"] = LOAD_SETTLE_S[min(request.attempt, len(LOAD_SETTLE_S)) - 1]
+        audio_s = request.performance.samples / SAMPLE_RATE
+        watch = job_watch(self._limits, "instrument", audio_s, 1).scaled(self._patience)
         try:
-            result = run_isolated(render_job, job, timeout_s)
+            result = run_isolated(render_job, job, watch)
         except WorkerTimedOutError as error:
-            return RenderFailure(RenderFailureStatus.TIMED_OUT, str(error))
+            return _timed_out(error, self._patience)
         except WorkerCrashedError as error:
             return RenderFailure(RenderFailureStatus.CRASHED, str(error))
         match result:
@@ -289,7 +330,7 @@ class PedalboardInstrument:
         job["performance"] = performance_to_data(request.preview)
         job["preview_path"] = str(request.preview_path)
         try:
-            # No timeout, because the owner decides when to close the window.
+            # No watch, because the owner decides when to close the window.
             result = run_isolated(capture_job, job, None)
         except (WorkerTimedOutError, WorkerCrashedError) as error:
             return CaptureFailure(str(error))
@@ -354,12 +395,17 @@ class PedalboardEffect:
     through the effect worker verb.
 
     Building one reads nothing and starts nothing. `resolve` reads the plugin bundle's version
-    for a path recipe; a builtin's recipe is fixed at build time.
+    for a path recipe; a builtin's recipe is fixed at build time. A render stops a worker that
+    makes no progress within `limits`, each multiplied by `patience`.
     """
 
-    def __init__(self, config: EffectConfig, scratch: Scratch) -> None:
+    def __init__(
+        self, config: EffectConfig, scratch: Scratch, limits: PedalboardLimits, patience: float
+    ) -> None:
         self._config = config
         self._scratch = scratch
+        self._limits = limits
+        self._patience = patience
         self._plugin_version: tuple[str | None] | None = None
 
     @property
@@ -404,7 +450,7 @@ class PedalboardEffect:
         )
         return ResolvedEffect(recipe, identity, payload)
 
-    def render(self, request: EffectRenderRequest, timeout_s: float) -> RenderFailure | None:
+    def render(self, request: EffectRenderRequest) -> RenderFailure | None:
         fields = json_object(request.recipe.payload.value())
         if fields is None or set(fields) != {"path", "builtin", "parameters"}:
             raise ValueError(f"not a Pedalboard effect payload: {request.recipe.payload.text}")
@@ -426,6 +472,8 @@ class PedalboardEffect:
             "control_path": None,
             "output_path": str(request.audio_path),
         }
+        audio_s = request.audio.frames / SAMPLE_RATE
+        watch = job_watch(self._limits, "effect", audio_s, 1).scaled(self._patience)
         try:
             # The input crosses as a file, so plugin-sized audio never crosses as JSON.
             with self._scratch.directory() as directory:
@@ -436,14 +484,14 @@ class PedalboardEffect:
                     control_path = Path(directory) / "control.npy"
                     write_raw_audio(control_path, request.control.samples)
                     job["control_path"] = str(control_path)
-                result = run_isolated(render_effect, job, timeout_s)
+                result = run_isolated(render_effect, job, watch)
         except WorkerTimedOutError as error:
-            return RenderFailure(RenderFailureStatus.TIMED_OUT, str(error))
+            return _timed_out(error, self._patience)
         except WorkerCrashedError as error:
             return RenderFailure(RenderFailureStatus.CRASHED, str(error))
         return _effect_result(result)
 
-    def render_group(self, request: GroupRenderRequest, timeout_s: float) -> RenderFailure | None:
+    def render_group(self, request: GroupRenderRequest) -> RenderFailure | None:
         """Render a cycle group: one worker job loads every recipe once and steps the whole group
         through fixed blocks, so the loop's feedback never leaves the job.
 
@@ -492,6 +540,9 @@ class PedalboardEffect:
                 [wire.from_name, wire.to_name, wire.kind, wire.gain_db] for wire in request.wires
             ],
         }
+        # The worker reports one load per member, whether or not the member loads a plugin.
+        audio_s = request.frames / SAMPLE_RATE
+        watch = job_watch(self._limits, "group", audio_s, len(members)).scaled(self._patience)
         try:
             # Every member's input crosses as a file, so plugin-sized audio never crosses as JSON.
             with self._scratch.directory() as directory:
@@ -505,9 +556,9 @@ class PedalboardEffect:
                         control_path = Path(directory) / f"{member.name}.control.npy"
                         write_raw_audio(control_path, member.control.samples)
                         slot["control_path"] = str(control_path)
-                result = run_isolated(render_group_job, job, timeout_s)
+                result = run_isolated(render_group_job, job, watch)
         except WorkerTimedOutError as error:
-            return RenderFailure(RenderFailureStatus.TIMED_OUT, str(error))
+            return _timed_out(error, self._patience)
         except WorkerCrashedError as error:
             return RenderFailure(RenderFailureStatus.CRASHED, str(error))
         return _effect_result(result)
@@ -557,7 +608,9 @@ def create(
         if fmt.suffix in formats:
             raise ConfigError(f"{owner}: two preset formats read {fmt.suffix!r} files")
         formats[fmt.suffix] = fmt
-    return PedalboardInstrument(config, context.sounds_dir, formats, fs)
+    return PedalboardInstrument(
+        config, context.sounds_dir, formats, fs, PedalboardLimits(), context.patience
+    )
 
 
 def create_effect(
@@ -569,4 +622,4 @@ def create_effect(
     """
     check_platform()
     config = effect_from_options(name, options, context.root)
-    return PedalboardEffect(config, context.scratch)
+    return PedalboardEffect(config, context.scratch, PedalboardLimits(), context.patience)

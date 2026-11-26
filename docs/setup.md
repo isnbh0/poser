@@ -217,6 +217,15 @@ Correct the installation or `poser.toml`, run `uv run update-guide` if its input
 rerun `uv run check-instruments` before rendering and analyzing. Never reinitialize or delete files
 to repair a studio that initialized successfully.
 
+A render is `timed_out` when it makes no progress within its limits or runs past its overall
+limit, and the diagnostic says where it stopped. If the plugin is not hung and the computer is
+slow, raise `patience` in `poser.toml`, which multiplies every limit. The default is 1.
+
+```toml
+[render]
+patience = 3
+```
+
 ## Export contract
 
 `export-song` holds one lock across render, analysis, and publication. It takes the same

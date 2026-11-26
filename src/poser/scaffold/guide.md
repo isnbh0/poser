@@ -180,7 +180,10 @@ skipped because an upstream node did not render. A track whose sound begins more
 its first note is rendered again, up to three times in all, and `render-song` and `export-song`
 print a line for each retry. A track that starts at the same moment in all three renders is kept, as
 starting late by design; `late_start` means every attempt started late, not all by the same amount,
-so the track left no stem.
+so the track left no stem. `timed_out` means the render made no progress within its limits, or ran
+past its overall limit; the detail says where the render stopped. A hung plugin times
+out on any machine. On a slow machine, `[render] patience` in `poser.toml` multiplies every limit:
+`patience = 3` allows three times as long.
 
 Defects fail the analysis: `silent`, for a node or the mix; `clipping`, for mix samples beyond
 full scale; and `headroom`, for a mix peak above -1 dBFS.
@@ -331,7 +334,9 @@ pins them.
 - `uv run list-sounds`: every sound a song can name, with a description.
 - `uv run check-instruments`: checks that each instrument loads and plays notes. An instrument
   that plays is `pass`, `silent`, or `missing_notes`; one that fails is `load_failed`, `crashed`,
-  `timed_out`, or `non_finite`. Its repeatability and clipping results are informational.
+  `timed_out`, or `non_finite`. `timed_out` means a render made no progress within its limits,
+  which `[render] patience` in `poser.toml` multiplies on a slow machine. Its repeatability and
+  clipping results are informational.
 - `uv run update-guide`: rewrite `POSER.md` after `poser.toml` changes; `--check` compares it.
   To upgrade poser, follow https://github.com/isnbh0/poser/blob/main/docs/upgrading.md.
 - `uv run save-sound`: do not run it. It opens an instrument's window and waits for a person to

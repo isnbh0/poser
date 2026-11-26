@@ -12,7 +12,6 @@ from poser.cli.common import (
     EXIT_BAD_CONFIG,
     EXIT_SOME_FAILED,
     EXIT_SONG_BUSY,
-    RENDER_TIMEOUT_S,
     align_rows,
     command,
     fail,
@@ -117,7 +116,6 @@ def main(argv: list[str] | None = None) -> int:
             audio_files,
             effects=effects,
             scratch=composition.context.scratch,
-            timeout_s=RENDER_TIMEOUT_S,
             force=args.force,
             notify=progress(PROG),
         )

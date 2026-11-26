@@ -41,6 +41,7 @@ from poser.compose import (
     parse_config,
     read_config,
 )
+from poser.compose import adapter_context as compose_adapter_context
 from poser.core.names import Identifier
 from poser.core.ports import AdapterContext, ConfigError, UnsupportedPlatformError
 
@@ -98,7 +99,7 @@ class PitchlessInstrument:
     def resolve(self, ref):
         raise AssertionError("never resolved")
 
-    def render(self, request, timeout_s):
+    def render(self, request):
         raise AssertionError("never rendered")
 
 
@@ -125,13 +126,18 @@ class MetaEffect:
 
         return ResolvedEffect(recipe, "fake effect", Json.of({}))
 
-    def render(self, request, timeout_s):
+    def render(self, request):
         return None
 
 
 def effect(name, options, context):
     SEEN.append(("effect", (name, options, context)))
     return MetaEffect(name, options.get("adapter_id"), options.get("adapter_version"))
+
+
+def usable_effect(name, options, context):
+    SEEN.append(("effect", (name, options, context)))
+    return MetaEffect(name, Identifier("fake"), "1")
 
 
 class Framework:
@@ -397,6 +403,14 @@ CONFIG_ERRORS = {
         "effects.drive.adapter",
         "'loudness' is not a built-in ('pedalboard') or an import path",
     ),
+    "render-not-a-table": ("render = 3\n" + SERUM, "render", "must be a table"),
+    "render-unknown-key": (SERUM + "[render]\ntimeout = 3\n", "render.timeout", "unknown key"),
+    "patience-a-string": (SERUM + '[render]\npatience = "3"\n', "render.patience", "finite number"),
+    "patience-a-boolean": (SERUM + "[render]\npatience = true\n", "render.patience", "got True"),
+    "patience-zero": (SERUM + "[render]\npatience = 0\n", "render.patience", "above zero"),
+    "patience-negative": (SERUM + "[render]\npatience = -2.5\n", "render.patience", "above zero"),
+    "patience-nan": (SERUM + "[render]\npatience = nan\n", "render.patience", "finite number"),
+    "patience-inf": (SERUM + "[render]\npatience = inf\n", "render.patience", "finite number"),
     "effect-option-not-json": (
         SERUM + '[effects.drive]\nadapter = "pedalboard"\nbuiltin = "Gain"\nwhen = 1979-05-27\n',
         "effects.drive.when",
@@ -527,6 +541,79 @@ def test_composition_refuses_audio_units_before_worker_start(
 def context_seen(module: ModuleType) -> AdapterContext:
     ((_, (_, _, context)),) = [call for call in module.SEEN if call[0] == "instrument"]
     return context
+
+
+PATIENCE_CONFIG = '[instruments.x]\nadapter = "{module}:instrument"\n'
+
+
+@pytest.mark.parametrize(
+    ("table", "patience"),
+    [
+        ("", 1.0),
+        ("[render]\n", 1.0),
+        ("[render]\npatience = 3\n", 3.0),
+        ("[render]\npatience = 0.5\n", 0.5),
+        ("[render]\npatience = 2.25\n", 2.25),
+    ],
+)
+def test_render_patience_reaches_the_context_a_factory_receives_through_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: str, patience: float
+) -> None:
+    module = adapters_module(tmp_path, monkeypatch)
+    composition = compose(tmp_path, PATIENCE_CONFIG + table, module.__name__)
+
+    assert composition.config.patience == patience
+    assert type(composition.config.patience) is float
+    assert composition.context.patience == patience
+    composition.instruments()
+    seen = context_seen(module)
+    assert seen.patience == patience
+    assert type(seen.patience) is float
+    assert seen == adapter_context(
+        tmp_path, tmp_path / "sounds", tmp_path / "renders", patience=patience
+    )
+
+
+def test_render_patience_reaches_every_kind_of_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = adapters_module(tmp_path, monkeypatch)
+    text = (
+        PATIENCE_CONFIG
+        + '[effects.drive]\nadapter = "{module}:usable_effect"\n'
+        + '[adapters]\nframeworks = ["{module}:framework"]\n'
+        + 'vocabularies = ["{module}:vocabulary"]\n'
+        + "[render]\npatience = 4\n"
+    )
+    composition = compose(tmp_path, text, module.__name__)
+
+    composition.instruments()
+    composition.effects()
+    composition.frameworks()
+    composition.vocabularies()
+
+    kinds = {factory for factory, _ in module.SEEN}
+    assert kinds == {"instrument", "effect", "framework", "vocabulary"}
+    assert [args[-1].patience for _, args in module.SEEN] == [4.0] * len(module.SEEN)
+
+
+def test_a_composition_built_from_a_command_s_own_context_carries_the_config_s_patience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `export-song` and `init-workspace` parse the config and build the context themselves.
+    module = adapters_module(tmp_path, monkeypatch)
+    text = (PATIENCE_CONFIG + "[render]\npatience = 3\n").format(module=module.__name__)
+    config = parse_config(text, tmp_path / "poser.toml")
+    context = compose_adapter_context(tmp_path, tmp_path / "sounds", tmp_path / "renders")
+    assert context.patience == 1.0
+
+    composition = Composition(config, context)
+    composition.instruments()
+
+    assert composition.context.patience == 3.0
+    assert composition.context.scratch is context.scratch
+    assert context_seen(module).patience == 3.0
+    assert type(context_seen(module).patience) is float
 
 
 def test_the_context_carries_the_command_s_directories(

@@ -172,8 +172,7 @@ class FakeInstrument:
             return sound.sound_failure
         return ResolvedSound(ref, sound.identity, Json.of({"sound": ref.name}))
 
-    def render(self, request: RenderRequest, timeout_s: float) -> RenderFailure | None:
-        assert timeout_s > 0
+    def render(self, request: RenderRequest) -> RenderFailure | None:
         self.renders.append(request)
         data = json_object(request.sound.payload.value())
         assert data is not None
@@ -261,8 +260,8 @@ class PlainInstrument:
     def resolve(self, ref: SoundRef) -> ResolvedSound | SoundFailure:
         return self._inner.resolve(ref)
 
-    def render(self, request: RenderRequest, timeout_s: float) -> RenderFailure | None:
-        return self._inner.render(request, timeout_s)
+    def render(self, request: RenderRequest) -> RenderFailure | None:
+        return self._inner.render(request)
 
 
 # Effects
@@ -309,8 +308,7 @@ class FakeEffect:
             )
         return ResolvedEffect(recipe, self._identity, Json.of({"amount": self._amount}))
 
-    def render(self, request: EffectRenderRequest, timeout_s: float) -> RenderFailure | None:
-        assert timeout_s > 0
+    def render(self, request: EffectRenderRequest) -> RenderFailure | None:
         self.renders.append(request)
         if request.control is not None and not self._sidechain:
             return RenderFailure(
@@ -336,7 +334,7 @@ class FakeEffect:
             write_raw_audio(request.audio_path, samples.astype(np.float32)[:, :frames])
         return None
 
-    def render_group(self, request: GroupRenderRequest, timeout_s: float) -> RenderFailure | None:
+    def render_group(self, request: GroupRenderRequest) -> RenderFailure | None:
         """Run the block pass in-process, as the Pedalboard worker does: every recipe applies to
         each fixed block, the buffers stay here, and the visited block sizes are recorded.
 
@@ -344,7 +342,6 @@ class FakeEffect:
         control edge pulls its block down by the block's own peak, the block-wise shape of the
         single-node law.
         """
-        assert timeout_s > 0
         self.group_renders.append(request)
         blocks = [
             min(BUFFER_SIZE, request.frames - start)
@@ -720,7 +717,12 @@ class TempScratch:
 
 
 def adapter_context(
-    root: Path, sounds_dir: Path, renders_dir: Path, scratch: TempScratch | None = None
+    root: Path,
+    sounds_dir: Path,
+    renders_dir: Path,
+    scratch: TempScratch | None = None,
+    *,
+    patience: float = 1.0,
 ) -> AdapterContext:
     """An `AdapterContext` for tests, with a `TempScratch` unless `scratch` is given."""
-    return AdapterContext(root, sounds_dir, renders_dir, scratch or TempScratch())
+    return AdapterContext(root, sounds_dir, renders_dir, scratch or TempScratch(), patience)

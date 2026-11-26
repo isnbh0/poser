@@ -7,13 +7,15 @@ decoded here field by field, so the events a performance maps to are pinned exac
 
 import ast
 import hashlib
+import math
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -21,7 +23,15 @@ from contracts import check_instrument_contract
 from distlib.scripts import ScriptMaker, enquote_executable
 from fakes import TempScratch, adapter_context
 from interpreter import BASE_PYTHON
-from poser_scsynth.instrument import ENGINE_PATH_LIMIT, ScsynthInstrument, create, scratch
+from poser_scsynth.config import ScsynthLimits, from_options
+from poser_scsynth.instrument import (
+    ENGINE_PATH_LIMIT,
+    OUTPUT_BYTES_PER_S,
+    ScsynthInstrument,
+    create,
+    scratch,
+    timed_out_failure,
+)
 from poser_scsynth.scores import build_score, hz
 
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio, read_raw_audio
@@ -35,6 +45,7 @@ from poser.core.ports import (
 )
 from poser.core.sounds import SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
+from poser.core.watching import START, TimedOut, Watch, timed_out_detail
 
 if TYPE_CHECKING:
     from poser.core.jsonvalue import JsonValue
@@ -80,14 +91,22 @@ def make_instrument(
     scsynth: Path | None,
     sources: dict[str, Path] | None = None,
     scratch_port: TempScratch | None = None,
+    limits: ScsynthLimits | None = None,
+    patience: float = 1.0,
 ) -> ScsynthInstrument:
+    """Build the instrument through its factory, or directly when a test names its limits."""
     options: dict[str, JsonValue] = {}
     if scsynth is not None:
         options["scsynth"] = str(scsynth)
     if sources:
         options["sources"] = {name: str(path) for name, path in sources.items()}
     context = adapter_context(tmp_path, tmp_path / "sounds", tmp_path / "renders", scratch_port)
-    return create(Identifier("sc"), options, context)
+    if limits is None:
+        return create(Identifier("sc"), options, replace(context, patience=patience))
+    config = from_options("sc", options, context.root)
+    return ScsynthInstrument(
+        config, context.sounds_dir, context.renders_dir, context.scratch, limits, patience
+    )
 
 
 @pytest.fixture
@@ -106,20 +125,18 @@ def resolve(instrument: ScsynthInstrument) -> ResolvedSound:
     return resolved
 
 
-def render_failure(
-    instrument: ScsynthInstrument, tmp_path: Path, timeout_s: float = 120.0
-) -> object:
+def render_failure(instrument: ScsynthInstrument, tmp_path: Path) -> object:
     """Render one two-note song on the demo sound and return the failure, if any."""
     resolved = resolve(instrument)
     performance = performance_of(NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 4, 60))
-    return instrument.render(RenderRequest(resolved, performance, tmp_path / "stem.npy"), timeout_s)
+    return instrument.render(RenderRequest(resolved, performance, tmp_path / "stem.npy"))
 
 
 def render_ok(instrument: ScsynthInstrument, tmp_path: Path, path: str = "stem.npy") -> Audio:
     """Render the two-note song and return the exact stem."""
     resolved = resolve(instrument)
     performance = performance_of(NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 4, 60))
-    assert instrument.render(RenderRequest(resolved, performance, tmp_path / path), 120.0) is None
+    assert instrument.render(RenderRequest(resolved, performance, tmp_path / path)) is None
     audio = read_raw_audio(tmp_path / path, performance.samples)
     assert isinstance(audio, Audio)
     return audio
@@ -130,7 +147,7 @@ def render_ok(instrument: ScsynthInstrument, tmp_path: Path, path: str = "stem.n
 
 def test_instrument_contract(instrument: ScsynthInstrument, tmp_path: Path) -> None:
     check_instrument_contract(
-        instrument, SoundRef(Identifier("sc"), f"demo/{SYNTH_NAME}"), tmp_path, timeout_s=120.0
+        instrument, SoundRef(Identifier("sc"), f"demo/{SYNTH_NAME}"), tmp_path
     )
 
 
@@ -415,19 +432,181 @@ def test_crashed_names_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert "stub was told to die this way" in failure.detail
 
 
-def test_timed_out_reaps_the_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+# Render limits through the stub. The stub renders one second of audio past a one-second song.
+
+STUB_AUDIO_BYTES = 2 * OUTPUT_BYTES_PER_S + 64 * 4 * NUM_CHANNELS
+STUB_HEADER_BYTES = 44
+
+
+def test_default_limits() -> None:
+    assert ScsynthLimits().watch(3.0) == Watch(120.0, (("render", 60.0),), 120.0 + 360.0 + 60.0)
+
+
+def test_an_engine_that_never_writes_is_stopped_while_starting_and_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     woke = tmp_path / "woke"
     monkeypatch.setenv("SCSTUB_SLEEP", "4")
     monkeypatch.setenv("SCSTUB_WOKE", str(woke))
-    instrument = make_instrument(tmp_path, make_stub(tmp_path), {"demo": make_source(tmp_path)})
+    instrument = make_instrument(
+        tmp_path,
+        make_stub(tmp_path),
+        {"demo": make_source(tmp_path)},
+        limits=ScsynthLimits(start_s=1.0),
+        patience=0.5,
+    )
     started = time.monotonic()
-    failure = render_failure(instrument, tmp_path, timeout_s=0.5)
+    failure = render_failure(instrument, tmp_path)
     elapsed = time.monotonic() - started
     assert isinstance(failure, RenderFailure)
     assert failure.status is RenderFailureStatus.TIMED_OUT
+    assert failure.detail == timed_out_detail(
+        TimedOut("quiet", START, 0, None, 0.5), "starting scsynth", None, 0.5
+    )
     assert elapsed < 3.0, "render returned before the stub's sleep ended: the child was killed"
     # Past the moment the stub would wake, it has written nothing: it died with the kill.
     time.sleep(max(0.0, started + 5.5 - time.monotonic()))
+    assert not woke.exists()
+
+
+def test_the_factory_scales_the_default_limits_by_the_context_s_patience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCSTUB_SLEEP", "4")
+    instrument = make_instrument(
+        tmp_path, make_stub(tmp_path), {"demo": make_source(tmp_path)}, patience=0.004
+    )
+    failure = render_failure(instrument, tmp_path)
+    assert isinstance(failure, RenderFailure)
+    assert failure.detail == timed_out_detail(
+        TimedOut("quiet", START, 0, None, 120.0 * 0.004), "starting scsynth", None, 0.004
+    )
+
+
+def test_an_engine_whose_output_keeps_growing_outlasts_the_quiet_allowance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCSTUB_STAGES", "6")
+    monkeypatch.setenv("SCSTUB_PAUSE", "0.2")
+    instrument = make_instrument(
+        tmp_path,
+        make_stub(tmp_path),
+        {"demo": make_source(tmp_path)},
+        limits=ScsynthLimits(render_s=0.8, step_audio_s=0.25),
+    )
+    started = time.monotonic()
+    audio = render_ok(instrument, tmp_path)
+    assert time.monotonic() - started > 0.8, "the render was shorter than the quiet allowance"
+    assert audio.frames == SAMPLE_RATE
+
+
+def test_an_engine_that_stalls_mid_render_is_stopped_with_what_it_wrote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCSTUB_STAGES", "4")
+    monkeypatch.setenv("SCSTUB_STALL", "4")
+    instrument = make_instrument(
+        tmp_path,
+        make_stub(tmp_path),
+        {"demo": make_source(tmp_path)},
+        limits=ScsynthLimits(render_s=0.5, step_audio_s=0.25),
+    )
+    started = time.monotonic()
+    failure = render_failure(instrument, tmp_path)
+    assert time.monotonic() - started < 3.0, "the stalled engine was killed"
+    assert isinstance(failure, RenderFailure)
+    assert failure.status is RenderFailureStatus.TIMED_OUT
+    written = STUB_HEADER_BYTES + STUB_AUDIO_BYTES // 4
+    assert failure.detail == timed_out_detail(
+        TimedOut("quiet", "render", written, None, 0.5),
+        "rendering",
+        "about 0.5 of 1.0 s of audio",
+        1.0,
+    )
+    assert not (tmp_path / "stem.npy").exists()
+
+
+def test_growth_smaller_than_a_step_is_not_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six pieces of a third of a second of audio, 0.4 seconds apart, gain a one-second step
+    only every 1.2 seconds, which a 0.8-second allowance does not cover."""
+    monkeypatch.setenv("SCSTUB_STAGES", "6")
+    monkeypatch.setenv("SCSTUB_PAUSE", "0.4")
+    instrument = make_instrument(
+        tmp_path,
+        make_stub(tmp_path),
+        {"demo": make_source(tmp_path)},
+        limits=ScsynthLimits(render_s=0.8),
+    )
+    failure = render_failure(instrument, tmp_path)
+    assert isinstance(failure, RenderFailure)
+    assert failure.status is RenderFailureStatus.TIMED_OUT
+    assert failure.detail.startswith("timed out rendering: no progress for 0.8 s")
+
+
+@pytest.mark.parametrize("audio_s", [0.01, 0.5, 1.0, 3.0, 215.0])
+def test_the_total_is_never_tighter_than_steady_steps(audio_s: float) -> None:
+    """An engine that takes its whole quiet allowance for every step, over the request and the
+    second rendered past it, still finishes inside the total."""
+    limits = ScsynthLimits()
+    watch = limits.watch(audio_s)
+    steps = math.ceil((audio_s + 1.0) / limits.step_audio_s) + 1
+    assert watch.total_s >= watch.start_s + limits.render_s * steps
+
+
+def test_a_timeout_past_the_total_names_the_total() -> None:
+    failure = timed_out_failure(
+        TimedOut("total", "render", 3 * OUTPUT_BYTES_PER_S, None, 900.0), 6.0, 2.0
+    )
+    assert failure.status is RenderFailureStatus.TIMED_OUT
+    assert failure.detail == (
+        "timed out rendering: ran past the 900 s allowed in total, after about 3.0 of 6.0 s of "
+        "audio; if nothing is hung and this machine is slow, raise [render] patience in "
+        "poser.toml (now 2)"
+    )
+
+
+def test_an_engine_that_prints_more_than_a_pipe_holds_does_not_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCSTUB_FLOOD", str(1 << 20))
+    instrument = make_instrument(
+        tmp_path,
+        make_stub(tmp_path),
+        {"demo": make_source(tmp_path)},
+        limits=ScsynthLimits(start_s=10.0),
+    )
+    assert render_ok(instrument, tmp_path).frames == SAMPLE_RATE
+
+
+def test_an_interrupt_while_waiting_kills_and_reaps_the_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    woke = tmp_path / "woke"
+    monkeypatch.setenv("SCSTUB_SLEEP", "2")
+    monkeypatch.setenv("SCSTUB_WOKE", str(woke))
+    started: list[subprocess.Popen[bytes]] = []
+    popen = subprocess.Popen
+
+    def recording_popen(
+        command: list[str], *, stdout: IO[bytes], stderr: IO[bytes], cwd: str
+    ) -> subprocess.Popen[bytes]:
+        started.append(popen(command, stdout=stdout, stderr=stderr, cwd=cwd))
+        return started[-1]
+
+    def interrupt(path: Path) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("poser_scsynth.instrument.subprocess.Popen", recording_popen)
+    monkeypatch.setattr("poser_scsynth.instrument.output_size", interrupt)
+    instrument = make_instrument(tmp_path, make_stub(tmp_path), {"demo": make_source(tmp_path)})
+    began = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        render_failure(instrument, tmp_path)
+    (process,) = started
+    assert process.returncode is not None, "the engine was reaped before the interrupt left"
+    time.sleep(max(0.0, began + 3.5 - time.monotonic()))
     assert not woke.exists()
 
 
@@ -460,16 +639,20 @@ def test_a_render_runs_scsynth_in_its_scratch_directory_with_relative_names(
     """scsynth opens its command file with a narrow `fopen` on Windows, so it runs in the
     render's directory and receives only relative file names; the stub still renders."""
     calls: list[tuple[list[str], str]] = []
-    run = subprocess.run
+    popen = subprocess.Popen
 
-    def recording_run(
-        command: list[str], *, timeout: float, capture_output: bool, check: bool, cwd: str
-    ) -> subprocess.CompletedProcess[bytes]:
+    def recording_popen(
+        command: list[str], *, stdout: IO[bytes], stderr: IO[bytes], cwd: str
+    ) -> subprocess.Popen[bytes]:
         assert (Path(cwd) / "score.osc").is_file()
+        # The engine's output streams are files in its directory, never pipes.
+        for stream in (stdout, stderr):
+            assert Path(stream.name).is_file()
+            assert Path(stream.name).parent == Path(cwd)
         calls.append((command, cwd))
-        return run(command, timeout=timeout, capture_output=capture_output, check=check, cwd=cwd)
+        return popen(command, stdout=stdout, stderr=stderr, cwd=cwd)
 
-    monkeypatch.setattr("poser_scsynth.instrument.subprocess.run", recording_run)
+    monkeypatch.setattr("poser_scsynth.instrument.subprocess.Popen", recording_popen)
     instrument = make_instrument(tmp_path, make_stub(tmp_path), {"demo": make_source(tmp_path)})
     assert render_ok(instrument, tmp_path).frames > 0
 

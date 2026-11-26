@@ -13,7 +13,6 @@ from poser.cli.common import (
     EXIT_ALL_PASS,
     EXIT_BAD_CONFIG,
     EXIT_SOME_FAILED,
-    RENDER_TIMEOUT_S,
     align_rows,
     command,
     fail,
@@ -97,9 +96,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         results = [
-            check_instrument(
-                instrument, name, RENDER_TIMEOUT_S, scratch=composition.context.scratch
-            )
+            check_instrument(instrument, name, scratch=composition.context.scratch)
             for name, instrument in instruments.items()
         ]
     except UnsupportedPlatformError as error:  # The scratch port refuses on its first use.

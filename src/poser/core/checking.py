@@ -41,9 +41,7 @@ class CheckResult:
         return self.outcome.status
 
 
-def check_instrument(
-    instrument: Instrument, name: Identifier, timeout_s: float, *, scratch: Scratch
-) -> CheckResult:
+def check_instrument(instrument: Instrument, name: Identifier, *, scratch: Scratch) -> CheckResult:
     """Render the check pattern twice on the instrument's default sound and judge the renders."""
     adapter = instrument.adapter_id
     sound = instrument.resolve(SoundRef(name, None))
@@ -55,7 +53,7 @@ def check_instrument(
     with scratch.directory() as directory:
         for index in range(2):
             path = Path(directory) / f"check-{index + 1}.npy"
-            failure = instrument.render(RenderRequest(sound, check_pattern(), path), timeout_s)
+            failure = instrument.render(RenderRequest(sound, check_pattern(), path))
             if isinstance(failure, RenderFailure):
                 outcome = CheckFailure(check_status(failure.status), failure.detail)
                 return CheckResult(name, adapter, outcome)

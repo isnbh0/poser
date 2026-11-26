@@ -3,12 +3,13 @@
 This is the only module under `poser.adapters` that imports `pedalboard` plugin code or `mido`.
 It imports `pedalboard` inside the functions, so a parent that imports this module to name a
 target loads no plugin code. Every performance renders through `render_fresh`, on a plugin it has
-just loaded.
+just loaded. Each target reports its progress as it goes, in the phases
+`poser.adapters.pedalboard.config.job_watch` declares for its kind of job.
 """
 
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -17,8 +18,16 @@ from typing import TYPE_CHECKING, Protocol, cast
 import mido
 import numpy as np
 
-from poser.adapters.isolation import MalformedJobError, job_fields, optional_str
-from poser.adapters.pedalboard.config import INITIALIZATION_TIMEOUT_S
+from poser.adapters.isolation import MalformedJobError, Report, job_fields, optional_str
+from poser.adapters.pedalboard.config import (
+    INITIALIZATION_TIMEOUT_S,
+    LOAD,
+    PROCESS,
+    RENDER,
+    RENDER_CHUNK_SAMPLES,
+    WRITE,
+    render_chunks,
+)
 from poser.adapters.pedalboard.plugin_files import windows_binary
 from poser.adapters.pedalboard.state import decode_state, encode_state
 from poser.adapters.windows_host import missing_runtime
@@ -31,7 +40,14 @@ from poser.core.audio import (
 )
 from poser.core.graph import BUFFER_SIZE, instantaneous_order
 from poser.core.jsonvalue import JsonValue
-from poser.core.performance import Control, NoteOff, NoteOn, Performance, performance_from_data
+from poser.core.performance import (
+    Control,
+    Event,
+    NoteOff,
+    NoteOn,
+    Performance,
+    performance_from_data,
+)
 from poser.core.rendering import delay_line, delay_signal
 from poser.core.rules import is_int, is_number
 
@@ -79,16 +95,17 @@ def midi_note(pitch: float) -> int:
     return pitch
 
 
-def performance_messages(performance: Performance) -> list[mido.Message]:
-    """Return a performance as MIDI messages for Pedalboard, in the performance's order.
+def performance_messages(events: Iterable[Event], chunk_start: int) -> list[mido.Message]:
+    """Return one chunk's events as MIDI messages for Pedalboard, in the order given.
 
-    Pedalboard reads `time` as absolute seconds, not mido deltas, converts it to a 32-bit float,
-    and truncates `time * sample_rate` to a sample, so each time sits half a sample past its
-    sample. That lands exactly for the first 128 seconds; later, float32 rounding can move a
-    message by a sample or more, without reordering messages.
+    `chunk_start` is the sample the plugin call starts at. Pedalboard reads `time` as seconds
+    from the start of the call's buffer, not mido deltas, converts it to a 32-bit float, and
+    truncates `time * sample_rate` to a sample, so each time sits half a sample past its sample.
+    A chunk is shorter than a second, so every message lands on its exact sample, however long
+    the performance.
     """
     messages = []
-    for event in performance.events:
+    for event in events:
         match event:
             case NoteOff(sample, pitch):
                 message = mido.Message("note_off", note=midi_note(pitch))
@@ -96,8 +113,24 @@ def performance_messages(performance: Performance) -> list[mido.Message]:
                 message = mido.Message("control_change", control=control, value=value)
             case NoteOn(sample, pitch, velocity):
                 message = mido.Message("note_on", note=midi_note(pitch), velocity=velocity)
-        messages.append(message.copy(time=(sample + 0.5) / SAMPLE_RATE))
+        messages.append(message.copy(time=(sample - chunk_start + 0.5) / SAMPLE_RATE))
     return messages
+
+
+def chunk_events(performance: Performance) -> list[tuple[int, int, list[Event]]]:
+    """Split a performance into the chunks it renders in: each chunk's start, its end, and the
+    events whose sample it contains, in the performance's order.
+
+    Every chunk but the last is a whole number of blocks, so the blocks fall where one call over
+    the whole performance puts them. Every event's sample is below `performance.samples`, so
+    every event is in exactly one chunk.
+    """
+    chunks: list[tuple[int, int, list[Event]]] = [
+        (start, end, []) for start, end in render_chunks(performance.samples)
+    ]
+    for event in performance.events:
+        chunks[event.sample // RENDER_CHUNK_SAMPLES][2].append(event)
+    return chunks
 
 
 def render_duration_s(samples: int) -> float:
@@ -305,21 +338,26 @@ def render_effect_fresh(
     builtin: str | None,
     parameters: Mapping[str, JsonValue],
     audio: np.ndarray,
-    control: np.ndarray | None = None,
+    control: np.ndarray | None,
+    report: Report,
 ) -> np.ndarray | NotLoaded:
     """Load the effect on a new instance and process `audio` through it, with the control edge's
     samples when the node was fed a control wire.
 
-    Poser's own effects load nothing and consume the control edge here; every other recipe takes
-    no control edge, since only `duck` has a sidechain input poser can promise. An exception
-    raised while processing escapes; the frame-count law is asserted below.
+    Reports `process` once the effect is loaded, before the one processing call. Poser's own
+    effects load nothing and consume the control edge here; every other recipe takes no control
+    edge, since only `duck` has a sidechain input poser can promise. An exception raised while
+    processing escapes; the frame-count law is asserted below.
     """
     where = path if path is not None else cast("str", builtin)
     if builtin == SUM:
+        report(PROCESS)
         return audio
     if builtin == DUCK:
         try:
-            return render_duck(audio, control, duck_parameters(parameters))
+            ballistics = duck_parameters(parameters)
+            report(PROCESS)
+            return render_duck(audio, control, ballistics)
         except Exception as error:  # noqa: BLE001
             return NotLoaded(str(error))
     if control is not None:
@@ -330,16 +368,18 @@ def render_effect_fresh(
         return NotLoaded(load_problem(error))
     if plugin.is_instrument:
         return NotLoaded(f"{where} is not an effect")
+    report(PROCESS)
     return plugin(audio, SAMPLE_RATE, buffer_size=BUFFER_SIZE)
 
 
-def render_effect(job: JsonValue) -> JsonValue:
+def render_effect(job: JsonValue, report: Report) -> JsonValue:
     """Render audio through an effect and write it to `output_path` with write_raw_audio.
 
-    The audio is written unchecked; the core checks it. The control edge's audio, when the job
-    carries one, must hold exactly `frames` frames, as the input must. The frame-count law is
-    asserted here: an effect returns exactly the frames it was given, and one that does not is a
-    crashed worker.
+    Reports `load` on entry, `process` before the one processing call, and `write` before
+    writing. The audio is written unchecked; the core checks it. The control edge's audio, when
+    the job carries one, must hold exactly `frames` frames, as the input must. The frame-count
+    law is asserted here: an effect returns exactly the frames it was given, and one that does
+    not is a crashed worker.
     """
     fields = job_fields(job, EFFECT_KEYS, "effect render job")
     path, builtin, parameters = fields["path"], fields["builtin"], fields["parameters"]
@@ -357,6 +397,7 @@ def render_effect(job: JsonValue) -> JsonValue:
         and optional_str(control_path)
     ):
         raise MalformedJobError("effect render job", job)
+    report(LOAD)
     problem = read_raw_audio(Path(audio_path), frames)
     if isinstance(problem, AudioProblem):
         # A wrong-type input crashes the worker, like every rule the input breaks.
@@ -373,6 +414,7 @@ def render_effect(job: JsonValue) -> JsonValue:
         cast("Mapping[str, JsonValue]", parameters),
         problem.samples,
         control,
+        report,
     )
     if isinstance(result, NotLoaded):
         return {"status": "load_failed", "detail": result.detail}
@@ -382,6 +424,7 @@ def render_effect(job: JsonValue) -> JsonValue:
             f"the effect returned {shape}, expected {problem.samples.shape}; an effect returns "
             "exactly the frames it is given"
         )
+    report(WRITE)
     write_raw_audio(Path(output_path), result)
     return {"status": "ok"}
 
@@ -550,8 +593,11 @@ def _group_effect_block(
     return out
 
 
-def render_group_job(job: JsonValue) -> JsonValue:
+def render_group_job(job: JsonValue, report: Report) -> JsonValue:
     """Render one cycle group as a block pass and write every member's output.
+
+    Reports `load` before loading each member, `render` before the first block, at every
+    `RENDER_CHUNK_SAMPLES` of blocks and at the last block, and `write` before writing.
 
     One job per group: each recipe loads once, then the horizon steps through fixed BUFFER_SIZE
     blocks in the instantaneous order, which drops every wire leaving a delay member. Within a
@@ -577,7 +623,8 @@ def render_group_job(job: JsonValue) -> JsonValue:
         member.buffer = np.zeros_like(member.input)
         if member.delay_samples is not None:
             member.line = np.zeros_like(member.input)
-    for member in members.values():
+    for index, member in enumerate(members.values()):
+        report(LOAD, index, len(members))
         if problem := _load_group_member(member):
             return {"status": "load_failed", "detail": f"member {member.name!r}: {problem}"}
     delayed = {name for name, member in members.items() if member.line is not None}
@@ -586,6 +633,8 @@ def render_group_job(job: JsonValue) -> JsonValue:
         sorted(delayed),
         [(source, target) for source, target, _, _ in wires],
     )
+    report(RENDER, 0, frames)
+    report_at = RENDER_CHUNK_SAMPLES
     for start in range(0, frames, BUFFER_SIZE):
         end = min(start + BUFFER_SIZE, frames)
         for name in order:
@@ -615,6 +664,10 @@ def render_group_job(job: JsonValue) -> JsonValue:
             else:
                 out = _group_effect_block(member, stepped, control)
             cast("np.ndarray", member.buffer)[:, start:end] = out
+        if end >= report_at or end == frames:
+            report(RENDER, end, frames)
+            report_at += RENDER_CHUNK_SAMPLES
+    report(WRITE)
     for member in members.values():
         write_raw_audio(member.output_path, cast("np.ndarray", member.buffer))
     return {"status": "ok"}
@@ -625,13 +678,22 @@ def render_fresh(
     plugin_name: str | None,
     state: bytes | None,
     performance: Performance,
+    report: Report,
     settle_s: float = 0.0,
 ) -> np.ndarray | NotLoaded:
     """Load a plugin, restore a state and process one no-MIDI block, then wait `settle_s` seconds
     for background loading and render the performance. Default patches skip the state block.
 
-    Returns what Pedalboard returns, unchecked. An exception raised while processing escapes.
+    The performance renders in the chunks `chunk_events` gives, one plugin call each, on the one
+    instance. A call with `reset=False` sends no all-notes-off, flushes nothing and renders no
+    tail, so a note held across a chunk boundary keeps sounding, and the chunks together are the
+    audio one call would return. Reports `load` first, `render` before the first chunk, so a hang
+    in it is a hang while rendering, and `render` after each chunk.
+
+    Returns the audio as `(NUM_CHANNELS, samples)` float32, its values unchecked. A chunk of
+    another shape raises ValueError. An exception raised while processing escapes.
     """
+    report(LOAD)
     # Any exception from loading third-party plugin code, or from it rejecting a saved state, is
     # the result being reported.
     try:
@@ -656,19 +718,31 @@ def render_fresh(
     # This instance has played no authored notes, so there is no performance to clear. Pedalboard's
     # reset rebuilds the plugin and loses its preparation; that rebuild also plays an unrequested
     # note, which a long amp release or an effect tail carries into the render.
-    # Pedalboard's stubs take a `list` of its message union, and `list` is invariant.
-    messages: list[MIDIMessageLike] = [*performance_messages(performance)]
-    return plugin(
-        messages,
-        duration=render_duration_s(performance.samples),
-        sample_rate=SAMPLE_RATE,
-        num_channels=NUM_CHANNELS,
-        buffer_size=BUFFER_SIZE,
-        reset=False,
-    )
+    report(RENDER, 0, performance.samples)
+    audio = np.zeros((NUM_CHANNELS, performance.samples), dtype=np.float32)
+    for start, end, events in chunk_events(performance):
+        # Pedalboard's stubs take a `list` of its message union, and `list` is invariant.
+        messages: list[MIDIMessageLike] = [*performance_messages(events, start)]
+        chunk = plugin(
+            messages,
+            duration=render_duration_s(end - start),
+            sample_rate=SAMPLE_RATE,
+            num_channels=NUM_CHANNELS,
+            buffer_size=BUFFER_SIZE,
+            reset=False,
+        )
+        expected = (NUM_CHANNELS, end - start)
+        if not isinstance(chunk, np.ndarray) or chunk.shape != expected:
+            shape = getattr(chunk, "shape", type(chunk).__name__)
+            raise ValueError(
+                f"the plugin returned {shape} for samples {start} to {end}, expected {expected}"
+            )
+        audio[:, start:end] = chunk
+        report(RENDER, end, performance.samples)
+    return audio
 
 
-def render_job(job: JsonValue) -> JsonValue:
+def render_job(job: JsonValue, report: Report) -> JsonValue:
     """Render a performance on a sound and write it to `audio_path` with write_raw_audio.
 
     The audio is written unchecked; the core checks it.
@@ -680,9 +754,10 @@ def render_job(job: JsonValue) -> JsonValue:
     settle_s = fields["settle_s"]
     if not is_number(settle_s) or settle_s < 0:
         raise MalformedJobError("render job", job)
-    result = render_fresh(path, plugin_name, state, performance, float(settle_s))
+    result = render_fresh(path, plugin_name, state, performance, report, float(settle_s))
     if isinstance(result, NotLoaded):
         return {"status": "load_failed", "detail": result.detail}
+    report(WRITE)
     write_raw_audio(audio_path, result)
     return {"status": "ok"}
 
@@ -698,8 +773,10 @@ def capture_state(plugin: "VST3Plugin | AudioUnitPlugin") -> bytes:
     return bytes(plugin.raw_state)
 
 
-def capture_job(job: JsonValue) -> JsonValue:
-    """Show the plugin's window, then render a preview from the state it leaves.
+def capture_job(job: JsonValue, report: Report) -> JsonValue:
+    """Show the plugin's window, then render a preview from the state it leaves. The preview's
+    render reports its progress, which no one watches: a capture runs for as long as the owner
+    keeps the window open.
 
     Returns `{"state": base64}`, or `{"error": text}` when the plugin or its state fails.
     """
@@ -720,7 +797,7 @@ def capture_job(job: JsonValue) -> JsonValue:
     del plugin
 
     # A newly loaded plugin proves the captured state restores before the sound is kept.
-    result = render_fresh(path, plugin_name, state, performance)
+    result = render_fresh(path, plugin_name, state, performance, report)
     if isinstance(result, NotLoaded):
         return {"error": f"cannot restore the captured state: {result.detail}"}
     write_raw_audio(preview_path, result)

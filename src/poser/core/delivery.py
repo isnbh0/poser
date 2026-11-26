@@ -373,7 +373,6 @@ def export_song(
     *,
     poser_version: str,
     scratch: Scratch,
-    timeout_s: float,
     force: bool,
     notify: Notify = ignore_progress,
 ) -> DeliveryResult:
@@ -394,7 +393,6 @@ def export_song(
                 instruments,
                 audio_files,
                 effects,
-                timeout_s,
                 scratch=scratch,
                 force=force,
                 notify=notify,

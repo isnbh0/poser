@@ -117,7 +117,6 @@ class Harness:
             self.writer,
             poser_version="test",
             scratch=TempScratch(),
-            timeout_s=10,
             force=True,
         )
 

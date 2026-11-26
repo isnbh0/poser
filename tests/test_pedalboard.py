@@ -4,6 +4,7 @@ import dataclasses
 import gc
 import importlib
 import io
+import itertools
 import json
 import os
 import plistlib
@@ -40,10 +41,15 @@ from poser.adapters.pedalboard import worker as worker_module
 from poser.adapters.pedalboard.config import (
     INITIALIZATION_TIMEOUT_S,
     LOAD_SETTLE_S,
+    RENDER_CHUNK_SAMPLES,
     EffectConfig,
+    JobKind,
     PedalboardConfig,
+    PedalboardLimits,
     effect_from_options,
     from_options,
+    job_watch,
+    render_chunks,
 )
 from poser.adapters.pedalboard.formats import PRESET_FORMATS, PresetFormat
 from poser.adapters.pedalboard.instrument import (
@@ -59,6 +65,7 @@ from poser.adapters.pedalboard.worker import (
     MalformedJobError,
     NotLoaded,
     capture_job,
+    chunk_events,
     load_external,
     loadable_path,
     midi_note,
@@ -101,10 +108,27 @@ from poser.core.rendering import RENDER_ATTEMPTS
 from poser.core.song import ControlChange, Note
 from poser.core.sounds import SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
+from poser.core.watching import TimedOut, Watch, Watcher, timed_out_detail
 
 SERUM = Identifier("serum")
 FORMATS: dict[Suffix, PresetFormat] = {fmt.suffix: fmt for fmt in PRESET_FORMATS.values()}
 PERFORMANCE = Performance(100, (Control(0, 74, 33), NoteOn(0, 60, 37), NoteOff(50, 60)))
+PERFORMANCE_S = PERFORMANCE.samples / SAMPLE_RATE
+
+
+def ignore(phase: str, done: int = 0, total: int | None = None) -> None:
+    """A report for a worker function run in the test process, where nothing watches."""
+
+
+class Markers:
+    """A report that keeps each marker it is given."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, int, int | None]] = []
+
+    def __call__(self, phase: str, done: int = 0, total: int | None = None) -> None:
+        self.seen.append((phase, done, total))
+
 
 WORKERS = """
 import base64
@@ -121,51 +145,121 @@ def _keep(job, path):
     Path(path + ".job.json").write_text(json.dumps(job))
 
 
-def render_ok(job):
+def render_ok(job, report):
     _keep(job, job["audio_path"])
     write_raw_audio(Path(job["audio_path"]), np.zeros((2, job["performance"]["samples"]), "f4"))
     return {"status": "ok"}
 
 
-def render_load_failed(job):
+def render_load_failed(job, report):
     return {"status": "load_failed", "detail": "cannot load it"}
 
 
-def render_empty_detail(job):
+def render_empty_detail(job, report):
     return {"status": "load_failed", "detail": ""}
 
 
-def render_malformed(job):
+def render_malformed(job, report):
     return {"status": "fine"}
 
 
-def render_crash(job):
+def render_crash(job, report):
     raise RuntimeError("the plugin exploded")
 
 
-def render_hang(job):
+def _samples(job):
+    return job["performance"]["samples"]
+
+
+def render_hang_starting(job, report):
     time.sleep(30)
 
 
-def capture_ok(job):
+def render_hang_loading(job, report):
+    report("load")
+    time.sleep(30)
+
+
+def render_hang_in_the_first_chunk(job, report):
+    report("load")
+    report("render", 0, _samples(job))
+    time.sleep(30)
+
+
+def render_hang_after_some_audio(job, report):
+    report("load")
+    report("render", 0, 96000)
+    report("render", 24000, 96000)
+    time.sleep(30)
+
+
+def render_hang_writing(job, report):
+    report("load")
+    report("render", 0, _samples(job))
+    report("render", _samples(job), _samples(job))
+    report("write")
+    time.sleep(30)
+
+
+def render_pausing_in_every_chunk(job, report):
+    report("load")
+    report("render", 0, 8)
+    for done in range(1, 9):
+        time.sleep(0.2)
+        report("render", done, 8)
+    report("write")
+    return render_ok(job, report)
+
+
+def effect_hang_loading(job, report):
+    report("load")
+    time.sleep(30)
+
+
+def effect_hang_processing(job, report):
+    report("load")
+    report("process")
+    time.sleep(30)
+
+
+def effect_hang_writing(job, report):
+    report("load")
+    report("process")
+    report("write")
+    time.sleep(30)
+
+
+def group_hang_loading(job, report):
+    report("load", 0, len(job["members"]))
+    report("load", 1, len(job["members"]))
+    time.sleep(30)
+
+
+def group_hang_rendering(job, report):
+    report("load", 0, len(job["members"]))
+    report("render", 0, job["frames"])
+    time.sleep(30)
+
+
+def capture_ok(job, report):
     _keep(job, job["preview_path"])
     write_raw_audio(Path(job["preview_path"]), np.zeros((2, job["performance"]["samples"]), "f4"))
     return {"state": base64.b64encode(b"captured").decode()}
 
 
-def capture_error(job):
+def capture_error(job, report):
     return {"error": "cannot load the plugin: nope"}
 
 
-def capture_malformed(job):
+def capture_malformed(job, report):
     return {"state": 5}
 
 
-def capture_bad_state(job):
+def capture_bad_state(job, report):
     return {"state": "not base64!"}
 
 
-def capture_crash(job):
+def capture_crash(job, report):
     raise RuntimeError("the window crashed")
 """
 
@@ -216,12 +310,19 @@ def make_config(tmp_path: Path, path: Path | None = None, **sources: Path) -> Pe
 
 
 def make_instrument(
-    tmp_path: Path, path: Path | None = None, **sources: Path
+    tmp_path: Path,
+    path: Path | None = None,
+    *,
+    limits: PedalboardLimits | None = None,
+    patience: float = 1.0,
+    **sources: Path,
 ) -> PedalboardInstrument:
     if not sources:
         sources = {"presets": tmp_path / "presets"}
     config = make_config(tmp_path, path, **sources)
-    return PedalboardInstrument(config, tmp_path / "sounds", FORMATS, native())
+    return PedalboardInstrument(
+        config, tmp_path / "sounds", FORMATS, native(), limits or PedalboardLimits(), patience
+    )
 
 
 def saved_dir(tmp_path: Path) -> Path:
@@ -429,10 +530,15 @@ def test_from_options_resolves_relative_paths_against_base(tmp_path: Path) -> No
 def test_instrument_refuses_formats_that_do_not_match_their_suffixes(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     with pytest.raises(ValueError, match="at least one preset format"):
-        PedalboardInstrument(config, tmp_path / "sounds", {}, native())
+        PedalboardInstrument(config, tmp_path / "sounds", {}, native(), PedalboardLimits(), 1.0)
     with pytest.raises(ValueError, match="has the suffix"):
         PedalboardInstrument(
-            config, tmp_path / "sounds", {Suffix(".json"): FORMATS[Suffix(".fxp")]}, native()
+            config,
+            tmp_path / "sounds",
+            {Suffix(".json"): FORMATS[Suffix(".fxp")]},
+            native(),
+            PedalboardLimits(),
+            1.0,
         )
 
 
@@ -808,7 +914,7 @@ def test_constructing_an_instrument_reads_nothing_and_starts_nothing(
             (instrument_module, "run_isolated"),
         ]:
             patch.setattr(module, name, refuse)
-        PedalboardInstrument(config, tmp_path / "sounds", FORMATS, fs)
+        PedalboardInstrument(config, tmp_path / "sounds", FORMATS, fs, PedalboardLimits(), 1.0)
     assert sorted(path.name for path in tmp_path.iterdir()) == []
 
 
@@ -880,11 +986,11 @@ def test_the_jobs_refuse_a_plugin_that_is_not_an_instrument(
         "state": None,
         "performance": performance_to_data(PERFORMANCE),
     }
-    assert render_job(job | {"audio_path": str(tmp_path / "a.npy"), "settle_s": 0.0}) == {
+    assert render_job(job | {"audio_path": str(tmp_path / "a.npy"), "settle_s": 0.0}, ignore) == {
         "status": "load_failed",
         "detail": "/Effect.vst3 is not an instrument",
     }
-    assert capture_job(job | {"preview_path": str(tmp_path / "p.npy")}) == {
+    assert capture_job(job | {"preview_path": str(tmp_path / "p.npy")}, ignore) == {
         "error": "/Effect.vst3 is not an instrument"
     }
     assert list(tmp_path.iterdir()) == []
@@ -893,9 +999,9 @@ def test_the_jobs_refuse_a_plugin_that_is_not_an_instrument(
 # Rendering and capturing through test workers
 
 
-def render(instrument: PedalboardInstrument, path: Path, timeout_s: float = 30) -> object:
+def render(instrument: PedalboardInstrument, path: Path) -> object:
     sound = resolved(instrument, None)
-    return instrument.render(RenderRequest(sound, PERFORMANCE, path), timeout_s)
+    return instrument.render(RenderRequest(sound, PERFORMANCE, path))
 
 
 def test_render_runs_the_worker_on_the_sound(
@@ -906,7 +1012,7 @@ def test_render_runs_the_worker_on_the_sound(
     instrument = make_instrument(tmp_path)
     path = tmp_path / "out.npy"
     sound = resolved(instrument, "presets/Top")
-    assert instrument.render(RenderRequest(sound, PERFORMANCE, path), 30) is None
+    assert instrument.render(RenderRequest(sound, PERFORMANCE, path)) is None
     assert isinstance(read_raw_audio(path, PERFORMANCE.samples), Audio)
     job = json.loads((tmp_path / "out.npy.job.json").read_text(encoding="utf-8"))
     assert job["state"] == encode_state(build_state(b"chunk"))
@@ -932,7 +1038,7 @@ def test_render_waits_longer_on_each_attempt(
     instrument = make_instrument(tmp_path)
     path = tmp_path / "out.npy"
     request = RenderRequest(resolved(instrument, None), PERFORMANCE, path, attempt=attempt)
-    assert instrument.render(request, 30) is None
+    assert instrument.render(request) is None
     assert (
         json.loads((tmp_path / "out.npy.job.json").read_text(encoding="utf-8"))["settle_s"]
         == settle_s
@@ -946,7 +1052,6 @@ def test_render_waits_longer_on_each_attempt(
         ("render_empty_detail", RenderFailureStatus.CRASHED, f"^{MALFORMED_RESULT}$"),
         ("render_malformed", RenderFailureStatus.CRASHED, f"^{MALFORMED_RESULT}$"),
         ("render_crash", RenderFailureStatus.CRASHED, "^exit code 1: .*the plugin exploded$"),
-        ("render_hang", RenderFailureStatus.TIMED_OUT, r"^worker exceeded 0\.5 seconds$"),
     ],
 )
 def test_render_maps_each_worker_failure(
@@ -958,12 +1063,224 @@ def test_render_maps_each_worker_failure(
     detail: str,
 ) -> None:
     use_workers(monkeypatch, workers, render=worker)
-    # Only the hang waits out its timeout; the others get time to start on a loaded machine.
-    timeout_s = 0.5 if status is RenderFailureStatus.TIMED_OUT else 30
-    failure = render(make_instrument(tmp_path), tmp_path / "out.npy", timeout_s=timeout_s)
+    failure = render(make_instrument(tmp_path), tmp_path / "out.npy")
     assert isinstance(failure, RenderFailure), failure
     assert failure.status is status
     assert re.search(detail, failure.detail), failure.detail
+
+
+def timed_out(detail: str) -> RenderFailure:
+    return RenderFailure(RenderFailureStatus.TIMED_OUT, detail)
+
+
+# A hang test shortens only the allowance of the phase it hangs in, so a loaded machine has the
+# default allowances to reach that phase.
+QUIET_S = 0.3
+
+
+@pytest.mark.parametrize(
+    ("worker", "limits", "phase", "done", "total", "what", "progress"),
+    [
+        (
+            "render_hang_starting",
+            PedalboardLimits(start_s=QUIET_S),
+            "start",
+            0,
+            None,
+            "starting the worker",
+            None,
+        ),
+        (
+            "render_hang_loading",
+            PedalboardLimits(load_s=QUIET_S),
+            "load",
+            0,
+            None,
+            "loading the plugin",
+            None,
+        ),
+        (
+            "render_hang_in_the_first_chunk",
+            PedalboardLimits(render_s=QUIET_S),
+            "render",
+            0,
+            PERFORMANCE.samples,
+            "rendering",
+            "0.0 of 0.0 s of audio",
+        ),
+        (
+            "render_hang_after_some_audio",
+            PedalboardLimits(render_s=QUIET_S),
+            "render",
+            24000,
+            96000,
+            "rendering",
+            "0.5 of 2.0 s of audio",
+        ),
+        (
+            "render_hang_writing",
+            PedalboardLimits(write_s=QUIET_S, write_s_per_audio_s=1e-9),
+            "write",
+            0,
+            None,
+            "writing the audio",
+            None,
+        ),
+    ],
+)
+def test_a_render_that_stops_progressing_times_out_in_its_phase(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: ModuleType,
+    worker: str,
+    limits: PedalboardLimits,
+    phase: str,
+    done: int,
+    total: int | None,
+    what: str,
+    progress: str | None,
+) -> None:
+    use_workers(monkeypatch, workers, render=worker)
+    allowed_s = job_watch(limits, "instrument", PERFORMANCE_S, 1).phases
+    quiet_s = limits.start_s if phase == "start" else dict(allowed_s)[phase]
+    assert quiet_s == pytest.approx(QUIET_S)
+
+    failure = render(make_instrument(tmp_path, limits=limits), tmp_path / "out.npy")
+
+    expected = TimedOut("quiet", phase, done, total, quiet_s)
+    assert failure == timed_out(timed_out_detail(expected, what, progress, 1.0))
+
+
+def test_a_render_s_timeout_names_the_patience_that_scaled_its_allowance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: ModuleType
+) -> None:
+    use_workers(monkeypatch, workers, render="render_hang_in_the_first_chunk")
+    instrument = make_instrument(tmp_path, limits=PedalboardLimits(render_s=0.6), patience=0.5)
+
+    failure = render(instrument, tmp_path / "out.npy")
+
+    assert failure == timed_out(
+        "timed out rendering: no progress for 0.3 s, after 0.0 of 0.0 s of audio; if nothing is "
+        "hung and this machine is slow, raise [render] patience in poser.toml (now 0.5)"
+    )
+
+
+def test_a_render_past_its_total_allowance_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: ModuleType
+) -> None:
+    use_workers(monkeypatch, workers, render="render_hang_loading")
+    # The cap leaves the worker seconds to start and report loading before it fires.
+    limits = PedalboardLimits(
+        start_s=1.5, load_s=1.5, render_s=0.1, write_s=0.1, total_render_s_per_audio_s=1.0
+    )
+    total_s = job_watch(limits, "instrument", PERFORMANCE_S, 1).total_s
+    monkeypatch.setattr(
+        instrument_module,
+        "job_watch",
+        lambda *args: Watch(30.0, (("load", 30.0), ("render", 30.0), ("write", 30.0)), total_s),
+    )
+
+    failure = render(make_instrument(tmp_path, limits=limits), tmp_path / "out.npy")
+
+    expected = TimedOut("total", "load", 0, None, total_s)
+    assert failure == timed_out(timed_out_detail(expected, "loading the plugin", None, 1.0))
+
+
+def test_a_render_that_pauses_in_every_chunk_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: ModuleType
+) -> None:
+    """Eight pauses of 0.2 s are longer together than the 1 s one chunk may take."""
+    use_workers(monkeypatch, workers, render="render_pausing_in_every_chunk")
+    instrument = make_instrument(tmp_path, limits=PedalboardLimits(render_s=1.0))
+    path = tmp_path / "out.npy"
+
+    assert render(instrument, path) is None
+    assert isinstance(read_raw_audio(path, PERFORMANCE.samples), Audio)
+
+
+def watch_seen(monkeypatch: pytest.MonkeyPatch, result: JsonValue) -> list[Watch | None]:
+    """Replace the worker run with one that keeps the watch it is given and returns `result`."""
+    seen: list[Watch | None] = []
+
+    def keep(target: object, job: object, watch: Watch | None) -> JsonValue:
+        seen.append(watch)
+        return result
+
+    monkeypatch.setattr(instrument_module, "run_isolated", keep)
+    return seen
+
+
+def test_render_watches_the_worker_with_its_limits_scaled_by_patience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = watch_seen(monkeypatch, {"status": "load_failed", "detail": "stop here"})
+    limits = PedalboardLimits(start_s=2, load_s=3, render_s=5, write_s=7)
+
+    render(make_instrument(tmp_path, limits=limits, patience=3.0), tmp_path / "out.npy")
+
+    assert seen == [job_watch(limits, "instrument", PERFORMANCE_S, 1).scaled(3.0)]
+
+
+def test_the_factories_pass_the_context_s_patience_and_the_default_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = watch_seen(monkeypatch, {"status": "load_failed", "detail": "stop here"})
+    context = adapter_context(tmp_path, tmp_path / "sounds", tmp_path / "renders", patience=3.0)
+    instrument = instrument_module.create(SERUM, {"path": "Serum.vst3"}, context)
+    effect = instrument_module.create_effect(Identifier("drive"), {"builtin": "Gain"}, context)
+    audio = Audio(np.zeros((2, 2400), dtype=np.float32))
+
+    render(instrument, tmp_path / "out.npy")
+    effect.render(EffectRenderRequest(audio, resolved_recipe(effect), tmp_path / "fx.npy"))
+
+    assert seen == [
+        job_watch(PedalboardLimits(), "instrument", PERFORMANCE_S, 1).scaled(3.0),
+        job_watch(PedalboardLimits(), "effect", 2400 / SAMPLE_RATE, 1).scaled(3.0),
+    ]
+
+
+def test_the_instrument_s_adapter_version_is_5(tmp_path: Path) -> None:
+    assert make_instrument(tmp_path).adapter_version == "5"
+
+
+@pytest.mark.parametrize("kind", ["instrument", "effect", "group"])
+@pytest.mark.parametrize("plugins", [1, 10])
+@pytest.mark.parametrize("audio_s", [0.001, 0.4, 1.0, 7.3, 215.0])
+def test_the_total_allowance_is_never_tighter_than_the_phase_allowances(
+    kind: JobKind, plugins: int, audio_s: float
+) -> None:
+    """A worker that takes every quiet allowance in full, at every marker, is inside the total."""
+    limits = PedalboardLimits()
+    watch = job_watch(limits, kind, audio_s, plugins)
+    quiet_s = dict(watch.phases)
+    if kind == "effect":
+        work_s = quiet_s["process"]
+    else:
+        work_s = quiet_s["render"] * len(render_chunks(round(audio_s * SAMPLE_RATE)))
+
+    assert watch.total_s >= watch.start_s + quiet_s["load"] * plugins + work_s + quiet_s["write"]
+    assert [name for name, _ in watch.phases] == [
+        "load",
+        "process" if kind == "effect" else "render",
+        "write",
+    ]
+
+
+def test_the_default_allowances_grow_with_the_audio() -> None:
+    limits = PedalboardLimits()
+    short = job_watch(limits, "instrument", 10.0, 1)
+    long = job_watch(limits, "instrument", 100.0, 1)
+    effect = job_watch(limits, "effect", 100.0, 1)
+
+    # A chunk's allowance is the same however long the song; the write and the total grow.
+    assert dict(short.phases)["render"] == dict(long.phases)["render"] == limits.render_s
+    assert dict(long.phases)["write"] == limits.write_s + 100.0 * limits.write_s_per_audio_s
+    assert long.total_s - short.total_s == pytest.approx(
+        90.0 * (limits.total_render_s_per_audio_s + limits.write_s_per_audio_s)
+    )
+    assert dict(effect.phases)["process"] == (
+        limits.process_s + 100.0 * limits.process_s_per_audio_s
+    )
 
 
 def capture(
@@ -1013,13 +1330,13 @@ def test_capture_maps_each_worker_failure(
 
 
 def test_capture_maps_a_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def time_out(target: object, job: object, timeout_s: float | None) -> NoReturn:
-        assert timeout_s is None
-        raise WorkerTimedOutError("worker exceeded 5 seconds")
+    def time_out(target: object, job: object, watch: Watch | None) -> NoReturn:
+        assert watch is None
+        raise WorkerTimedOutError(TimedOut("quiet", "load", 0, None, 5.0))
 
     monkeypatch.setattr(instrument_module, "run_isolated", time_out)
     assert capture(make_instrument(tmp_path), tmp_path / "p.npy") == CaptureFailure(
-        "worker exceeded 5 seconds"
+        "worker timed out: quiet limit in phase load"
     )
 
 
@@ -1117,7 +1434,7 @@ STORER = """
 import sys, time
 from pathlib import Path
 from poser.adapters.filesystem import native
-from poser.adapters.pedalboard.config import PedalboardConfig
+from poser.adapters.pedalboard.config import PedalboardConfig, PedalboardLimits
 from poser.adapters.pedalboard.formats import PRESET_FORMATS
 from poser.adapters.pedalboard.instrument import PedalboardInstrument
 from poser.adapters.pedalboard.state import encode_state
@@ -1129,7 +1446,8 @@ from poser.core.sounds import SoundRef
 root, name, go = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 config = PedalboardConfig(Identifier("serum"), root / "Serum.vst3", None, {}, tuple(PRESET_FORMATS))
 formats = {fmt.suffix: fmt for fmt in PRESET_FORMATS.values()}
-instrument = PedalboardInstrument(config, root / "sounds", formats, native())
+limits = PedalboardLimits()
+instrument = PedalboardInstrument(config, root / "sounds", formats, native(), limits, 1.0)
 captured = Captured(Json.of({"state": encode_state(name.encode())}))
 print("ready", flush=True)
 while not go.exists():
@@ -1183,7 +1501,7 @@ def test_pedalboard_instrument_meets_the_sound_capture_contract(
 
     def make(directory: Path) -> PedalboardInstrument:
         config = make_config(tmp_path, presets=tmp_path / "presets")
-        return PedalboardInstrument(config, directory, FORMATS, native())
+        return PedalboardInstrument(config, directory, FORMATS, native(), PedalboardLimits(), 1.0)
 
     def make_captured(instrument: object) -> Captured:
         assert isinstance(instrument, PedalboardInstrument)
@@ -1207,7 +1525,7 @@ def test_every_message_time_truncates_to_its_sample() -> None:
     changes = (ControlChange(beat, 1, i + 1) for i, beat in enumerate(beats))
     track = cc_track(ControlChange(0, 1, 0), *changes, notes=notes)
 
-    messages = performance_messages(performed(track))
+    messages = performance_messages(performed(track).events, 0)
     samples = {(m.dict()["type"], pedalboard_sample(m.dict()["time"])) for m in messages}
 
     assert {("note_on", k) for k in (27, 49, 54, 61, 98, 12345)} <= samples
@@ -1216,7 +1534,7 @@ def test_every_message_time_truncates_to_its_sample() -> None:
 
 def test_messages_carry_every_event_field_in_order() -> None:
     # mido sets message fields dynamically, so they are read through `dict()`.
-    fields = [m.dict() for m in performance_messages(PERFORMANCE)]
+    fields = [m.dict() for m in performance_messages(PERFORMANCE.events, 0)]
 
     assert [(f["type"], f["channel"]) for f in fields] == [
         ("control_change", 0),
@@ -1536,7 +1854,7 @@ def test_ignored_restoration_control_keeps_the_primer_and_original_job(
     before = json.dumps(job)
     original_load = worker_module.load
 
-    assert render_without_restoring_state(job) == {"status": "ok"}
+    assert render_without_restoring_state(job, ignore) == {"status": "ok"}
 
     assert worker_module.load is original_load
     assert json.dumps(job) == before
@@ -1560,16 +1878,16 @@ def test_ignored_restoration_control_keeps_the_primer_and_original_job(
 @pytest.mark.parametrize("state", [None, "", encode_state(b"")])
 def test_ignored_restoration_control_refuses_absent_or_empty_state(state: JsonValue) -> None:
     with pytest.raises(AssertionError, match="control requires nonempty"):
-        render_without_restoring_state({"state": state})
+        render_without_restoring_state({"state": state}, ignore)
 
 
 def test_ignored_restoration_control_requires_the_load_wrapper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original_load = worker_module.load
-    monkeypatch.setattr(worker_module, "render_job", lambda job: {"status": "ok"})
+    monkeypatch.setattr(worker_module, "render_job", lambda job, report: {"status": "ok"})
     with pytest.raises(AssertionError, match="control load wrapper ran 0 times"):
-        render_without_restoring_state({"state": encode_state(b"state")})
+        render_without_restoring_state({"state": encode_state(b"state")}, ignore)
     assert worker_module.load is original_load
 
 
@@ -1579,7 +1897,7 @@ def test_render_fresh_renders_the_new_instance_without_a_reset(
     plugin = FakePlugin()
     loader.queue.append(plugin)
 
-    audio = render_fresh("/S.vst3", "Synth", b"state", PERFORMANCE)
+    audio = render_fresh("/S.vst3", "Synth", b"state", PERFORMANCE, ignore)
 
     assert loader.loads == [("/S.vst3", "Synth", INITIALIZATION_TIMEOUT_S)]
     [(prime_messages, prime_kwargs, prime_state), (messages, kwargs, state)] = plugin.calls
@@ -1593,7 +1911,9 @@ def test_render_fresh_renders_the_new_instance_without_a_reset(
         "reset": False,
     }
     assert state == b"state"
-    assert message_values(messages) == message_values(list(performance_messages(PERFORMANCE)))
+    assert message_values(messages) == message_values(
+        list(performance_messages(PERFORMANCE.events, 0))
+    )
     assert kwargs == {
         "duration": render_duration_s(PERFORMANCE.samples),
         "sample_rate": SAMPLE_RATE,
@@ -1602,7 +1922,7 @@ def test_render_fresh_renders_the_new_instance_without_a_reset(
         "reset": False,
     }
     assert isinstance(audio, np.ndarray)
-    assert audio is plugin.rendered[1]
+    assert np.array_equal(audio, plugin.rendered[1])
     assert audio.shape == (2, PERFORMANCE.samples)
 
 
@@ -1616,7 +1936,7 @@ def test_render_fresh_applies_queued_state_before_authored_midi(loader: FakeLoad
     plugin.on_call = processing_applies_state
     loader.queue.append(plugin)
 
-    audio = render_fresh("/S.vst3", None, b"queued state", PERFORMANCE)
+    audio = render_fresh("/S.vst3", None, b"queued state", PERFORMANCE, ignore)
 
     assert isinstance(audio, np.ndarray)
     assert np.array_equal(audio, np.ones((2, PERFORMANCE.samples), np.float32))
@@ -1634,7 +1954,7 @@ def test_render_fresh_waits_after_restoring_the_state(
     clock = SimpleNamespace(sleep=lambda seconds: events.append(f"sleep {seconds}"))
     monkeypatch.setattr(worker_module, "time", clock)
 
-    render_fresh("/S.vst3", None, b"state", PERFORMANCE, 1.0)
+    render_fresh("/S.vst3", None, b"state", PERFORMANCE, ignore, 1.0)
 
     assert events == ["prepare", "sleep 1.0", "render"]
 
@@ -1646,7 +1966,7 @@ def test_render_fresh_with_no_wait_does_not_sleep(
     clock = SimpleNamespace(sleep=lambda seconds: pytest.fail(f"slept {seconds}"))
     monkeypatch.setattr(worker_module, "time", clock)
 
-    render_fresh("/S.vst3", None, b"state", PERFORMANCE)
+    render_fresh("/S.vst3", None, b"state", PERFORMANCE, ignore)
 
 
 @pytest.mark.parametrize("settle_s", [-1.0, "1", None, True])
@@ -1656,7 +1976,7 @@ def test_render_job_refuses_a_bad_wait(
     loader.queue.append(FakePlugin())
     job = fake_job("audio_path", tmp_path / "a.npy") | {"settle_s": settle_s}
     with pytest.raises(MalformedJobError):
-        render_job(job)
+        render_job(job, ignore)
 
 
 def test_render_fresh_with_no_state_leaves_raw_state_unset(loader: FakeLoader) -> None:
@@ -1664,7 +1984,7 @@ def test_render_fresh_with_no_state_leaves_raw_state_unset(loader: FakeLoader) -
     plugin.state_error = AssertionError("raw_state was set")
     loader.queue.append(plugin)
 
-    render_fresh("/S.vst3", None, None, PERFORMANCE)
+    render_fresh("/S.vst3", None, None, PERFORMANCE, ignore)
 
     [(_, _, state)] = plugin.calls
     assert state is None
@@ -1674,8 +1994,8 @@ def test_render_fresh_loads_a_new_instance_per_call(loader: FakeLoader) -> None:
     first, second = FakePlugin(), FakePlugin()
     loader.queue.extend([first, second])
 
-    render_fresh("/S.vst3", None, None, PERFORMANCE)
-    render_fresh("/S.vst3", None, None, PERFORMANCE)
+    render_fresh("/S.vst3", None, None, PERFORMANCE, ignore)
+    render_fresh("/S.vst3", None, None, PERFORMANCE, ignore)
 
     assert len(loader.loads) == 2
     assert (len(first.calls), len(second.calls)) == (1, 1)
@@ -1689,7 +2009,7 @@ def test_render_fresh_reports_a_load_exception(
 ) -> None:
     loader.error = error
 
-    assert render_fresh("/S.vst3", None, None, PERFORMANCE) == NotLoaded(detail)
+    assert render_fresh("/S.vst3", None, None, PERFORMANCE, ignore) == NotLoaded(detail)
 
 
 def test_render_fresh_reports_a_rejected_state(loader: FakeLoader) -> None:
@@ -1697,7 +2017,7 @@ def test_render_fresh_reports_a_rejected_state(loader: FakeLoader) -> None:
     plugin.state_error = ValueError("bad state")
     loader.queue.append(plugin)
 
-    assert render_fresh("/S.vst3", None, b"state", PERFORMANCE) == NotLoaded("bad state")
+    assert render_fresh("/S.vst3", None, b"state", PERFORMANCE, ignore) == NotLoaded("bad state")
     assert plugin.calls == []
 
 
@@ -1707,7 +2027,7 @@ def test_render_fresh_reports_a_non_instrument(loader: FakeLoader, state: bytes 
     plugin.is_instrument = False
     loader.queue.append(plugin)
 
-    result = render_fresh("/S.vst3", None, state, PERFORMANCE)
+    result = render_fresh("/S.vst3", None, state, PERFORMANCE, ignore)
 
     assert result == NotLoaded("/S.vst3 is not an instrument")
     assert plugin.calls == []
@@ -1731,7 +2051,7 @@ def test_render_fresh_lets_a_processing_exception_escape(
     loader.queue.append(plugin)
 
     with pytest.raises(RuntimeError, match="boom"):
-        render_fresh("/S.vst3", None, state, PERFORMANCE)
+        render_fresh("/S.vst3", None, state, PERFORMANCE, ignore)
     assert len(plugin.calls) == failing_call
     assert len(plugin.rendered) == failing_call - 1
 
@@ -1753,7 +2073,7 @@ def test_render_job_writes_what_the_plugin_rendered(loader: FakeLoader, tmp_path
     loader.queue.append(FakePlugin(0.25))
     audio_path = tmp_path / "a.npy"
 
-    assert render_job(fake_job("audio_path", audio_path)) == {"status": "ok"}
+    assert render_job(fake_job("audio_path", audio_path), ignore) == {"status": "ok"}
 
     audio = read_raw_audio(audio_path, PERFORMANCE.samples)
     assert isinstance(audio, Audio)
@@ -1764,7 +2084,7 @@ def test_render_job_reports_a_load_exception(loader: FakeLoader, tmp_path: Path)
     loader.error = RuntimeError("bad bundle")
     audio_path = tmp_path / "a.npy"
 
-    assert render_job(fake_job("audio_path", audio_path)) == {
+    assert render_job(fake_job("audio_path", audio_path), ignore) == {
         "status": "load_failed",
         "detail": "bad bundle",
     }
@@ -1786,7 +2106,7 @@ def test_capture_job_previews_the_captured_state_on_a_new_instance(
     preview.on_call = check_editor
     preview_path = tmp_path / "p.npy"
 
-    result = capture_job(fake_job("preview_path", preview_path, b"start"))
+    result = capture_job(fake_job("preview_path", preview_path, b"start"), ignore)
 
     assert result == {"state": encode_state(EDITED)}
     [(messages, kwargs, _)] = editor_calls
@@ -1795,7 +2115,9 @@ def test_capture_job_previews_the_captured_state_on_a_new_instance(
     [(prime_messages, _, prime_state), (messages, _, state)] = preview.calls
     assert prime_messages == []
     assert prime_state == EDITED
-    assert message_values(messages) == message_values(list(performance_messages(PERFORMANCE)))
+    assert message_values(messages) == message_values(
+        list(performance_messages(PERFORMANCE.events, 0))
+    )
     assert state == EDITED
     assert editor_alive == [False, False]
     audio = read_raw_audio(preview_path, PERFORMANCE.samples)
@@ -1816,7 +2138,7 @@ def test_capture_job_reports_a_failed_restore(
     patch_plugin_loading(monkeypatch, load_once)
     preview_path = tmp_path / "p.npy"
 
-    assert capture_job(fake_job("preview_path", preview_path)) == {
+    assert capture_job(fake_job("preview_path", preview_path), ignore) == {
         "error": "cannot restore the captured state: gone"
     }
     assert not preview_path.exists()
@@ -1830,7 +2152,7 @@ def test_capture_job_refuses_a_preview_plugin_that_is_not_an_instrument(
     loader.queue.extend([FakePlugin(), preview])
     preview_path = tmp_path / "p.npy"
 
-    assert capture_job(fake_job("preview_path", preview_path)) == {
+    assert capture_job(fake_job("preview_path", preview_path), ignore) == {
         "error": "cannot restore the captured state: /S.vst3 is not an instrument"
     }
     assert preview.calls == []
@@ -2052,7 +2374,7 @@ def effect_job(tmp_path: Path, **fields: JsonValue) -> dict[str, JsonValue]:
 def test_render_effect_processes_audio_through_a_native_builtin(tmp_path: Path) -> None:
     output = tmp_path / "out.npy"
 
-    assert render_effect(effect_job(tmp_path)) == {"status": "ok"}
+    assert render_effect(effect_job(tmp_path), ignore) == {"status": "ok"}
 
     audio = read_raw_audio(output, 480)
     assert isinstance(audio, Audio)
@@ -2068,9 +2390,9 @@ def write_effect_control(tmp_path: Path, frames: int = 480, fill: float = 0.5) -
 def test_render_effect_sums_as_a_passthrough(tmp_path: Path) -> None:
     output = tmp_path / "out.npy"
 
-    assert render_effect(effect_job(tmp_path, builtin="sum", parameters={}, control_path=None)) == {
-        "status": "ok"
-    }
+    assert render_effect(
+        effect_job(tmp_path, builtin="sum", parameters={}, control_path=None), ignore
+    ) == {"status": "ok"}
 
     audio = read_raw_audio(output, 480)
     assert isinstance(audio, Audio)
@@ -2088,7 +2410,8 @@ def test_render_effect_ducks_while_the_control_is_loud(tmp_path: Path) -> None:
             builtin="duck",
             parameters={"attack_ms": 1, "release_ms": 100, "amount_db": 6},
             control_path=str(write_effect_control(tmp_path, fill=0.5)),
-        )
+        ),
+        ignore,
     ) == {"status": "ok"}
 
     audio = read_raw_audio(output, 480)
@@ -2106,7 +2429,7 @@ def test_render_effect_duck_without_a_control_passes_its_audio_through(
         None if control_fill is None else str(write_effect_control(tmp_path, fill=control_fill))
     )
 
-    assert render_effect(job) == {"status": "ok"}
+    assert render_effect(job, ignore) == {"status": "ok"}
 
     audio = read_raw_audio(output, 480)
     assert isinstance(audio, Audio)
@@ -2125,7 +2448,8 @@ def test_render_effect_duck_is_deterministic(tmp_path: Path) -> None:
                 parameters={"attack_ms": 5, "release_ms": 200, "amount_db": 9},
                 control_path=control,
                 output_path=str(output),
-            )
+            ),
+            ignore,
         ) == {"status": "ok"}
         return output.read_bytes()
 
@@ -2152,7 +2476,8 @@ def test_render_effect_duck_refuses_parameters_it_cannot_use(
             builtin="duck",
             parameters=parameters,
             control_path=str(write_effect_control(tmp_path)),
-        )
+        ),
+        ignore,
     )
 
     assert isinstance(result, dict)
@@ -2163,7 +2488,9 @@ def test_render_effect_duck_refuses_parameters_it_cannot_use(
 
 
 def test_render_effect_refuses_a_control_wire_for_any_other_recipe(tmp_path: Path) -> None:
-    result = render_effect(effect_job(tmp_path, control_path=str(write_effect_control(tmp_path))))
+    result = render_effect(
+        effect_job(tmp_path, control_path=str(write_effect_control(tmp_path))), ignore
+    )
 
     assert result == {
         "status": "load_failed",
@@ -2173,29 +2500,29 @@ def test_render_effect_refuses_a_control_wire_for_any_other_recipe(tmp_path: Pat
 
 def test_render_effect_reports_an_unusable_control_wire(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="the control wire's audio is unusable"):
-        render_effect(effect_job(tmp_path, control_path=str(tmp_path / "absent.npy")))
+        render_effect(effect_job(tmp_path, control_path=str(tmp_path / "absent.npy")), ignore)
 
 
 def test_render_effect_refuses_a_job_that_is_not_exactly_its_keys(tmp_path: Path) -> None:
     with pytest.raises(MalformedJobError):
-        render_effect({"path": None, "builtin": "Gain"})
+        render_effect({"path": None, "builtin": "Gain"}, ignore)
     with pytest.raises(MalformedJobError):
-        render_effect(effect_job(tmp_path, extra=1))
+        render_effect(effect_job(tmp_path, extra=1), ignore)
     with pytest.raises(MalformedJobError):
-        render_effect(effect_job(tmp_path, path=None, builtin=None))
+        render_effect(effect_job(tmp_path, path=None, builtin=None), ignore)
     with pytest.raises(MalformedJobError):
-        render_effect(effect_job(tmp_path, frames=0))
+        render_effect(effect_job(tmp_path, frames=0), ignore)
     with pytest.raises(MalformedJobError):
-        render_effect(effect_job(tmp_path, parameters=["gain_db"]))
+        render_effect(effect_job(tmp_path, parameters=["gain_db"]), ignore)
 
 
 def test_render_effect_reports_an_unusable_input(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="the effect's input is unusable"):
-        render_effect(effect_job(tmp_path, audio_path=str(tmp_path / "absent.npy")))
+        render_effect(effect_job(tmp_path, audio_path=str(tmp_path / "absent.npy")), ignore)
 
 
 def test_render_effect_reports_an_unknown_builtin_class(tmp_path: Path) -> None:
-    result = render_effect(effect_job(tmp_path, builtin="NoSuchEffect"))
+    result = render_effect(effect_job(tmp_path, builtin="NoSuchEffect"), ignore)
 
     assert result == {
         "status": "load_failed",
@@ -2222,7 +2549,9 @@ def test_render_effect_loads_a_path_plugin(loader: FakeLoader, tmp_path: Path) -
     plugin = FakeEffectPlugin(0.25)
     loader.queue.append(plugin)
 
-    assert render_effect(effect_job(tmp_path, path="/Drive.vst3", builtin=None)) == {"status": "ok"}
+    assert render_effect(effect_job(tmp_path, path="/Drive.vst3", builtin=None), ignore) == {
+        "status": "ok"
+    }
 
     assert loader.loads == [("/Drive.vst3", None, INITIALIZATION_TIMEOUT_S)]
     [(shape, rate, kwargs)] = plugin.calls
@@ -2234,7 +2563,7 @@ def test_render_effect_refuses_an_instrument_plugin(loader: FakeLoader, tmp_path
     plugin = FakePlugin()
     loader.queue.append(plugin)
 
-    assert render_effect(effect_job(tmp_path, path="/Serum.vst3", builtin=None)) == {
+    assert render_effect(effect_job(tmp_path, path="/Serum.vst3", builtin=None), ignore) == {
         "status": "load_failed",
         "detail": "/Serum.vst3 is not an effect",
     }
@@ -2244,7 +2573,7 @@ def test_render_effect_refuses_an_instrument_plugin(loader: FakeLoader, tmp_path
 def test_render_effect_reports_a_load_exception(loader: FakeLoader, tmp_path: Path) -> None:
     loader.error = RuntimeError("bad bundle")
 
-    assert render_effect(effect_job(tmp_path, path="/Drive.vst3", builtin=None)) == {
+    assert render_effect(effect_job(tmp_path, path="/Drive.vst3", builtin=None), ignore) == {
         "status": "load_failed",
         "detail": "bad bundle",
     }
@@ -2254,18 +2583,21 @@ def test_render_effect_lets_a_frame_mismatch_raise(loader: FakeLoader, tmp_path:
     loader.queue.append(FakeEffectPlugin(frames_off=1))
 
     with pytest.raises(ValueError, match="the effect returned"):
-        render_effect(effect_job(tmp_path, path="/Drive.vst3", builtin=None))
+        render_effect(effect_job(tmp_path, path="/Drive.vst3", builtin=None), ignore)
 
 
 def make_effect(
     tmp_path: Path,
     options: dict[str, JsonValue] | None = None,
     scratch: TempScratch | None = None,
+    limits: PedalboardLimits | None = None,
 ) -> PedalboardEffect:
+    options = options or {"builtin": "Gain", "parameters": {"gain_db": -6}}
+    if limits is not None:
+        config = effect_from_options("drive", options, tmp_path)
+        return PedalboardEffect(config, scratch or TempScratch(), limits, 1.0)
     context = adapter_context(tmp_path, tmp_path / "sounds", tmp_path / "renders", scratch)
-    return instrument_module.create_effect(
-        Identifier("drive"), options or {"builtin": "Gain", "parameters": {"gain_db": -6}}, context
-    )
+    return instrument_module.create_effect(Identifier("drive"), options, context)
 
 
 def test_the_effect_adapter_renders_headlessly_through_the_worker(tmp_path: Path) -> None:
@@ -2273,13 +2605,13 @@ def test_the_effect_adapter_renders_headlessly_through_the_worker(tmp_path: Path
     audio = Audio(np.full((2, 2400), 0.5, dtype=np.float32))
     out = tmp_path / "out.npy"
 
-    assert effect.render(EffectRenderRequest(audio, resolved_recipe(effect), out), 60) is None
+    assert effect.render(EffectRenderRequest(audio, resolved_recipe(effect), out)) is None
 
     rendered = read_raw_audio(out, 2400)
     assert isinstance(rendered, Audio)
     assert np.allclose(rendered.samples, 0.5 * 10 ** (-6 / 20))
     again = tmp_path / "again.npy"
-    assert effect.render(EffectRenderRequest(audio, resolved_recipe(effect), again), 60) is None
+    assert effect.render(EffectRenderRequest(audio, resolved_recipe(effect), again)) is None
     assert out.read_bytes() == again.read_bytes()
 
 
@@ -2292,8 +2624,8 @@ def test_the_duck_adapter_renders_a_control_wire_headlessly(tmp_path: Path) -> N
     dry = tmp_path / "dry.npy"
     resolved = resolved_recipe(effect)
 
-    assert effect.render(EffectRenderRequest(audio, resolved, out, control=control), 60) is None
-    assert effect.render(EffectRenderRequest(audio, resolved, dry), 60) is None
+    assert effect.render(EffectRenderRequest(audio, resolved, out, control=control)) is None
+    assert effect.render(EffectRenderRequest(audio, resolved, dry)) is None
 
     ducked = read_raw_audio(out, 2400)
     passthrough = read_raw_audio(dry, 2400)
@@ -2302,7 +2634,7 @@ def test_the_duck_adapter_renders_a_control_wire_headlessly(tmp_path: Path) -> N
     assert np.allclose(ducked.samples, 0.5 * 10 ** (-3 / 20))
     assert np.allclose(passthrough.samples, 0.5)
     repeat = tmp_path / "repeat.npy"
-    assert effect.render(EffectRenderRequest(audio, resolved, repeat, control=control), 60) is None
+    assert effect.render(EffectRenderRequest(audio, resolved, repeat, control=control)) is None
     assert out.read_bytes() == repeat.read_bytes()
 
 
@@ -2318,7 +2650,7 @@ def test_the_effect_adapter_refuses_a_control_wire_for_anything_but_duck(
         control=Audio(np.zeros((2, 2400), dtype=np.float32)),
     )
 
-    assert effect.render(request, 60) == RenderFailure(
+    assert effect.render(request) == RenderFailure(
         RenderFailureStatus.LOAD_FAILED,
         "effect 'drive' has no sidechain input, so it takes no control wire",
     )
@@ -2332,26 +2664,29 @@ def test_the_effect_adapter_maps_worker_failures(
         Audio(np.zeros((2, 2400), dtype=np.float32)), resolved_recipe(effect), tmp_path / "out.npy"
     )
 
-    def time_out(target: object, job: object, timeout_s: float | None) -> NoReturn:
-        raise WorkerTimedOutError("worker exceeded 3 seconds")
+    stopped = TimedOut("total", "process", 0, None, 3.0)
+
+    def time_out(target: object, job: object, watch: Watch | None) -> NoReturn:
+        raise WorkerTimedOutError(stopped)
 
     monkeypatch.setattr(instrument_module, "run_isolated", time_out)
-    assert effect.render(request, 3) == RenderFailure(
-        RenderFailureStatus.TIMED_OUT, "worker exceeded 3 seconds"
+    assert effect.render(request) == RenderFailure(
+        RenderFailureStatus.TIMED_OUT,
+        timed_out_detail(stopped, "running the effect", None, 1.0),
     )
 
-    def crash(target: object, job: object, timeout_s: float | None) -> NoReturn:
+    def crash(target: object, job: object, watch: Watch | None) -> NoReturn:
         raise WorkerCrashedError("exit code 1: the plugin exploded")
 
     monkeypatch.setattr(instrument_module, "run_isolated", crash)
-    assert effect.render(request, 3) == RenderFailure(
+    assert effect.render(request) == RenderFailure(
         RenderFailureStatus.CRASHED, "exit code 1: the plugin exploded"
     )
 
     monkeypatch.setattr(
-        instrument_module, "run_isolated", lambda target, job, timeout_s: {"status": "fine"}
+        instrument_module, "run_isolated", lambda target, job, watch: {"status": "fine"}
     )
-    assert effect.render(request, 3) == RenderFailure(RenderFailureStatus.CRASHED, MALFORMED_RESULT)
+    assert effect.render(request) == RenderFailure(RenderFailureStatus.CRASHED, MALFORMED_RESULT)
 
 
 def test_the_effect_adapter_refuses_a_payload_that_is_not_its_own(tmp_path: Path) -> None:
@@ -2362,8 +2697,7 @@ def test_the_effect_adapter_refuses_a_payload_that_is_not_its_own(tmp_path: Path
         effect.render(
             EffectRenderRequest(
                 Audio(np.zeros((2, 10), dtype=np.float32)), stranger, tmp_path / "o"
-            ),
-            60,
+            )
         )
 
 
@@ -2440,7 +2774,7 @@ def reference_loop(
 
 
 def test_render_group_pass_writes_every_member_whole(tmp_path: Path) -> None:
-    output = render_group_job(group_job(tmp_path))
+    output = render_group_job(group_job(tmp_path), ignore)
 
     assert output == {"status": "ok"}
     expected = reference_loop(1500, 0.5, 10 ** (-6 / 20), 10 ** (-12 / 20))
@@ -2463,7 +2797,7 @@ def test_render_group_visits_exactly_the_blocks_of_the_horizon(
         dict(members[2], recipe={"path": "/Drive.vst3", "builtin": None, "parameters": {}}),
     ]
 
-    assert render_group_job(job) == {"status": "ok"}
+    assert render_group_job(job, ignore) == {"status": "ok"}
 
     # The sum and the drive run per block, and nothing runs after the horizon ends.
     blocks = [(shape[1], rate, kwargs) for shape, rate, kwargs in plugin.calls]
@@ -2478,7 +2812,7 @@ def test_render_group_reports_the_member_that_cannot_load(tmp_path: Path) -> Non
     recipe = cast("dict[str, JsonValue]", members[2]["recipe"])
     recipe["builtin"] = "NoSuchEffect"
 
-    assert render_group_job(job) == {
+    assert render_group_job(job, ignore) == {
         "status": "load_failed",
         "detail": (
             "member 'loop.drive': module 'pedalboard_native' has no attribute 'NoSuchEffect'"
@@ -2494,7 +2828,7 @@ def test_render_group_refuses_a_control_edge_for_any_recipe_but_the_duck(
     members = cast("list[dict[str, JsonValue]]", job["members"])
     members[2]["control_path"] = str(control)
 
-    result = render_group_job(job)
+    result = render_group_job(job, ignore)
 
     assert isinstance(result, dict)
     fields = result
@@ -2532,7 +2866,7 @@ def test_render_group_refuses_a_job_that_is_not_exactly_its_laws(
     tmp_path: Path, job: dict[str, JsonValue], problem: str
 ) -> None:
     with pytest.raises(MalformedJobError, match=problem):
-        render_group_job(job)
+        render_group_job(job, ignore)
 
 
 def test_render_group_reports_an_unusable_input(tmp_path: Path) -> None:
@@ -2541,7 +2875,7 @@ def test_render_group_reports_an_unusable_input(tmp_path: Path) -> None:
     members[1]["input_path"] = str(tmp_path / "absent.npy")
 
     with pytest.raises(ValueError, match="the group member's input is unusable"):
-        render_group_job(job)
+        render_group_job(job, ignore)
 
 
 def group_request(tmp_path: Path, frames: int = 1200) -> GroupRenderRequest:
@@ -2577,7 +2911,7 @@ def group_request(tmp_path: Path, frames: int = 1200) -> GroupRenderRequest:
 def test_the_effect_adapter_renders_a_cycle_group_through_the_worker(tmp_path: Path) -> None:
     request = group_request(tmp_path)
 
-    assert make_effect(tmp_path).render_group(request, 60) is None
+    assert make_effect(tmp_path).render_group(request) is None
 
     expected = reference_loop(request.frames, 0.5, 10 ** (-6 / 20), 10 ** (-12 / 20))
     for name, reference in (
@@ -2595,7 +2929,7 @@ def test_the_group_job_the_adapter_sends_carries_every_member_and_path(
 ) -> None:
     seen: dict[str, JsonValue] = {}
 
-    def keep(target: object, job: dict[str, JsonValue], timeout_s: float) -> dict[str, str]:
+    def keep(target: object, job: dict[str, JsonValue], watch: Watch) -> dict[str, str]:
         seen.update(job)
         members = cast("list[dict[str, JsonValue]]", job["members"])
         for member in members:
@@ -2608,7 +2942,7 @@ def test_the_group_job_the_adapter_sends_carries_every_member_and_path(
     monkeypatch.setattr(instrument_module, "run_isolated", keep)
     request = group_request(tmp_path)
 
-    assert make_effect(tmp_path).render_group(request, 60) is None
+    assert make_effect(tmp_path).render_group(request) is None
 
     assert seen["frames"] == request.frames
     assert seen["wires"] == [
@@ -2647,7 +2981,7 @@ def test_the_group_adapter_maps_each_worker_failure(
 ) -> None:
     monkeypatch.setattr(instrument_module, "run_isolated", lambda *args: result)
 
-    assert make_effect(tmp_path).render_group(group_request(tmp_path), 60) == failure
+    assert make_effect(tmp_path).render_group(group_request(tmp_path)) == failure
 
 
 def test_the_group_adapter_refuses_a_control_edge_for_any_recipe_but_the_duck(
@@ -2662,7 +2996,7 @@ def test_the_group_adapter_refuses_a_control_edge_for_any_recipe_but_the_duck(
         ),
     )
 
-    failure = make_effect(tmp_path).render_group(steered, 60)
+    failure = make_effect(tmp_path).render_group(steered)
 
     assert failure == RenderFailure(
         RenderFailureStatus.LOAD_FAILED,
@@ -2685,7 +3019,7 @@ def test_the_group_adapter_refuses_a_payload_that_is_not_its_own(tmp_path: Path)
     )
 
     with pytest.raises(ValueError, match="not a Pedalboard effect payload"):
-        make_effect(tmp_path).render_group(stranger, 60)
+        make_effect(tmp_path).render_group(stranger)
 
 
 def test_the_worker_sends_only_whole_pitches_as_midi_notes() -> None:
@@ -2726,7 +3060,9 @@ def test_an_instrument_load_reports_the_missing_runtime(
     monkeypatch.setattr(worker_module, "missing_runtime", lambda error: "install the runtime")
     loader.error = RUNTIME_ERROR
 
-    assert render_fresh("/S.vst3", None, None, PERFORMANCE) == NotLoaded("install the runtime")
+    assert render_fresh("/S.vst3", None, None, PERFORMANCE, ignore) == NotLoaded(
+        "install the runtime"
+    )
 
 
 def test_a_group_member_load_reports_the_missing_runtime(
@@ -2739,7 +3075,7 @@ def test_a_group_member_load_reports_the_missing_runtime(
 
     monkeypatch.setattr(worker_module, "load_effect", refuse)
 
-    result = render_group_job(group_job(tmp_path))
+    result = render_group_job(group_job(tmp_path), ignore)
 
     assert isinstance(result, dict)
     assert result["status"] == "load_failed"
@@ -2754,10 +3090,332 @@ def test_the_effect_s_job_inputs_come_from_the_context_s_scratch(tmp_path: Path)
     audio = Audio(np.full((2, 2400), 0.5, dtype=np.float32))
 
     assert (
-        effect.render(EffectRenderRequest(audio, resolved_recipe(effect), tmp_path / "o.npy"), 60)
+        effect.render(EffectRenderRequest(audio, resolved_recipe(effect), tmp_path / "o.npy"))
         is None
     )
-    assert effect.render_group(group_request(tmp_path), 60) is None
+    assert effect.render_group(group_request(tmp_path)) is None
 
     assert len(port.made) == 2
     assert not any(made.exists() for made in port.made)
+
+
+# Rendering in chunks, and the markers the jobs report
+
+CHUNK = RENDER_CHUNK_SAMPLES
+
+
+@pytest.mark.parametrize(
+    "samples", [1, 100, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK, 2 * CHUNK + 511, 6 * SAMPLE_RATE]
+)
+def test_the_chunks_cover_the_samples_exactly_once(samples: int) -> None:
+    chunks = render_chunks(samples)
+
+    assert CHUNK % BUFFER_SIZE == 0
+    assert chunks[0][0] == 0
+    assert chunks[-1][1] == samples
+    assert all(end == start for (_, end), (start, _) in itertools.pairwise(chunks))
+    assert all(end - start == CHUNK for start, end in chunks[:-1])
+    assert 0 < chunks[-1][1] - chunks[-1][0] <= CHUNK
+
+
+# Events on the first and last sample of each chunk and of the performance, and a note and a
+# controller ramp that cross both boundaries.
+STRADDLING = Performance(
+    2 * CHUNK + 700,
+    (
+        Control(0, 74, 10),
+        NoteOn(0, 60, 100),
+        Control(CHUNK - 1, 74, 40),
+        NoteOn(CHUNK - 1, 64, 90),
+        NoteOff(CHUNK, 60),
+        Control(CHUNK, 74, 70),
+        NoteOn(CHUNK + 300, 67, 80),
+        NoteOff(2 * CHUNK - 1, 64),
+        Control(2 * CHUNK, 74, 100),
+        NoteOff(2 * CHUNK + 5, 67),
+        NoteOn(2 * CHUNK + 6, 72, 60),
+        NoteOff(2 * CHUNK + 699, 72),
+    ),
+)
+
+
+def test_every_event_is_in_exactly_one_chunk_at_its_chunk_relative_time() -> None:
+    chunks = chunk_events(STRADDLING)
+
+    assert [(start, end) for start, end, _ in chunks] == render_chunks(STRADDLING.samples)
+    assert [event for _, _, events in chunks for event in events] == list(STRADDLING.events)
+    assert [len(events) for _, _, events in chunks] == [4, 4, 4]
+    for start, end, events in chunks:
+        assert all(start <= event.sample < end for event in events)
+        messages = performance_messages(events, start)
+        assert [pedalboard_sample(m.dict()["time"]) for m in messages] == [
+            event.sample - start for event in events
+        ]
+        whole = performance_messages(events, 0)
+        # Only the time depends on where the chunk starts.
+        assert [m.dict() | {"time": 0} for m in messages] == [m.dict() | {"time": 0} for m in whole]
+
+
+class HeldNotePlugin:
+    """An instrument whose every sample depends on its absolute position, the notes held then,
+    and the controller's value, all of which it carries from one call to the next."""
+
+    is_instrument = True
+
+    def __init__(self, frames_off: int = 0) -> None:
+        self.frames_off = frames_off
+        self.position = 0
+        self.held: set[int] = set()
+        self.control = 0
+        self.calls = 0
+
+    def __call__(self, messages: list[object], **kwargs: object) -> np.ndarray:
+        assert kwargs["reset"] is False
+        duration = kwargs["duration"]
+        assert isinstance(duration, float)
+        frames = int(duration * SAMPLE_RATE)
+        self.calls += 1
+        fields = [m.dict() for m in messages]  # ty: ignore[unresolved-attribute]
+        level = np.zeros(frames)
+        cursor = 0
+        for field in [*fields, None]:
+            at = frames if field is None else pedalboard_sample(field["time"])
+            assert cursor <= at <= frames
+            level[cursor:at] = sum(self.held) + self.control / 127
+            cursor = at
+            if field is None:
+                break
+            if field["type"] == "note_on":
+                self.held.add(field["note"])
+            elif field["type"] == "note_off":
+                self.held.discard(field["note"])
+            else:
+                self.control = field["value"]
+        index = np.arange(self.position, self.position + frames)
+        self.position += frames
+        mono = (level * np.sin(index * 0.01)).astype(np.float32)
+        return np.stack([mono, -mono])[:, : frames - self.frames_off]
+
+
+def test_a_chunked_render_equals_one_call(loader: FakeLoader) -> None:
+    chunked = HeldNotePlugin()
+    loader.queue.append(chunked)  # ty: ignore[invalid-argument-type]
+    single = HeldNotePlugin()
+
+    audio = render_fresh("/S.vst3", None, None, STRADDLING, ignore)
+    one_call = single(
+        [*performance_messages(STRADDLING.events, 0)],
+        duration=render_duration_s(STRADDLING.samples),
+        reset=False,
+    )
+
+    assert (chunked.calls, single.calls) == (3, 1)
+    assert isinstance(audio, np.ndarray)
+    assert audio.dtype == np.float32
+    assert audio.shape == (2, STRADDLING.samples)
+    assert np.array_equal(audio, one_call)
+    # The note held across the first boundary sounds on both sides of it.
+    assert np.any(audio[:, CHUNK - 1 : CHUNK + 300] != 0)
+
+
+def test_a_chunk_of_the_wrong_shape_crashes_the_render(loader: FakeLoader, tmp_path: Path) -> None:
+    loader.queue.append(HeldNotePlugin(frames_off=1))  # ty: ignore[invalid-argument-type]
+    audio_path = tmp_path / "a.npy"
+
+    with pytest.raises(ValueError, match=r"the plugin returned \(2, 99\) for samples 0 to 100"):
+        render_job(fake_job("audio_path", audio_path), ignore)
+    assert not audio_path.exists()
+
+
+def watched(kind: JobKind, markers: Markers, plugins: int = 1) -> None:
+    """Assert that the adapter's watch for such a job accepts the markers, in order."""
+    watcher = Watcher(job_watch(PedalboardLimits(), kind, 1.0, plugins), 0.0)
+    for phase, done, total in markers.seen:
+        watcher.mark(phase, done, total, 0.0)
+
+
+def test_a_render_job_reports_its_load_each_chunk_and_its_write(
+    loader: FakeLoader, tmp_path: Path
+) -> None:
+    samples = 2 * CHUNK + 10
+    loader.queue.append(FakePlugin(0.25))
+    job = fake_job("audio_path", tmp_path / "a.npy", b"state")
+    job["performance"] = performance_to_data(Performance(samples, PERFORMANCE.events))
+    markers = Markers()
+
+    assert render_job(job, markers) == {"status": "ok"}
+
+    assert markers.seen == [
+        ("load", 0, None),
+        ("render", 0, samples),
+        ("render", CHUNK, samples),
+        ("render", 2 * CHUNK, samples),
+        ("render", samples, samples),
+        ("write", 0, None),
+    ]
+    watched("instrument", markers)
+    audio = read_raw_audio(tmp_path / "a.npy", samples)
+    assert isinstance(audio, Audio)
+    assert np.array_equal(audio.samples, np.full((2, samples), 0.25, np.float32))
+
+
+def test_a_render_reports_rendering_before_its_first_chunk(loader: FakeLoader) -> None:
+    """A plugin that hangs in the only chunk is then stopped while rendering, not loading."""
+    plugin = FakePlugin()
+    markers = Markers()
+    at_call: list[list[tuple[str, int, int | None]]] = []
+    plugin.on_call = lambda: at_call.append(list(markers.seen))
+    loader.queue.append(plugin)
+
+    render_fresh("/S.vst3", None, b"state", PERFORMANCE, markers)
+
+    # The no-MIDI block after the state restore is part of loading; the chunk is rendering.
+    assert at_call == [
+        [("load", 0, None)],
+        [("load", 0, None), ("render", 0, PERFORMANCE.samples)],
+    ]
+
+
+def test_a_render_that_cannot_load_reports_only_the_load(loader: FakeLoader) -> None:
+    loader.error = RuntimeError("bad bundle")
+    markers = Markers()
+
+    assert render_fresh("/S.vst3", None, None, PERFORMANCE, markers) == NotLoaded("bad bundle")
+    assert markers.seen == [("load", 0, None)]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"builtin": "sum", "parameters": {}},
+        {"builtin": "duck", "parameters": {"amount_db": 6}},
+        {"path": "/Drive.vst3", "builtin": None},
+    ],
+    ids=["native", "sum", "duck", "plugin"],
+)
+def test_an_effect_job_reports_its_load_its_processing_and_its_write(
+    loader: FakeLoader, tmp_path: Path, fields: dict[str, JsonValue]
+) -> None:
+    loader.queue.append(FakeEffectPlugin(0.25))
+    markers = Markers()
+
+    assert render_effect(effect_job(tmp_path, **fields), markers) == {"status": "ok"}
+
+    assert markers.seen == [("load", 0, None), ("process", 0, None), ("write", 0, None)]
+    watched("effect", markers)
+
+
+def test_a_group_job_reports_each_load_each_stretch_of_blocks_and_its_write(
+    tmp_path: Path,
+) -> None:
+    frames = CHUNK + 600
+    markers = Markers()
+
+    assert render_group_job(group_job(tmp_path, frames), markers) == {"status": "ok"}
+
+    assert markers.seen == [
+        ("load", 0, 3),
+        ("load", 1, 3),
+        ("load", 2, 3),
+        ("render", 0, frames),
+        ("render", CHUNK, frames),
+        ("render", frames, frames),
+        ("write", 0, None),
+    ]
+    watched("group", markers, plugins=3)
+
+
+def test_a_short_group_job_reports_its_one_stretch_once(tmp_path: Path) -> None:
+    markers = Markers()
+
+    assert render_group_job(group_job(tmp_path), markers) == {"status": "ok"}
+
+    assert markers.seen[3:] == [("render", 0, 1500), ("render", 1500, 1500), ("write", 0, None)]
+
+
+@pytest.mark.parametrize(
+    ("worker", "limits", "phase", "what"),
+    [
+        ("effect_hang_loading", PedalboardLimits(load_s=QUIET_S), "load", "loading the plugin"),
+        (
+            "effect_hang_processing",
+            PedalboardLimits(process_s=QUIET_S, process_s_per_audio_s=1e-9),
+            "process",
+            "running the effect",
+        ),
+        (
+            "effect_hang_writing",
+            PedalboardLimits(write_s=QUIET_S, write_s_per_audio_s=1e-9),
+            "write",
+            "writing the audio",
+        ),
+    ],
+)
+def test_an_effect_that_stops_progressing_times_out_in_its_phase(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: ModuleType,
+    worker: str,
+    limits: PedalboardLimits,
+    phase: str,
+    what: str,
+) -> None:
+    monkeypatch.setattr(instrument_module, "render_effect", getattr(workers, worker))
+    effect = make_effect(tmp_path, limits=limits)
+    audio = Audio(np.zeros((2, 2400), dtype=np.float32))
+    quiet_s = dict(job_watch(limits, "effect", 2400 / SAMPLE_RATE, 1).phases)[phase]
+    assert quiet_s == pytest.approx(QUIET_S)
+
+    failure = effect.render(EffectRenderRequest(audio, resolved_recipe(effect), tmp_path / "o.npy"))
+
+    expected = TimedOut("quiet", phase, 0, None, quiet_s)
+    assert failure == timed_out(timed_out_detail(expected, what, None, 1.0))
+
+
+@pytest.mark.parametrize(
+    ("worker", "limits", "stopped", "what", "progress"),
+    [
+        (
+            "group_hang_loading",
+            PedalboardLimits(load_s=QUIET_S),
+            TimedOut("quiet", "load", 1, 3, QUIET_S),
+            "loading the plugin",
+            "1 of 3 plugins",
+        ),
+        (
+            "group_hang_rendering",
+            PedalboardLimits(render_s=QUIET_S),
+            TimedOut("quiet", "render", 0, 1200, QUIET_S),
+            "rendering",
+            "0.0 of 0.0 s of audio",
+        ),
+    ],
+)
+def test_a_group_that_stops_progressing_times_out_in_its_phase(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: ModuleType,
+    worker: str,
+    limits: PedalboardLimits,
+    stopped: TimedOut,
+    what: str,
+    progress: str,
+) -> None:
+    monkeypatch.setattr(instrument_module, "render_group_job", getattr(workers, worker))
+    request = group_request(tmp_path)
+
+    failure = make_effect(tmp_path, limits=limits).render_group(request)
+
+    assert failure == timed_out(timed_out_detail(stopped, what, progress, 1.0))
+
+
+def test_a_group_s_watch_allows_a_load_for_each_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = watch_seen(monkeypatch, {"status": "load_failed", "detail": "stop here"})
+    request = group_request(tmp_path)
+
+    make_effect(tmp_path).render_group(request)
+
+    assert seen == [job_watch(PedalboardLimits(), "group", request.frames / SAMPLE_RATE, 3)]

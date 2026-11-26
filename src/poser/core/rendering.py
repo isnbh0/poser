@@ -199,7 +199,6 @@ class _RenderRun:
     plan: Plan
     store: SongStore
     audio_files: AudioFiles
-    timeout_s: float
     force: bool
     notify: Notify
     scratch: Scratch
@@ -218,7 +217,6 @@ def render_song(
     *,
     effects: Mapping[Identifier, Effect] = EMPTY_EFFECTS,
     scratch: Scratch,
-    timeout_s: float,
     force: bool,
     notify: Notify = ignore_progress,
 ) -> list[TrackResult]:
@@ -227,12 +225,13 @@ def render_song(
     The song's effect references are checked against the configured recipes first. Units render
     in plan order, every upstream unit first, so a unit reads stems its run just wrote or found
     current. A feedback graph's cycle group renders as one job, stepped through fixed blocks,
-    with the whole job under the one timeout. A node whose upstream did not produce a stem is not
-    rendered, and a group none of whose external inputs are met fails whole. Each rendering of a
-    track again after a late start is reported to `notify` as one line. Raises SongError for a
-    track or node naming an unknown effect recipe, SongBusyError when another run holds the
-    song's lock, and ValueError when the store's stem suffix differs from the audio files' or a
-    node's inputs do not sum to finite audio.
+    under its adapter's time limits for the whole job. Every adapter sets its own limits. A node
+    whose upstream did not produce a stem is not rendered, and a group none of whose external
+    inputs are met fails whole. Each rendering of a track again after a
+    late start is reported to `notify` as one line. Raises SongError for a track or node naming
+    an unknown effect recipe, SongBusyError when another run holds the song's lock, and
+    ValueError when the store's stem suffix differs from the audio files' or a node's inputs do
+    not sum to finite audio.
     """
     require_stem_format(renders, audio_files)
     with song_session(renders, song_id) as store:
@@ -242,7 +241,6 @@ def render_song(
             instruments,
             audio_files,
             effects,
-            timeout_s,
             scratch=scratch,
             force=force,
             notify=notify,
@@ -255,7 +253,6 @@ def _render(
     instruments: Mapping[Identifier, Instrument],
     audio_files: AudioFiles,
     effects: Mapping[Identifier, Effect],
-    timeout_s: float,
     *,
     scratch: Scratch,
     force: bool,
@@ -268,7 +265,7 @@ def _render(
     store.sweep()
     # Results from older stems must not survive a render.
     store.clear_latest()
-    run = _RenderRun(planned, store, audio_files, timeout_s, force, notify, scratch)
+    run = _RenderRun(planned, store, audio_files, force, notify, scratch)
     for unit in planned.units:
         for result in _render_unit(run, unit):
             run.results[result.track] = result
@@ -390,8 +387,8 @@ def _render_group(run: _RenderRun, unit: GroupUnit) -> tuple[Audio, ...] | _Fail
     The group is a strongly connected component the constructor admitted: effect and delay nodes
     holding every cycle, with the instantaneous graph acyclic. Each member's external inputs are
     summed as for any node, and the adapter steps the whole group through fixed blocks inside one
-    worker job, so the feedback buffers never become files and the render timeout covers the whole
-    job. A failure fails the whole group, since the loop needs every member.
+    worker job, so the feedback buffers never become files and the adapter's time limits cover
+    the whole job. A failure fails the whole group, since the loop needs every member.
     """
     found = _group_runner(unit.resolved)
     outputs: dict[NodeName, Audio] = {}
@@ -471,7 +468,7 @@ def _run_group(
             wires=unit.input.wires,
             outputs=tuple((name, Path(directory) / f"{name}.npy") for name in unit.nodes),
         )
-        failure = runner.render_group(request, run.timeout_s)
+        failure = runner.render_group(request)
         if failure is not None:
             return {}, failure
         try:
@@ -537,9 +534,9 @@ def _render_track_node(run: _RenderRun, unit: TrackUnit) -> Audio | _Failed:
     """Render a track node: the instrument plays the unit's performance into raw audio.
 
     A render whose sound begins late after its first note (`late_start_s`) is tried again, up to
-    RENDER_ATTEMPTS times, each attempt under its own timeout. A failed attempt is not retried. When
-    every attempt starts late by the same amount, the late start is the sound's own and the last
-    render is kept; otherwise the track fails as `late_start`.
+    RENDER_ATTEMPTS times, each attempt under the instrument's time limits anew. A failed attempt
+    is not retried. When every attempt starts late by the same amount, the late start is the
+    sound's own and the last render is kept; otherwise the track fails as `late_start`.
     """
     adapter, sound = unit.resolved.adapter, unit.resolved.resolved
     name, performance, notify = unit.name, unit.input.performance, run.notify
@@ -549,7 +546,7 @@ def _render_track_node(run: _RenderRun, unit: TrackUnit) -> Audio | _Failed:
         while True:
             path = Path(directory) / f"audio-{attempt}.npy"
             request = RenderRequest(sound, performance, path, attempt=attempt)
-            failure = adapter.render(request, run.timeout_s)
+            failure = adapter.render(request)
             if isinstance(failure, RenderFailure):
                 return _Failed(failure.status, failure.detail)
             audio = read_raw_audio(path, performance.samples)
@@ -601,7 +598,7 @@ def _render_effect_node(run: _RenderRun, unit: EffectUnit) -> Audio | _Failed:
         return _Failed(RenderFailureStatus.CRASHED, f"upstream wrote unusable audio: {error}")
     with run.scratch.directory() as directory:
         request = EffectRenderRequest(audio, recipe, Path(directory) / "audio.npy", control=control)
-        failure = adapter.render(request, run.timeout_s)
+        failure = adapter.render(request)
         if isinstance(failure, RenderFailure):
             return _Failed(failure.status, failure.detail)
         rendered = read_raw_audio(request.audio_path, frames)

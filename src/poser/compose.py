@@ -26,11 +26,12 @@ Deferred until adapters are published by other people: discovering adapters thro
 
 import copy
 import inspect
+import math
 import re
 import tomllib
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, cast, get_protocol_members
@@ -150,7 +151,7 @@ PRESETS: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType(
     }
 )
 DEFAULT_PRESET = "western"
-TOP_LEVEL_KEYS = frozenset({"instruments", "effects", "adapters", "guidance"})
+TOP_LEVEL_KEYS = frozenset({"instruments", "effects", "adapters", "guidance", "render"})
 ADAPTER_KEY = "adapter"  # An instrument table's spelling of `use`.
 GUIDE_KEY = "guide"  # An instrument table's note for the guide; compose's, not the adapter's.
 USE_KEY = "use"
@@ -220,6 +221,8 @@ class WorkspaceConfig:
     preset: str | None = None
     # The preset `[adapters] vocabularies` names, or None for an explicit list.
     vocabulary_preset: str | None = None
+    # `[render] patience`: multiplies every time limit an adapter sets on its renders.
+    patience: float = 1.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adapters", MappingProxyType(dict(self.adapters)))
@@ -377,6 +380,27 @@ def _guidance(path: Path, value: object) -> GuidanceConfig:
     return GuidanceConfig(advice)
 
 
+def _patience(path: Path, value: object) -> float:
+    """Read the optional `[render]` table, whose one key is `patience`."""
+    table = _table(value)
+    if table is None:
+        raise ConfigError(f"{path}: render: must be a table holding render.patience")
+    for key in table:
+        if key != "patience":
+            raise ConfigError(f"{path}: render.{key}: unknown key; use render.patience")
+    patience = table.get("patience", 1.0)
+    if (
+        isinstance(patience, bool)
+        or not isinstance(patience, (int, float))
+        or not math.isfinite(patience)
+        or patience <= 0
+    ):
+        raise ConfigError(
+            f"{path}: render.patience: must be a finite number above zero, got {patience!r}"
+        )
+    return float(patience)
+
+
 def read_config(path: Path) -> WorkspaceConfig:
     """Read and check a workspace config's structure, importing no adapter.
 
@@ -399,7 +423,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         if key not in TOP_LEVEL_KEYS:
             raise ConfigError(
                 f"{path}: {key}: unknown key; "
-                "use `instruments`, `effects`, `adapters`, and `guidance`"
+                "use `instruments`, `effects`, `adapters`, `guidance`, and `render`"
             )
     if "instruments" not in data:
         raise ConfigError(f"{path}: instruments: missing; name at least one instrument")
@@ -414,6 +438,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         _guidance(path, data.get("guidance", {})),
         preset=presets[FRAMEWORKS],
         vocabulary_preset=presets[VOCABULARIES],
+        patience=_patience(path, data.get("render", {})),
     )
 
 
@@ -421,11 +446,15 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
 
 
 class Composition:
-    """A workspace's adapters, each built on first use and kept."""
+    """A workspace's adapters, each built on first use and kept.
+
+    Every factory receives the given context with its `patience` replaced by the config's, so a
+    command that builds its own context still honours `[render] patience`.
+    """
 
     def __init__(self, config: WorkspaceConfig, context: AdapterContext) -> None:
         self._config = config
-        self._context = context
+        self._context = replace(context, patience=config.patience)
         self._built: dict[str, object] = {}
 
     @property

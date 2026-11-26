@@ -6,6 +6,7 @@ adapter-owned payloads as `Json`, names as name types, and failure statuses as e
 every collection is a tuple, so nothing a receiver does to a value can change what another sees.
 """
 
+import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -205,18 +206,32 @@ class AdapterContext:
     """What a factory may know about the workspace it builds an adapter for.
 
     A factory may keep `scratch` for the adapter's temporary directories; building the adapter
-    still creates none. Commands build contexts through `poser.compose.adapter_context`.
+    still creates none. Commands build contexts through `poser.compose.adapter_context`, and a
+    `Composition` hands its factories the context with the workspace's `[render] patience`.
     """
 
     root: Path  # The directory holding poser.toml. Relative option paths resolve against it.
     sounds_dir: Path
     renders_dir: Path
     scratch: Scratch = field(compare=False, repr=False)  # A service, not part of the workspace.
+    # Multiplies every time limit an adapter sets on its renders; above 1 on a slow machine.
+    patience: float = 1.0
 
     def __post_init__(self) -> None:
         for name in ("root", "sounds_dir", "renders_dir"):
             _require("AdapterContext", name, getattr(self, name), Path)
         _require("AdapterContext", "scratch", self.scratch, Scratch)
+        patience = self.patience
+        if (
+            isinstance(patience, bool)
+            or not isinstance(patience, (int, float))
+            or not math.isfinite(patience)
+            or patience <= 0
+        ):
+            raise ValueError(
+                f"AdapterContext.patience must be a finite number above zero, got {patience!r}"
+            )
+        object.__setattr__(self, "patience", float(patience))
 
 
 @runtime_checkable
@@ -347,6 +362,10 @@ class Instrument(Protocol):
       performance through `perform_for` and fails a track it cannot play as
       `unsupported_pitch`. `Performance` is public, so code outside the render path could still
       build a fractional one.
+    - `render` returns in bounded time, whatever the plugin or engine does. The instrument sets
+      its own limits, multiplied by the `AdapterContext.patience` its factory received, and stops
+      a render that passes them. `poser.core.watching` is the supported way to meet this: a
+      `Watch` holds the limits, and a `Watcher` applies them to the progress the render reports.
     """
 
     @property
@@ -376,7 +395,7 @@ class Instrument(Protocol):
         """
         ...
 
-    def render(self, request: RenderRequest, timeout_s: float) -> RenderFailure | None:
+    def render(self, request: RenderRequest) -> RenderFailure | None:
         """Render the performance on the sound, or return why it could not.
 
         Writes exactly `(NUM_CHANNELS, request.performance.samples)` float32 frames to
@@ -384,7 +403,8 @@ class Instrument(Protocol):
         and may leave the file absent. Returns only after every writer of `audio_path` has
         finished. Never raises for plugin failures; anything it raises is a poser bug.
         LOAD_FAILED means a plugin or state that does not load, CRASHED a worker that died, and
-        TIMED_OUT one past `timeout_s`.
+        TIMED_OUT a render the instrument stopped under its own limits, which scale with
+        `AdapterContext.patience`.
 
         The core renders a performance again when its first note comes out silent, with a higher
         `request.attempt`. An instrument may take more care on a later attempt, such as waiting
@@ -455,6 +475,9 @@ class Effect(Protocol):
     - `identity` is a recipe identity: equal when the render inputs are equal, without promising
       identical samples. It covers every input the adapter controls and can read cheaply.
     - `adapter_version` rises whenever the adapter's own code renders one identity differently.
+    - `render` returns in bounded time, whatever the plugin does. The effect sets its own limits,
+      multiplied by the `AdapterContext.patience` its factory received, and stops a render that
+      passes them. `poser.core.watching` is the supported way to meet this.
     """
 
     @property
@@ -475,7 +498,7 @@ class Effect(Protocol):
         """
         ...
 
-    def render(self, request: EffectRenderRequest, timeout_s: float) -> RenderFailure | None:
+    def render(self, request: EffectRenderRequest) -> RenderFailure | None:
         """Render the audio through the recipe, or return why it could not.
 
         Writes exactly as many frames as `request.audio` carries, at `SAMPLE_RATE` and
@@ -484,7 +507,8 @@ class Effect(Protocol):
         use is a LOAD_FAILED failure naming the recipe and the missing control input. Returns
         only after every writer of `audio_path` has finished. Never raises for plugin failures;
         anything it raises is a poser bug. LOAD_FAILED means a plugin or recipe that does not
-        load, CRASHED a worker that died, and TIMED_OUT one past `timeout_s`.
+        load, CRASHED a worker that died, and TIMED_OUT a render the effect stopped under its own
+        limits, which scale with `AdapterContext.patience`.
         """
         ...
 
@@ -608,6 +632,8 @@ class GroupEffect(Protocol):
     - It writes exactly `request.frames` float32 frames at `SAMPLE_RATE` and `NUM_CHANNELS` to
       every member's output path with `write_raw_audio`, or returns a RenderFailure naming the
       member that could not load, and may leave the files absent.
+    - `render_group` returns in bounded time, under the adapter's own limits as `render` does,
+      and `poser.core.watching` is the supported way to meet this.
     """
 
     @property
@@ -615,8 +641,12 @@ class GroupEffect(Protocol):
         """The adapter's name, such as `pedalboard`."""
         ...
 
-    def render_group(self, request: GroupRenderRequest, timeout_s: float) -> RenderFailure | None:
-        """Render the whole cycle group, or return why it could not."""
+    def render_group(self, request: GroupRenderRequest) -> RenderFailure | None:
+        """Render the whole cycle group, or return why it could not.
+
+        TIMED_OUT means a render the adapter stopped under its own limits, which scale with
+        `AdapterContext.patience`.
+        """
         ...
 
 

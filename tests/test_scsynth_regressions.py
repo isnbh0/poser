@@ -85,7 +85,7 @@ def test_invalid_render_payload_fails_without_spawn(
     monkeypatch.setattr("subprocess.run", _forbid_io)
     monkeypatch.setattr("subprocess.Popen", _forbid_io)
 
-    failure = instrument.render(request, 1.0)
+    failure = instrument.render(request)
 
     assert isinstance(failure, RenderFailure)
     assert failure.status is RenderFailureStatus.LOAD_FAILED

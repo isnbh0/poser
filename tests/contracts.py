@@ -4,6 +4,7 @@ Every audio a suite passes is at least TAIL_S long, the precondition of measurer
 """
 
 import dataclasses
+import inspect
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -103,10 +104,14 @@ def constant_audio(amplitude: float, frames: int = CONTRACT_FRAMES) -> Audio:
     return Audio(np.full((NUM_CHANNELS, frames), amplitude, dtype=np.float32))
 
 
-def check_instrument_contract(
-    instrument: object, ref: SoundRef, tmp_path: Path, timeout_s: float = 120.0
-) -> None:
-    """Check an Instrument: its listing resolves, identities repeat, and a render is usable."""
+def check_instrument_contract(instrument: object, ref: SoundRef, tmp_path: Path) -> None:
+    """Check an Instrument: its listing resolves, identities repeat, and a render is usable.
+
+    `render` takes the request alone and sets its own time limits, scaled by the
+    `AdapterContext.patience` its factory received. That a render returns in bounded time whatever
+    the plugin does is part of the contract; each adapter's own tests check it with a worker that
+    hangs, since this suite renders only a sound that works.
+    """
     assert isinstance(instrument, Instrument)
     assert isinstance(instrument.adapter_id, Identifier)
     assert isinstance(instrument.adapter_version, str)
@@ -132,7 +137,9 @@ def check_instrument_contract(
     song = Song(bpm=120, tracks=(Track("contract", str(ref), notes),))
     performance = perform(song.graph(), song.tracks[0])
     path = tmp_path / "contract-render.npy"
-    failure = instrument.render(RenderRequest(first, performance, path), timeout_s)
+    parameters = inspect.signature(instrument.render).parameters
+    assert len(parameters) == 1, f"render takes {list(parameters)}, not the request alone"
+    failure = instrument.render(RenderRequest(first, performance, path))
     assert failure is None, failure
     audio = read_raw_audio(path, performance.samples)
     assert isinstance(audio, Audio), audio

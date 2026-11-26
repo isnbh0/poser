@@ -1,5 +1,4 @@
-"""The entry decorator, exit codes, table layout, timeouts, and loading shared by poser's
-commands."""
+"""The entry decorator, exit codes, table layout, and loading shared by poser's commands."""
 
 import argparse
 import codecs
@@ -17,9 +16,6 @@ EXIT_SOME_FAILED = 1
 EXIT_BAD_CONFIG = 2
 # Another render-song or analyze-song holds the song's lock.
 EXIT_SONG_BUSY = 3
-
-# How long one worker may run a plugin before it counts as timed out.
-RENDER_TIMEOUT_S = 120.0
 
 # Every function `command` made, for the test that each console script is one.
 COMMANDS: set[Callable[..., int]] = set()

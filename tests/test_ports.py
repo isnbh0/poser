@@ -1,5 +1,6 @@
 """The request and result types of the ports and use cases check their rules when built."""
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +83,38 @@ def test_types_refuse_what_their_rules_forbid() -> None:
         AdapterContext("root", Path("sounds"), Path("renders"), TempScratch())  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="scratch"):
         AdapterContext(Path("root"), Path("sounds"), Path("renders"), "tmp")  # ty: ignore[invalid-argument-type]
+
+
+def context_with(patience: object) -> AdapterContext:
+    return AdapterContext(
+        Path("root"),
+        Path("sounds"),
+        Path("renders"),
+        TempScratch(),
+        patience,  # ty: ignore[invalid-argument-type]
+    )
+
+
+def test_an_adapter_context_s_patience_defaults_to_one_and_is_a_float() -> None:
+    default = AdapterContext(Path("root"), Path("sounds"), Path("renders"), TempScratch())
+    assert default.patience == 1.0
+    assert type(default.patience) is float
+
+    whole = context_with(3)
+    assert whole.patience == 3.0
+    assert type(whole.patience) is float
+    assert context_with(0.5).patience == 0.5
+    assert whole != default
+
+
+@pytest.mark.parametrize(
+    "patience", [0, 0.0, -1, -0.5, math.nan, math.inf, -math.inf, True, False, "2", None]
+)
+def test_an_adapter_context_refuses_a_patience_that_is_not_a_finite_number_above_zero(
+    patience: object,
+) -> None:
+    with pytest.raises(ValueError, match=r"AdapterContext\.patience"):
+        context_with(patience)
 
 
 def test_failure_types_take_only_their_own_status_family() -> None:

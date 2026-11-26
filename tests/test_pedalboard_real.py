@@ -2,6 +2,7 @@
 
 import base64
 import dataclasses
+import json
 import os
 import shutil
 import subprocess
@@ -29,7 +30,7 @@ from helpers import (
 
 from poser.adapters.filesystem import native
 from poser.adapters.pedalboard import instrument as instrument_module
-from poser.adapters.pedalboard.config import from_options
+from poser.adapters.pedalboard.config import RENDER_CHUNK_SAMPLES, PedalboardLimits, from_options
 from poser.adapters.pedalboard.formats import SavedFormat, SavedSound
 from poser.adapters.pedalboard.instrument import (
     PedalboardInstrument,
@@ -40,7 +41,14 @@ from poser.adapters.pedalboard.plugin_files import windows_binary
 from poser.adapters.pedalboard.state import component_state
 from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS, Audio, measure_peak_dbfs, read_raw_audio
 from poser.core.names import Identifier
-from poser.core.performance import NoteOff, NoteOn, Performance, perform
+from poser.core.performance import (
+    Control,
+    NoteOff,
+    NoteOn,
+    Performance,
+    perform,
+    performance_to_data,
+)
 from poser.core.ports import EffectRenderRequest, RenderRequest, ResolvedEffect, ResolvedSound
 from poser.core.rendering import late_start_s
 from poser.core.song import Note, Song, Track
@@ -57,7 +65,7 @@ def render(
 ) -> Audio:
     sound = instrument.resolve(ref)
     assert isinstance(sound, ResolvedSound), sound
-    failure = instrument.render(RenderRequest(sound, performance, path), 120)
+    failure = instrument.render(RenderRequest(sound, performance, path))
     assert failure is None, failure
     audio = read_raw_audio(path, performance.samples)
     assert isinstance(audio, Audio), audio
@@ -105,7 +113,12 @@ def test_a_windows_plugin_loads_from_its_binary_as_from_its_bundle(tmp_path: Pat
         assert plugin_version(binary) == version
         for index, path in enumerate((config.path, binary)):
             instrument = PedalboardInstrument(
-                dataclasses.replace(config, path=path), tmp_path / "sounds", REAL_FORMATS, native()
+                dataclasses.replace(config, path=path),
+                tmp_path / "sounds",
+                REAL_FORMATS,
+                native(),
+                PedalboardLimits(),
+                1.0,
             )
             ref = SoundRef(Identifier(item.name))
             audio = render(instrument, ref, performance, tmp_path / f"{item.name}-{index}.npy")
@@ -126,7 +139,12 @@ def test_a_plugin_loads_from_a_non_ascii_path(tmp_path: Path) -> None:
     copy = tmp_path / NON_ASCII_DIR / config.path.name
     shutil.copytree(config.path, copy, symlinks=True)
     instrument = PedalboardInstrument(
-        dataclasses.replace(config, path=copy), tmp_path / "sounds", REAL_FORMATS, native()
+        dataclasses.replace(config, path=copy),
+        tmp_path / "sounds",
+        REAL_FORMATS,
+        native(),
+        PedalboardLimits(),
+        1.0,
     )
     # Long enough for a plugin's latency to pass, unlike SHORT.
     performance = Performance(SAMPLE_RATE // 2, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 4, 60)))
@@ -165,7 +183,7 @@ def test_surge_restored_preset_keeps_its_first_note(tmp_path: Path, delay_sample
     assert isinstance(sound, ResolvedSound), sound
     path = tmp_path / "first-note.npy"
     # Exercise the actual adapter once: core retries or a diagnostic wrapper must not hide a miss.
-    failure = instrument.render(RenderRequest(sound, performance, path, attempt=1), 120)
+    failure = instrument.render(RenderRequest(sound, performance, path, attempt=1))
     assert failure is None, failure
     audio = read_raw_audio(path, performance.samples)
     assert isinstance(audio, Audio), audio
@@ -205,7 +223,7 @@ def test_surge_factory_presets_take_effect_headlessly(
 
     def measure(sound: ResolvedSound, label: str) -> HarmonicMetrics:
         path = tmp_path / f"{label}.npy"
-        failure = instrument.render(RenderRequest(sound, performance, path, attempt=1), 120)
+        failure = instrument.render(RenderRequest(sound, performance, path, attempt=1))
         assert failure is None, f"{label}: {failure}"
         audio = read_raw_audio(path, performance.samples)
         assert isinstance(audio, Audio), f"{label}: {audio}"
@@ -243,6 +261,134 @@ def test_surge_factory_presets_take_effect_headlessly(
         assert_sine_saw_pair(ignored_sine, ignored_saw)
 
 
+# Runs in a subprocess, so plugin code stays out of the test process. Renders one performance on
+# a new instance, prepared as `render_fresh` prepares it, and saves the audio. "single" makes one
+# plugin call over the whole performance; "chunked" is `render_fresh`.
+RENDER_ONCE = """
+import json
+import sys
+import numpy as np
+from poser.adapters.pedalboard.state import decode_state
+from poser.adapters.pedalboard.worker import (
+    BUFFER_SIZE,
+    load,
+    performance_messages,
+    render_duration_s,
+    render_fresh,
+)
+from poser.core.audio import SAMPLE_RATE
+from poser.core.performance import performance_from_data
+
+mode, out = sys.argv[1], sys.argv[2]
+job = json.load(open(sys.argv[3], encoding="utf-8"))
+state = decode_state(job["state"])
+performance = performance_from_data(job["performance"])
+if mode == "chunked":
+    audio = render_fresh(job["path"], None, state, performance, lambda *marker: None)
+else:
+    plugin = load(job["path"], None, state)
+    shape = dict(sample_rate=SAMPLE_RATE, num_channels=2, buffer_size=BUFFER_SIZE, reset=False)
+    plugin([], duration=render_duration_s(BUFFER_SIZE), **shape)
+    audio = plugin(
+        performance_messages(performance.events, 0),
+        duration=render_duration_s(performance.samples),
+        **shape,
+    )
+assert isinstance(audio, np.ndarray), audio
+np.save(out, audio)
+"""
+
+
+def test_a_chunked_render_equals_one_plugin_call_bit_for_bit(tmp_path: Path) -> None:
+    """Surge XT's `Init Sine` renders the same samples in chunks as in one plugin call.
+
+    Two single calls are compared first: a patch that does not repeat cannot show that chunking
+    changes nothing, so that is a failure naming the cause, and another repeatable patch must
+    take its place. A skip would leave the chunking unchecked.
+    """
+    composition = real_composition(tmp_path)
+    spec = require_instrument(composition, "surge")
+    config = from_options(spec.name, spec.spec.options, composition.context.root)
+    instrument = real_pedalboard_instruments(tmp_path)["surge"]
+    sine = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init Sine"))
+    assert isinstance(sine, ResolvedSound), sine
+    state = payload_state(sine.payload)
+    assert state, "Init Sine must resolve to nonempty state"
+
+    chunk = RENDER_CHUNK_SAMPLES
+    samples = 6 * SAMPLE_RATE
+    assert samples > 6 * chunk
+    # Notes and controller changes on the last sample of a chunk and the first of the next, notes
+    # held across one and across several boundaries, and a chord sounding over a boundary.
+    performance = Performance(
+        samples,
+        (
+            Control(0, 1, 0),
+            NoteOn(0, 57, 100),
+            Control(chunk - 1, 1, 40),
+            NoteOn(chunk - 1, 64, 90),
+            NoteOff(chunk, 57),
+            Control(chunk, 1, 90),
+            NoteOn(chunk + 20000, 69, 110),
+            NoteOff(2 * chunk - 1, 64),
+            Control(2 * chunk - 1, 74, 20),
+            Control(2 * chunk, 74, 110),
+            NoteOn(2 * chunk, 61, 80),
+            Control(3 * chunk + 7, 1, 127),
+            NoteOff(4 * chunk + 100, 69),
+            NoteOff(5 * chunk - 1, 61),
+            NoteOn(5 * chunk - 1, 72, 100),
+            Control(5 * chunk, 1, 0),
+            NoteOff(6 * chunk, 72),
+            NoteOn(6 * chunk, 45, 100),
+            NoteOff(samples - 1, 45),
+        ),
+    )
+    job_path = tmp_path / "job.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "path": str(config.path),
+                "state": state,
+                "performance": performance_to_data(performance),
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    def rendered(mode: str, label: str) -> np.ndarray:
+        out = tmp_path / f"{label}.npy"
+        subprocess.run(
+            [sys.executable, "-c", RENDER_ONCE, mode, str(out), str(job_path)],
+            check=True,
+            timeout=300,
+        )
+        audio = np.load(out)
+        assert audio.shape == (2, samples), label
+        assert audio.dtype == np.float32, label
+        return audio
+
+    first = rendered("single", "single-first")
+    second = rendered("single", "single-again")
+    chunked = rendered("chunked", "chunked")
+
+    versions = f"pedalboard {metadata.version('pedalboard')}, Surge {plugin_version(config.path)}"
+    assert measure_peak_dbfs(first) > SILENCE_DBFS, "Init Sine is silent"
+    # Every chunk sounds, so every chunk boundary is compared on audible samples.
+    for start in range(0, samples, chunk):
+        assert measure_peak_dbfs(first[:, start : start + chunk]) > SILENCE_DBFS, start
+    assert np.array_equal(first, second), (
+        f"Init Sine does not repeat between two single plugin calls ({versions}), so it cannot "
+        "show whether chunking changes the audio; name another repeatable patch for this test"
+    )
+    differing = np.flatnonzero(np.any(chunked != first, axis=0))
+    assert differing.size == 0, (
+        f"the chunked render differs from one plugin call at {differing.size} samples, first at "
+        f"sample {int(differing[0])} ({versions})"
+    )
+
+
 def captured_state(instrument_path: Path, tmp_path: Path) -> bytes:
     state_file = tmp_path / "state.b64"
     subprocess.run(
@@ -274,6 +420,8 @@ def test_a_captured_state_reaches_the_render(tmp_path: Path) -> None:
         sounds_dir,
         REAL_FORMATS,
         native(),
+        PedalboardLimits(),
+        1.0,
     )
 
     song = Song(bpm=60, tracks=(Track("lead", "surge", (Note(0, 60, 1.5, 100),)),))
@@ -300,7 +448,9 @@ def test_a_long_release_preset_is_silent_until_its_note(tmp_path: Path, preset: 
     composition = real_composition(tmp_path)
     spec = require_instrument(composition, "serum")
     config = from_options(spec.name, spec.spec.options, composition.context.root)
-    serum = PedalboardInstrument(config, tmp_path / "sounds", REAL_FORMATS, native())
+    serum = PedalboardInstrument(
+        config, tmp_path / "sounds", REAL_FORMATS, native(), PedalboardLimits(), 1.0
+    )
     note_on = NoteOn(SAMPLE_RATE // 2, 48, 100)
     performance = Performance(3 * SAMPLE_RATE // 2, (note_on, NoteOff(SAMPLE_RATE, 48)))
     first = note_on.sample
@@ -332,7 +482,7 @@ def test_each_effect_renders_as_many_frames_as_it_is_given(tmp_path: Path) -> No
         resolved = effect.resolve(name)
         assert isinstance(resolved, ResolvedEffect), resolved
         output = tmp_path / f"{name}.npy"
-        failure = effect.render(EffectRenderRequest(audio_in, resolved, output), 120)
+        failure = effect.render(EffectRenderRequest(audio_in, resolved, output))
         assert failure is None, f"{name}: {failure}"
         rendered = read_raw_audio(output, SAMPLE_RATE)
         assert isinstance(rendered, Audio), f"{name}: {rendered}"

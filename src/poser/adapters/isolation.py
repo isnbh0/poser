@@ -5,6 +5,11 @@ inherits the environment but not the changes the parent made to `sys.path` at ru
 target must live in an installed module or in one on `PYTHONPATH`. Isolation uses process groups
 and descriptor passing on macOS and Linux, and a Job Object on Windows (`isolation_windows`);
 `check_platform` names other platforms.
+
+A worker is timed out when it stops making progress, or runs past a loose cap
+(`poser.core.watching`). The target reports progress through the `report` it is given, after each
+unit of its own work; every call appends one line to a progress file that the parent reads while
+it waits. No side thread reports, because one would keep reporting while the work is stuck.
 """
 
 import contextlib
@@ -17,13 +22,14 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TypeGuard
+from typing import Protocol, TypeGuard
 
 from poser.adapters.filesystem import FileScratch, native
 from poser.adapters.windows_host import check_windows_host
 from poser.core.jsonvalue import JsonValue, is_json_value, json_object
 from poser.core.paths import child_cwd
 from poser.core.ports import PREREQUISITES_URL, UnsupportedPlatformError
+from poser.core.watching import Stopwatch, TimedOut, Watch, Watcher
 
 # The worker writes its stderr as UTF-8, whatever the locale, UTF-8 mode, or PYTHONIOENCODING.
 CHILD_CODE = (
@@ -32,6 +38,16 @@ CHILD_CODE = (
 )
 CREATE_SUSPENDED = 0x00000004
 WAIT_SLICE_S = 0.1
+PROGRESS_KEYS = {"phase", "done", "total"}
+
+
+class Report(Protocol):
+    """Reports a worker's progress: the phase it is in, and how much of that phase is done."""
+
+    def __call__(self, phase: str, done: int = 0, total: int | None = None) -> None: ...
+
+
+Target = Callable[[JsonValue, Report], JsonValue]
 
 
 class MalformedJobError(ValueError):
@@ -75,20 +91,36 @@ def check_platform() -> None:
 
 
 class WorkerTimedOutError(Exception):
-    """The worker exceeded its timeout."""
+    """The worker passed a limit of its watch. `timed_out` says which limit and where the worker
+    was; a caller words its failure from that, never from the message."""
+
+    def __init__(self, timed_out: TimedOut) -> None:
+        super().__init__(f"worker timed out: {timed_out.limit} limit in phase {timed_out.phase}")
+        self.timed_out = timed_out
 
 
 class WorkerCrashedError(Exception):
-    """The worker exited nonzero or wrote no readable result."""
+    """The worker exited nonzero, reported malformed progress, or wrote no readable result."""
 
 
-def run_isolated(
-    target: Callable[[JsonValue], JsonValue], job: JsonValue, timeout_s: float | None
-) -> JsonValue:
-    """Call `target(job)` in a child process and return its JSON result.
+def run_isolated(target: Target, job: JsonValue, watch: Watch | None) -> JsonValue:
+    """Call `target(job, report)` in a child process and return its JSON result.
 
-    `target` must be a module-level function of an importable module. `timeout_s=None` waits for
-    as long as the child runs, as when it shows a plugin window.
+    `target` must be a module-level function of an importable module. It calls
+    `report(phase, done, total)` after each unit of work it completes. `watch` names the phases
+    in the order they may occur and how long the worker may go without progress in each; a worker
+    that passes a limit is killed and `WorkerTimedOutError` raised. A marker is progress when it
+    names a later phase, or the same phase with a larger `done`; a repeated marker is not. A
+    marker the watch does not allow, such as an undeclared phase or one that moves backwards, is
+    a bug in the target: `WorkerCrashedError` is raised, whether the marker is read while the
+    worker runs, which kills it, or after it exits, and whatever the exit code and the result.
+    `watch=None` waits for as long as the child runs, as when it shows a plugin window; the
+    target still reports, and nothing reads it.
+
+    Each report appends one line to `progress.jsonl` beside the job, in one unbuffered write. The
+    parent waits in slices of `WAIT_SLICE_S` seconds and reads the file's new complete lines
+    after each. It measures time with a `Stopwatch`, so a stretch in which poser itself did not
+    run, such as the machine sleeping, does not count against the worker.
 
     The result goes to a file because plugins may print to stdout. Stdout and stderr avoid pipes,
     so a helper process left running by a plugin cannot hold them open and make a finished worker
@@ -135,8 +167,10 @@ def run_isolated(
     with FileScratch(native(), patient=False).directory() as directory:
         job_path = Path(directory) / "job.json"
         result_path = Path(directory) / "result.json"
+        progress_path = Path(directory) / "progress.jsonl"
         stderr_path = Path(directory) / "stderr.txt"
         job_path.write_text(json.dumps(job, allow_nan=False), encoding="utf-8", newline="\n")
+        progress_path.write_bytes(b"")
         cwd = child_cwd(Path(directory))
         command = [
             sys.executable,
@@ -147,11 +181,13 @@ def run_isolated(
             qualname,
             str(job_path),
             str(result_path),
+            str(progress_path),
         ]
+        progress = None if watch is None else _Progress(progress_path, watch)
         if sys.platform == "win32":
-            returncode = _run_in_job(command, stderr_path, result_path, timeout_s, cwd)
+            returncode = _run_in_job(command, stderr_path, result_path, progress, cwd)
         else:
-            returncode = _run_in_group(command, stderr_path, timeout_s, cwd)
+            returncode = _run_in_group(command, stderr_path, progress, cwd)
 
         if returncode != 0:
             # Native code in the worker can write any bytes to its stderr.
@@ -169,12 +205,70 @@ def run_isolated(
         return result
 
 
-def _timed_out(timeout_s: float | None) -> WorkerTimedOutError:
-    return WorkerTimedOutError(f"worker exceeded {timeout_s:g} seconds")
+def _malformed(what: str) -> WorkerCrashedError:
+    return WorkerCrashedError(f"worker reported malformed progress: {what}")
+
+
+class _Progress:
+    """The parent's view of one worker's progress: its markers so far, applied to its watch.
+
+    Built just before the worker is spawned, which is when its watched time starts.
+    """
+
+    def __init__(self, path: Path, watch: Watch) -> None:
+        self._path = path
+        self._offset = 0
+        self._stopwatch = Stopwatch(time.monotonic())
+        self._watcher = Watcher(watch, 0.0)
+
+    def _take(self, watched: float) -> None:
+        """Give the watcher the file's new complete lines, as markers observed at `watched`. A
+        trailing line without its newline waits for the next read."""
+        with self._path.open("rb") as file:
+            file.seek(self._offset)
+            new = file.read()
+        complete = new[: new.rfind(b"\n") + 1]
+        self._offset += len(complete)
+        for line in complete.splitlines():
+            try:
+                marker: object = json.loads(line)
+            except ValueError as error:
+                raise _malformed(repr(line)) from error
+            fields = json_object(marker)
+            if fields is None or set(fields) != PROGRESS_KEYS:
+                raise _malformed(repr(line))
+            phase, done, total = fields["phase"], fields["done"], fields["total"]
+            if (
+                not isinstance(phase, str)
+                or not isinstance(done, int)
+                or not (total is None or isinstance(total, int))
+            ):
+                raise _malformed(repr(line))
+            try:
+                self._watcher.mark(phase, done, total, watched)
+            except ValueError as error:
+                raise _malformed(str(error)) from error
+
+    def observe(self) -> None:
+        """Read the stopwatch once and the new markers, after one wait slice.
+
+        Raises WorkerCrashedError for a malformed marker and WorkerTimedOutError when the worker
+        has passed a limit.
+        """
+        watched = self._stopwatch.read(time.monotonic())
+        self._take(watched)
+        timed_out = self._watcher.check(watched)
+        if timed_out is not None:
+            raise WorkerTimedOutError(timed_out)
+
+    def finish(self) -> None:
+        """Read the file to its end once the worker has exited, so a malformed marker counts
+        whether or not it was written just before the exit. Raises WorkerCrashedError for one."""
+        self._take(self._stopwatch.read(time.monotonic()))
 
 
 def _run_in_group(
-    command: list[str], stderr_path: Path, timeout_s: float | None, cwd: str | None
+    command: list[str], stderr_path: Path, progress: _Progress | None, cwd: str | None
 ) -> int:
     """Run the worker as the leader of a new session, passing it the lifeline's read end, and
     return its exit code."""
@@ -195,13 +289,17 @@ def _run_in_group(
         finally:
             os.close(read_fd)
         try:
-            return process.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired as error:
-            _end_worker(process)
-            raise _timed_out(timeout_s) from error
+            returncode = _wait_in_slices(process, progress)
         except BaseException:
             _end_worker(process)
             raise
+        # The worker is reaped, so its PID no longer names its group, and nothing here can kill
+        # what it left there. A worker that failed left its watcher, which ends the group when
+        # the lifeline closes below; one that wrote its result ended its watcher, so its helpers
+        # outlive a malformed marker found now as they outlive a clean exit.
+        if progress is not None:
+            progress.finish()
+        return returncode
     finally:
         os.close(write_fd)
 
@@ -210,7 +308,7 @@ def _run_in_job(
     command: list[str],
     stderr_path: Path,
     result_path: Path,
-    timeout_s: float | None,
+    progress: _Progress | None,
     cwd: str | None,
 ) -> int:
     """Run the worker in a Job Object, created suspended and assigned before it runs, and return
@@ -236,17 +334,21 @@ def _run_in_job(
                     creationflags=CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP,
                 )
             job.start(process.pid)
-            returncode = _wait_in_slices(process, timeout_s)
-        except BaseException as error:
+            returncode = _wait_in_slices(process, progress)
+        except BaseException:
             if process is not None:
                 try:
                     job.kill()
                 finally:
                     process.kill()
                     process.wait()
-            if isinstance(error, subprocess.TimeoutExpired):
-                raise _timed_out(timeout_s) from error
             raise
+        if progress is not None:
+            try:
+                progress.finish()
+            except WorkerCrashedError:
+                job.kill()
+                raise
         if returncode == 0 and result_path.exists():
             job.release()
         else:
@@ -256,22 +358,21 @@ def _run_in_job(
         job.close()
 
 
-def _wait_in_slices(process: subprocess.Popen[bytes], timeout_s: float | None) -> int:
-    """Wait for `process` as `Popen.wait` does, in slices of at most `WAIT_SLICE_S` seconds.
+def _wait_in_slices(process: subprocess.Popen[bytes], progress: _Progress | None) -> int:
+    """Wait for `process` in slices of `WAIT_SLICE_S` seconds, observing its progress after each,
+    and return its exit code. Without `progress`, wait for as long as it runs.
+
+    Raises what `_Progress.observe` raises, leaving the process running for the caller to kill.
 
     On Windows, `Popen.wait` makes one `WaitForSingleObject` call, and Python raises
     KeyboardInterrupt only once that call returns, so a single long wait would hold Ctrl+C back.
     """
-    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     while True:
-        slice_s = WAIT_SLICE_S
-        if deadline is not None:
-            slice_s = max(0.0, min(slice_s, deadline - time.monotonic()))
         try:
-            return process.wait(timeout=slice_s)
+            return process.wait(timeout=WAIT_SLICE_S)
         except subprocess.TimeoutExpired:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise
+            if progress is not None:
+                progress.observe()
 
 
 def _end_worker(process: subprocess.Popen[bytes]) -> None:
@@ -310,7 +411,9 @@ def child_main() -> None:
     """Run in the child: call the target named on the command line and write its result.
 
     An exception propagates, so the child exits nonzero with the error as its last stderr line.
-    On macOS and Linux, the last argument is the lifeline. Before importing the target, while the
+    The target's `report` appends one line per call to the progress file, in a single unbuffered
+    write, so the parent never reads half a marker as a whole one. On macOS and Linux, the last
+    argument is the lifeline. Before importing the target, while the
     worker is still single-threaded, it forks a watcher that keeps the lifeline and kills the
     group at EOF; the worker closes its own copy, so processes the target starts never hold it.
     After writing the result, the worker ends the watcher, so the EOF that follows leaves its
@@ -319,13 +422,19 @@ def child_main() -> None:
     lifeline.
     """
     if sys.platform == "win32":
-        module_name, qualname, job_path, result_path = sys.argv[1:]
+        module_name, qualname, job_path, result_path, progress_path = sys.argv[1:]
         watcher = None
     else:
-        module_name, qualname, job_path, result_path, lifeline = sys.argv[1:]
+        module_name, qualname, job_path, result_path, progress_path, lifeline = sys.argv[1:]
         watcher = _start_watcher(int(lifeline))
     target = getattr(importlib.import_module(module_name), qualname)
-    result = target(json.loads(Path(job_path).read_text(encoding="utf-8")))
+    with Path(progress_path).open("ab", buffering=0) as progress:
+
+        def report(phase: str, done: int = 0, total: int | None = None) -> None:
+            marker = {"phase": phase, "done": done, "total": total}
+            progress.write(json.dumps(marker).encode("utf-8") + b"\n")
+
+        result = target(json.loads(Path(job_path).read_text(encoding="utf-8")), report)
     Path(result_path).write_text(
         json.dumps(result, allow_nan=False), encoding="utf-8", newline="\n"
     )

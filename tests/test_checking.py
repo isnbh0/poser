@@ -22,7 +22,7 @@ NAME = Identifier("synth")
 
 def check(sound: FakeSound | None) -> tuple[FakeInstrument, CheckResult]:
     instrument = FakeInstrument(NAME, {} if sound is None else {None: sound})
-    return instrument, check_instrument(instrument, NAME, timeout_s=10.0, scratch=TempScratch())
+    return instrument, check_instrument(instrument, NAME, scratch=TempScratch())
 
 
 def analysis(result: CheckResult) -> CheckAnalysis:
@@ -133,7 +133,7 @@ def test_a_check_directory_that_cannot_be_removed_keeps_the_result() -> None:
     scratch = TempScratch(fail_removal=True)
     instrument = FakeInstrument(NAME, {None: FakeSound()})
 
-    result = check_instrument(instrument, NAME, timeout_s=10.0, scratch=scratch)
+    result = check_instrument(instrument, NAME, scratch=scratch)
 
     assert result == check(FakeSound())[1]
     (made,) = scratch.made

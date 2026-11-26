@@ -26,6 +26,10 @@ non-realtime. A track names one of its sounds as `<instrument>:<source>/<path>`,
 - This adapter provides no effect recipes and no `save-sound` capture.
 - The `scsynth` option names the engine binary, whose path varies by install. Without it, sounds
   still list and resolve, and renders fail with `load_failed`.
+- A render fails with `timed_out` when the engine takes longer than 120 seconds to open its
+  output, when 60 seconds pass without a further second of audio written, or when the whole run
+  passes its overall limit. On a slow machine, `[render] patience` in `poser.toml` multiplies
+  every limit.
 - The engine loads UGens from its own `plugins` folder, the SuperCollider `Extensions` folders,
   and the folders `SC_PLUGIN_PATH` names, so a synthdef can use extension UGens such as
   sc3-plugins'. A sound's identity covers its synthdef and sidecar, not the engine or its

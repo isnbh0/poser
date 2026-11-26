@@ -8,7 +8,8 @@ will read, so an equal identity means an equal render input.
 
 `render` runs one `scsynth -N` subprocess: the process boundary is the isolation, so no worker
 machinery is needed. The render is total: exact frames or an exact failure, never an exception
-for an engine fault.
+for an engine fault. The engine writes its output file as it renders, so the render watches that
+file grow and stops an engine that makes no progress within its `ScsynthLimits`.
 """
 
 import json
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -43,7 +45,15 @@ from poser.core.ports import (
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
 from poser.core.text import AUTHORED_ENCODING
-from poser_scsynth.config import BUILTIN_SOURCE, SAVED_SOURCE, ScsynthConfig, from_options
+from poser.core.watching import START, Stopwatch, TimedOut, Watch, Watcher, timed_out_detail
+from poser_scsynth.config import (
+    BUILTIN_SOURCE,
+    RENDER_PHASE,
+    SAVED_SOURCE,
+    ScsynthConfig,
+    ScsynthLimits,
+    from_options,
+)
 from poser_scsynth.formats import SoundRecipe
 from poser_scsynth.scores import compile_score
 from poser_scsynth.synthdefs import VOICE_BYTES, VOICE_META, VOICE_NAME
@@ -62,6 +72,10 @@ BUILTIN_SOUND = f"{BUILTIN_SOURCE}/{VOICE_NAME}"
 DEFAULT_DESCRIPTION = "built-in sound"
 SOUND_DESCRIPTION = "synth definition"
 STDERR_TAIL = 500
+# How long one wait on the engine lasts before its output file is measured again.
+WAIT_SLICE_S = 0.1
+# The bytes of one second of the engine's output: 32-bit float frames.
+OUTPUT_BYTES_PER_S = 4 * NUM_CHANNELS * SAMPLE_RATE
 
 
 @dataclass(frozen=True)
@@ -203,16 +217,81 @@ def scratch(renders_dir: Path) -> Path:
     return renders_dir
 
 
+def output_size(path: Path) -> int:
+    """The bytes in the engine's output file so far; 0 when there is no file to read.
+
+    The size comes from an open handle, which is current on every platform while another
+    process writes the file.
+    """
+    try:
+        with path.open("rb") as file:
+            return file.seek(0, os.SEEK_END)
+    except OSError:
+        return 0
+
+
+def wait_watched(
+    process: subprocess.Popen[bytes], output_path: Path, watch: Watch, step_bytes: int
+) -> TimedOut | None:
+    """Wait for the engine to exit, and return the limit it passed if it passed one first.
+
+    The output file's first bytes, and then each further `step_bytes` it gains, are markers of
+    the render phase. The process is still running when a `TimedOut` is returned.
+    """
+    stopwatch = Stopwatch(time.monotonic())
+    watcher = Watcher(watch, 0.0)
+    written = 0
+    while True:
+        try:
+            process.wait(timeout=WAIT_SLICE_S)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            return None
+        watched = stopwatch.read(time.monotonic())
+        size = output_size(output_path)
+        if size > 0 and (written == 0 or size >= written + step_bytes):
+            written = size
+            watcher.mark(RENDER_PHASE, size, None, watched)
+        timed_out = watcher.check(watched)
+        if timed_out is not None:
+            return timed_out
+
+
+def timed_out_failure(timed_out: TimedOut, audio_s: float, patience: float) -> RenderFailure:
+    """The failure for an engine stopped at `timed_out` while rendering `audio_s` of audio."""
+    if timed_out.phase == START:
+        detail = timed_out_detail(timed_out, "starting scsynth", None, patience)
+    else:
+        # The file's few header bytes are ignored, and the engine renders a little past the
+        # request's end, so the account stops at the request's length.
+        done_s = min(timed_out.done / OUTPUT_BYTES_PER_S, audio_s)
+        progress = f"about {done_s:.1f} of {audio_s:.1f} s of audio"
+        detail = timed_out_detail(timed_out, "rendering", progress, patience)
+    return RenderFailure(RenderFailureStatus.TIMED_OUT, detail)
+
+
 class ScsynthInstrument:
-    """A SuperCollider engine, its sound sources, and the sounds saved with save-sound."""
+    """A SuperCollider engine, its sound sources, and the sounds saved with save-sound.
+
+    `limits` are the render limits at patience 1, and `patience` multiplies them.
+    """
 
     def __init__(
-        self, config: ScsynthConfig, sounds_dir: Path, renders_dir: Path, scratch: Scratch
+        self,
+        config: ScsynthConfig,
+        sounds_dir: Path,
+        renders_dir: Path,
+        scratch: Scratch,
+        limits: ScsynthLimits,
+        patience: float,
     ) -> None:
         self._config = config
         self._sounds_dir = sounds_dir
         self._renders_dir = renders_dir
         self._scratch = scratch
+        self._limits = limits
+        self._patience = patience
         self._lock = threading.Lock()
         self._scan: SourceScan | None = None
 
@@ -292,7 +371,7 @@ class ScsynthInstrument:
             return SoundFailure(SoundFailureStatus.LOAD_FAILED, f"sound {ref}: {error}")
         return ResolvedSound(ref, recipe.identity(ADAPTER_VERSION), recipe.payload)
 
-    def render(self, request: RenderRequest, timeout_s: float) -> RenderFailure | None:
+    def render(self, request: RenderRequest) -> RenderFailure | None:
         try:
             recipe = SoundRecipe.from_payload(request.sound.payload)
         except ValueError as error:
@@ -305,11 +384,12 @@ class ScsynthInstrument:
                 RenderFailureStatus.LOAD_FAILED, f"scsynth binary {scsynth} is missing"
             )
         score = compile_score(recipe, request.performance, SAMPLE_RATE)
+        audio_s = request.performance.samples / SAMPLE_RATE
         self._renders_dir.mkdir(parents=True, exist_ok=True)
         with self._scratch.directory(
             parent=scratch(self._renders_dir), prefix=".scsynth-"
         ) as directory:
-            failure = self._run(scsynth, score, Path(directory), timeout_s)
+            failure = self._run(scsynth, score, Path(directory), audio_s)
             if failure is not None:
                 return failure
             with warnings.catch_warnings():
@@ -328,7 +408,7 @@ class ScsynthInstrument:
         return self._write(request, data)
 
     def _run(
-        self, scsynth: Path, score: bytes, directory: Path, timeout_s: float
+        self, scsynth: Path, score: bytes, directory: Path, audio_s: float
     ) -> RenderFailure | None:
         """Run one `scsynth -N` subprocess and return why it failed, or None when it finished.
 
@@ -338,6 +418,11 @@ class ScsynthInstrument:
         UTF-16, so a non-ASCII renders or temporary directory never passes through that `fopen`.
         `scratch` keeps `directory` within `poser.core.paths.CREATE_PROCESS_CWD_LIMIT` characters
         when it is under the renders directory.
+
+        The engine's stdout and stderr go to files in `directory`, never to pipes: a dense score
+        prints enough to fill a pipe nobody drains, which would stall the engine. An engine that
+        passes a limit of the watch for `audio_s` seconds of audio is killed and reaped, and so
+        is one still running when an exception, such as an interrupt, ends the wait.
         """
         (directory / "score.osc").write_bytes(score)
         output_path = directory / "output.wav"
@@ -358,28 +443,37 @@ class ScsynthInstrument:
             "-o",
             str(NUM_CHANNELS),
         ]
-        try:
-            # subprocess.run kills and reaps the child before raising TimeoutExpired.
-            finished = subprocess.run(
-                command,
-                timeout=timeout_s,
-                capture_output=True,
-                check=False,
-                cwd=str(directory),
-            )
-        except subprocess.TimeoutExpired as error:
-            return RenderFailure(RenderFailureStatus.TIMED_OUT, f"scsynth: {error}")
-        except OSError as error:
-            return RenderFailure(RenderFailureStatus.LOAD_FAILED, f"cannot start scsynth: {error}")
-        if finished.returncode != 0:
+        watch = self._limits.watch(audio_s).scaled(self._patience)
+        step_bytes = max(1, round(self._limits.step_audio_s * OUTPUT_BYTES_PER_S))
+        stdout_path = directory / "stdout.log"
+        stderr_path = directory / "stderr.log"
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+            try:
+                process = subprocess.Popen(
+                    command, stdout=stdout, stderr=stderr, cwd=str(directory)
+                )
+            except OSError as error:
+                return RenderFailure(
+                    RenderFailureStatus.LOAD_FAILED, f"cannot start scsynth: {error}"
+                )
+            try:
+                timed_out = wait_watched(process, output_path, watch, step_bytes)
+                if timed_out is not None:
+                    process.kill()
+                    process.wait()
+                    return timed_out_failure(timed_out, audio_s, self._patience)
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+        messages = (stdout_path.read_bytes() + stderr_path.read_bytes()).decode(errors="replace")
+        if process.returncode != 0:
             # What went wrong lands on stdout, as the message scan of a finished render below
             # assumes; the engine's stderr rarely names it.
-            tail = (finished.stdout + finished.stderr).decode(errors="replace")
-            detail = f"scsynth exited {finished.returncode}: {tail[-STDERR_TAIL:].strip()}"
+            detail = f"scsynth exited {process.returncode}: {messages[-STDERR_TAIL:].strip()}"
             return RenderFailure(RenderFailureStatus.CRASHED, detail)
         # scsynth reports command/load errors on stdout and can still exit zero with silence.
         # Unknown control names are ignored by the engine and do not produce these diagnostics.
-        messages = (finished.stdout + finished.stderr).decode(errors="replace")
         failures = ("FAILURE IN SERVER", "*** ERROR", "exception in GraphDef", "ERROR:")
         if any(marker in messages for marker in failures):
             return RenderFailure(RenderFailureStatus.LOAD_FAILED, messages[-STDERR_TAIL:].strip())
@@ -417,6 +511,14 @@ def create(
     name: Identifier, options: Mapping[str, JsonValue], context: AdapterContext
 ) -> ScsynthInstrument:
     """The factory for the adapter. Relative option paths resolve against the workspace root,
-    and saved sounds live under the command's sounds directory."""
+    saved sounds live under the command's sounds directory, and the workspace's patience
+    multiplies the default render limits."""
     config = from_options(name, options, context.root)
-    return ScsynthInstrument(config, context.sounds_dir, context.renders_dir, context.scratch)
+    return ScsynthInstrument(
+        config,
+        context.sounds_dir,
+        context.renders_dir,
+        context.scratch,
+        ScsynthLimits(),
+        context.patience,
+    )
