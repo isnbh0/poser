@@ -134,8 +134,16 @@ def chunk_events(performance: Performance) -> list[tuple[int, int, list[Event]]]
 
 
 def render_duration_s(samples: int) -> float:
-    """Return the duration to ask Pedalboard for, which truncates `duration * sample_rate`, so
-    that it renders exactly `samples` frames."""
+    """Return the duration to ask Pedalboard for so that it renders exactly `samples` frames.
+
+    Pedalboard converts the duration to a 32-bit float and truncates `duration * sample_rate`,
+    so the duration sits half a sample past the count. That is exact only for short calls, so a
+    count above one chunk raises ValueError.
+    """
+    if not 1 <= samples <= RENDER_CHUNK_SAMPLES:
+        raise ValueError(
+            f"one plugin call renders 1 to {RENDER_CHUNK_SAMPLES} samples, got {samples}"
+        )
     return (samples + 0.5) / SAMPLE_RATE
 
 

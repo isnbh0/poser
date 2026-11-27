@@ -1547,9 +1547,18 @@ def test_messages_carry_every_event_field_in_order() -> None:
     assert [pedalboard_sample(f["time"]) for f in fields] == [0, 0, 50]
 
 
-@pytest.mark.parametrize("samples", [1, 240000, 485925, 3600 * SAMPLE_RATE])
-def test_render_duration_gives_exactly_the_samples_after_truncation(samples: int) -> None:
-    assert int(render_duration_s(samples) * SAMPLE_RATE) == samples
+def test_render_duration_gives_exactly_the_samples_for_every_chunk_length() -> None:
+    # Pedalboard's frame count: float32 duration times the rate, truncated.
+    counts = np.arange(1, RENDER_CHUNK_SAMPLES + 1)
+    durations = np.array([render_duration_s(int(samples)) for samples in counts], dtype=np.float32)
+
+    assert np.array_equal((durations * np.float32(SAMPLE_RATE)).astype(np.int64), counts)
+
+
+@pytest.mark.parametrize("samples", [0, RENDER_CHUNK_SAMPLES + 1, 3600 * SAMPLE_RATE])
+def test_render_duration_refuses_a_length_outside_one_chunk(samples: int) -> None:
+    with pytest.raises(ValueError, match="one plugin call renders"):
+        render_duration_s(samples)
 
 
 # The factory
@@ -3205,7 +3214,8 @@ def test_a_chunked_render_equals_one_call(loader: FakeLoader) -> None:
     audio = render_fresh("/S.vst3", None, None, STRADDLING, ignore)
     one_call = single(
         [*performance_messages(STRADDLING.events, 0)],
-        duration=render_duration_s(STRADDLING.samples),
+        # One call over the whole performance, which `render_fresh` never makes.
+        duration=(STRADDLING.samples + 0.5) / SAMPLE_RATE,
         reset=False,
     )
 

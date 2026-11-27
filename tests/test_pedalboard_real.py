@@ -289,9 +289,11 @@ else:
     plugin = load(job["path"], None, state)
     shape = dict(sample_rate=SAMPLE_RATE, num_channels=2, buffer_size=BUFFER_SIZE, reset=False)
     plugin([], duration=render_duration_s(BUFFER_SIZE), **shape)
+    # One call over the whole performance, which `render_fresh` never makes. This length is
+    # short enough for Pedalboard's 32-bit duration to give the exact frame count.
     audio = plugin(
         performance_messages(performance.events, 0),
-        duration=render_duration_s(performance.samples),
+        duration=(performance.samples + 0.5) / SAMPLE_RATE,
         **shape,
     )
 assert isinstance(audio, np.ndarray), audio
