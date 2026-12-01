@@ -43,9 +43,13 @@ from poser.core.paths import child_cwd
 from poser.core.ports import PREREQUISITES_URL, UnsupportedPlatformError
 from poser.core.watching import Stopwatch, TimedOut, Watch, Watcher
 
-# The worker writes its stderr as UTF-8, whatever the locale, UTF-8 mode, or PYTHONIOENCODING.
+# The worker speaks UTF-8, whatever the locale, UTF-8 mode, or PYTHONIOENCODING: it writes its
+# stderr as UTF-8 with escapes for what is not, and reads the pool's job specs, which the
+# parent writes as UTF-8, strictly as UTF-8 -- on Windows, pipe stdio would otherwise decode
+# them as the ANSI code page, and a non-ASCII path in a job spec would break a pooled render.
 CHILD_CODE = (
     "import sys; sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace'); "
+    "sys.stdin.reconfigure(encoding='utf-8', errors='strict') if sys.stdin else None; "
     "from poser.adapters.isolation import child_main; child_main()"
 )
 CREATE_SUSPENDED = 0x00000004
@@ -525,32 +529,43 @@ class PooledWorker:
         from poser.adapters.isolation_windows import WorkerJob
 
         job = WorkerJob()
+        process: subprocess.Popen[bytes] | None = None
         try:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-P",
-                    "-c",
-                    CHILD_CODE,
-                    SERVE_FLAG,
-                    self._module,
-                    self._qualname,
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=self._stderr,
-                cwd=child_cwd(directory),
-                creationflags=CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP,
-            )
-            job.start(process.pid)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                process.kill()
-                process.wait()
-            job.close()
-            raise
-        self._job = job
-        return process
+            # One handler covers the worker from the moment `Popen` returns it, as the fresh
+            # path's does: an interrupt kills it whether or not it has joined the job, and a
+            # `Popen` that never returned one leaves nothing to kill, only the job to close.
+            try:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-P",
+                        "-c",
+                        CHILD_CODE,
+                        SERVE_FLAG,
+                        self._module,
+                        self._qualname,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=self._stderr,
+                    cwd=child_cwd(directory),
+                    creationflags=CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP,
+                )
+                job.start(process.pid)
+            except BaseException:
+                if process is not None:
+                    try:
+                        job.kill()
+                    finally:
+                        with contextlib.suppress(OSError):
+                            process.kill()
+                            process.wait()
+                raise
+            self._job = job
+            return process
+        finally:
+            if self._job is not job:
+                job.close()
 
     def _teardown(self) -> None:
         """Release what a worker whose spawn failed halfway holds. Whatever of the job and the
@@ -728,12 +743,16 @@ class _WorkerSet:
         module, qualname = _target_address(target)
         self._serves = f"{module}.{qualname}"
         self._changed = threading.Condition()
+        self._closed = False
         self._idle: deque[PooledWorker] = deque()
         self._live: set[PooledWorker] = set()
         for _ in range(width):
             self._prewarm()
 
     def _prewarm(self) -> PooledWorker:
+        with self._changed:
+            if self._closed:
+                raise WorkerCrashedError(f"the worker set for {self._key!r} is closed")
         worker = PooledWorker(self._target)
         worker._owner = self
         with self._changed:
@@ -743,10 +762,15 @@ class _WorkerSet:
         return worker
 
     def acquire(self) -> PooledWorker:
-        """Take a warm idle worker, waiting for one while every worker of the key is busy."""
+        """Take a warm idle worker, waiting for one while every worker of the key is busy.
+
+        Raises WorkerCrashedError once the set is closed, waking whatever waits, so closing a
+        set never strands an acquire on workers that will never come back."""
         with self._changed:
-            while not self._idle:
+            while not self._idle and not self._closed:
                 self._changed.wait()
+            if not self._idle:
+                raise WorkerCrashedError(f"the worker set for {self._key!r} is closed")
             return self._idle.popleft()
 
     def release(self, worker: PooledWorker) -> None:
@@ -756,19 +780,25 @@ class _WorkerSet:
             self._changed.notify()
 
     def retire(self, worker: PooledWorker) -> None:
-        """Kill a worker that failed a job, and pre-warm its replacement."""
+        """Kill a worker that failed a job, and pre-warm its replacement -- none once the set
+        is closed, where a spawned orphan would have nothing to reap it."""
         worker.kill()
         with self._changed:
             self._live.discard(worker)
+            if self._closed:
+                return
         # Spawned on this thread, the one that saw the loss, as every spawn of the set is.
         self._prewarm()
 
     def close(self) -> None:
-        """Kill every live worker, whether lent or idle."""
+        """Kill every live worker, whether lent or idle, and close the set: an acquire waiting
+        for a worker wakes and raises, and a retire afterwards replaces nothing."""
         with self._changed:
+            self._closed = True
             live = list(self._live)
             self._live.clear()
             self._idle.clear()
+            self._changed.notify_all()
         for worker in live:
             worker.kill()
 
@@ -835,6 +865,9 @@ class WorkerPool:
         the fresh one-shot path, whose result decides the job. A failure there is the render's
         own error, as a second failure must be. A job that passes its watch is not re-run --
         the watch is the diagnosis that the work itself is stuck -- but its worker is replaced.
+        Anything else that unwinds the call mid-job -- a KeyboardInterrupt from the wait, an
+        OSError writing the job -- kills the worker instead of lending a still-busy one out
+        again, and its set replaces it, as a death does.
         """
         worker = self.acquire(target, key)
         retired = False
@@ -848,6 +881,15 @@ class WorkerPool:
                 retired = True
                 return run_isolated(target, job, watch)
             except WorkerTimedOutError:
+                found = worker._owner
+                if found is not None:
+                    found.retire(worker)
+                retired = True
+                raise
+            except WorkerCrashedError:
+                # The target failed and a healthy worker said so; the finally lends it again.
+                raise
+            except BaseException:
                 found = worker._owner
                 if found is not None:
                     found.retire(worker)
@@ -962,7 +1004,8 @@ def _serve(argv: list[str]) -> None:
     started running, as a one-shot worker's clean exit does; the pool normally kills the
     worker instead of waiting for this, and the watcher kills the group if poser ends first.
     On Windows, the pool's Job Object holds the child for its whole life, and there is no
-    lifeline.
+    lifeline. Stdin is the UTF-8 `CHILD_CODE` left it: the specs the parent writes decode
+    strictly, whatever the locale or `PYTHONIOENCODING` the child inherited.
     """
     if sys.platform == "win32":
         module_name, qualname = argv

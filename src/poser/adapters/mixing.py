@@ -1,6 +1,7 @@
 """The gain mixer: stems scaled by their gains and summed, with nothing else applied."""
 
 from collections.abc import Mapping, Sequence
+from importlib import metadata
 
 import numpy as np
 
@@ -14,6 +15,12 @@ OVERFLOW = "mix is not finite: a sum exceeds the float32 range"
 
 class GainMixer:
     """Sums stems after each track's gain, with no limiter or normalization."""
+
+    @property
+    def definition(self) -> JsonValue:
+        """The mixer's identity for the analysis definition: its fixed name, and numpy's, whose
+        arithmetic the mix's bytes are."""
+        return {"name": "gain", "versions": {"numpy": metadata.version("numpy")}}
 
     def mix(self, stems: Sequence[MixInput], frames: int) -> Audio:
         """Return the mix, raising ValueError when a sum exceeds float32's range.

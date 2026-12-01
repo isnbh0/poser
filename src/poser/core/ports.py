@@ -846,6 +846,12 @@ class MixInput:
 class Mixer(Protocol):
     """Mixes stems into one audio."""
 
+    @property
+    def definition(self) -> JsonValue:
+        """The mixer's part of the analysis definition every record key digests: its fixed
+        name and the versions of the libraries whose arithmetic a record keeps."""
+        ...
+
     def mix(self, stems: Sequence[MixInput], frames: int) -> "Audio":
         """Return the mix of the stems.
 
@@ -858,6 +864,12 @@ class Mixer(Protocol):
 @runtime_checkable
 class Measurer(Protocol):
     """Measures loudness and band levels."""
+
+    @property
+    def definition(self) -> JsonValue:
+        """The measurer's part of the analysis definition every record key digests: its fixed
+        name and the versions of the libraries whose numbers a record keeps."""
+        ...
 
     def measure(self, audio: "Audio") -> "Levels":
         """Return the audio's levels. Precondition: `audio` is at least TAIL_S long, as every
@@ -872,6 +884,12 @@ class Visualizer(Protocol):
     @property
     def suffix(self) -> Suffix:
         """The image file's suffix, such as `.png`."""
+        ...
+
+    @property
+    def definition(self) -> JsonValue:
+        """The visualizer's part of the analysis definition every record key digests: its
+        fixed name and the versions of the libraries whose images a record keeps."""
         ...
 
     def draw(self, audio: "Audio", path: Path, title: str) -> None:

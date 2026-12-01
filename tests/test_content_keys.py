@@ -7,6 +7,7 @@ analysis definition, a comment in the song text, and the song file's name.
 
 import dataclasses
 import inspect
+from importlib import metadata
 from pathlib import Path
 from typing import cast, override
 
@@ -23,15 +24,15 @@ from fakes import (
     TempScratch,
 )
 
-from poser.core import analysis
-from poser.core.analysis import ANALYSIS_DEFINITION, AnalysisTools, analyze_song
+from poser.adapters import measuring
+from poser.core.analysis import AnalysisTools, analysis_definition, analyze_song
 from poser.core.cache import mix_key, record_key
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, SongId
 from poser.core.ports import SongStore
 from poser.core.rendering import Rendered, render_song
-from poser.core.report import CompleteReport, IncompleteReport
+from poser.core.report import BANDS, CompleteReport, IncompleteReport
 from poser.core.song import Graph, Note, Song, Track
 
 SONG_ID = SongId("songs/demo.yaml")
@@ -113,6 +114,30 @@ class Harness:
         )
         assert isinstance(report, CompleteReport), report
         return report
+
+
+class DefinedMeasurer(FakeMeasurer):
+    """The harness's fixed levels, under an analysis definition a test names."""
+
+    def __init__(self, definition: JsonValue) -> None:
+        super().__init__()
+        self._definition = definition
+
+    @property
+    @override
+    def definition(self) -> JsonValue:
+        return self._definition
+
+
+class NewerLibrary(FakeMeasurer):
+    """The same levels, as a newer measuring library would claim to make them."""
+
+    @property
+    @override
+    def definition(self) -> JsonValue:
+        base = cast("dict[str, JsonValue]", super().definition)
+        versions = dict(cast("dict[str, JsonValue]", base["versions"]), pyloudnorm="9.9")
+        return {"name": base["name"], "versions": versions}
 
 
 def keys_of(schema: int, definition: JsonValue, mix: str | None, sha: str, name: str) -> str:
@@ -218,13 +243,60 @@ def test_one_dimension_at_a_time_moves_what_it_covers(tmp_path: Path) -> None:
     assert version_moved.mix_key != first.mix_key
     assert version_moved.record_key != first.record_key
 
-    with pytest.MonkeyPatch.context() as patched:
-        definition = dict(cast("dict[str, JsonValue]", ANALYSIS_DEFINITION), changed=True)
-        patched.setattr(analysis, "ANALYSIS_DEFINITION", definition)
-        definition_moved = baseline.analyze()
+    definition = dict(
+        cast("dict[str, JsonValue]", baseline.tools.measurer.definition), changed=True
+    )
+    baseline.tools = dataclasses.replace(baseline.tools, measurer=DefinedMeasurer(definition))
+    definition_moved = baseline.analyze()
     # The analysis definition is not a mix input: the mix key survives it.
     assert definition_moved.record_key != version_moved.record_key
     assert definition_moved.mix_key == version_moved.mix_key
+
+
+def test_the_definition_assembles_the_tools_identities_and_the_bands() -> None:
+    tools = AnalysisTools(FakeMixer(), FakeMeasurer(), FakeVisualizer())
+
+    assert analysis_definition(tools) == {
+        "mixer": tools.mixer.definition,
+        "measurer": tools.measurer.definition,
+        "visualizer": tools.visualizer.definition,
+        "bands": {name: list(band) for name, band in BANDS.items()},
+    }
+
+
+def test_a_bumped_library_version_takes_a_new_record(tmp_path: Path) -> None:
+    """The adapters' library versions are part of the analysis identity: an upgrade stops the
+    old record matching, so the song's next analysis measures again instead of replaying it."""
+    harness = Harness(tmp_path)
+    before = harness.analyze()
+
+    harness.tools = dataclasses.replace(harness.tools, measurer=NewerLibrary())
+    after = harness.analyze()
+
+    assert after.record_key != before.record_key
+    assert after.mix_key == before.mix_key
+    assert not after.reused
+    assert harness.store.record_path(after.record_key).is_dir()
+
+
+def test_the_real_measurer_reads_its_libraries_versions_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The definition's versions come from the installed distributions, read at identity time,
+    so an upgraded library moves the identity that stops old records matching."""
+    measurer = measuring.StandardMeasurer()
+    definition = measurer.definition
+    versions = cast("dict[str, object]", definition)["versions"]
+    assert set(cast("dict[str, object]", versions)) == {"numpy", "pyloudnorm", "scipy"}
+
+    real = metadata.version
+
+    def newer(name: str) -> str:
+        return "9.9.9" if name == "pyloudnorm" else real(name)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(measuring.metadata, "version", newer)
+        assert measurer.definition != definition
 
 
 def test_unchanged_inputs_reproduce_both_keys_and_reuse(tmp_path: Path) -> None:

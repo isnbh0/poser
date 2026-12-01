@@ -8,6 +8,7 @@ that builds their set, so the counting wrapper also records the spawning thread.
 
 import functools
 import importlib
+import inspect
 import os
 import subprocess
 import sys
@@ -22,7 +23,15 @@ import numpy as np
 import pytest
 from fakes import FakeInstrument, FakeRenderStore, FakeSound
 
-from poser.adapters.isolation import SERVE_FLAG, WorkerCrashedError, WorkerPool, WorkerTimedOutError
+from poser.adapters.isolation import (
+    CHILD_CODE,
+    SERVE_FLAG,
+    PooledWorker,
+    WorkerCrashedError,
+    WorkerPool,
+    WorkerTimedOutError,
+    _WorkerSet,
+)
 from poser.compose import Composition, adapter_context, parse_config
 from poser.core.audio import Audio
 from poser.core.jsonvalue import Json, JsonValue, json_object
@@ -375,6 +384,107 @@ def test_a_pool_refuses_work_after_it_is_closed(job: Job) -> None:
     pool.close()  # closing twice changes nothing
     with pytest.raises(WorkerCrashedError, match="closed"):
         pool.run(job, KEY, {"kind": "echo", "n": 1}, PATIENT)
+
+
+def test_closing_a_set_wakes_a_blocked_acquire_which_raises(job: Job) -> None:
+    """An acquire waiting for a worker of a closed set wakes and raises, instead of waiting on
+    workers nothing will ever lend again."""
+    workers = _WorkerSet(job, KEY, 1)
+    workers.acquire()  # the one worker is lent, so the next acquire waits
+    raised: list[WorkerCrashedError] = []
+
+    def blocked() -> None:
+        try:
+            workers.acquire()
+        except WorkerCrashedError as error:
+            raised.append(error)
+
+    waiting = threading.Thread(target=blocked)
+    waiting.start()
+    time.sleep(0.2)
+    assert waiting.is_alive(), "the second acquire did not wait for a worker"
+    workers.close()
+    waiting.join(30)
+    assert raised, "the blocked acquire hung past close"
+
+
+def test_retire_after_close_spawns_nothing_and_acquire_raises(
+    job: Job, spawns: list[threading.Thread]
+) -> None:
+    """A set closed under a loss replaces no worker: a spawned orphan would have nothing to
+    reap it. An acquire after the close raises, as the pool's does."""
+    workers = _WorkerSet(job, KEY, 1)
+    lent = workers.acquire()
+    assert len(spawns) == 1
+    workers.close()
+    workers.retire(lent)  # killing twice is idempotent; a closed set spawns no orphan
+    assert len(spawns) == 1
+    with pytest.raises(WorkerCrashedError, match="closed"):
+        workers.acquire()
+
+
+def test_a_base_exception_mid_job_kills_the_worker_and_the_pool_stays_consistent(
+    job: Job,
+    spawns: list[threading.Thread],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A KeyboardInterrupt unwinding `run` mid-job kills the still-busy worker instead of
+    lending it out again, where the next job would consume the orphan's marker; its set
+    replaces it, so the pool serves on."""
+    log = tmp_path / "serve.log"
+    pool = WorkerPool()
+    try:
+        warm = served(
+            pool.run(job, KEY, {"kind": "note", "log": str(log), "name": "warm"}, PATIENT)
+        )["pid"]
+
+        def interrupted(self: PooledWorker, progress: object) -> str:
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(PooledWorker, "_await_marker", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                pool.run(job, KEY, {"kind": "hang"}, PATIENT)
+        wait_until_gone(warm)  # the interrupted child is not left rendering
+        after = served(
+            pool.run(job, KEY, {"kind": "note", "log": str(log), "name": "after"}, PATIENT)
+        )["pid"]
+        assert after != warm
+    finally:
+        pool.close()
+    assert len(spawns) == 2  # the warm worker, and the replacement the interrupt pre-warmed;
+    # the after job served on it
+
+
+def test_the_serve_child_reads_job_specs_as_utf8(
+    job: Job, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The child decodes the spec line as UTF-8, whatever stdio encoding it inherited, as the
+    fresh path's files already are: Windows's ANSI pipe stdio would otherwise break a pooled
+    render whose job spec names a non-ASCII path. Windows behavior cannot run here, so the
+    test poisons the child's stdio encoding and reaches stdin through a non-ASCII scratch
+    directory instead."""
+    assert "sys.stdin.reconfigure(encoding='utf-8'" in CHILD_CODE
+    scratch = tmp_path / "é"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    pool = WorkerPool()
+    try:
+        result = pool.run(job, KEY, {"kind": "echo", "n": "é"}, PATIENT)
+    finally:
+        pool.close()
+    assert result == {"job": {"n": "é"}}
+
+
+def test_the_windows_spawn_never_names_an_unbound_process() -> None:
+    """`_spawn_in_job` binds `process` before the spawn's try, so a failed `Popen` unwinds the
+    handler without naming it unbound and without skipping the job's close. Windows behavior
+    cannot run here, so this holds the pattern in place."""
+    source = inspect.getsource(PooledWorker._spawn_in_job)
+    assert "process: subprocess.Popen[bytes] | None = None" in source
+    assert "if process is not None:" in source
 
 
 def test_the_song_session_terminates_the_run_s_workers(job: Job, tmp_path: Path) -> None:

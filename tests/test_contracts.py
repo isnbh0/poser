@@ -166,6 +166,10 @@ class BandlessLevels:
 
 
 class BandlessMeasurer:
+    @property
+    def definition(self) -> object:
+        return {"name": "bandless", "versions": {}}
+
     def measure(self, audio: Audio) -> Levels:
         assert audio.frames
         return cast("Levels", BandlessLevels())

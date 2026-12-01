@@ -73,16 +73,21 @@ from poser.core.statuses import UnrenderedStatus
 REPORT_NAME = "report.json"
 NOT_RENDERED_DETAIL = "render-song has not rendered this node's current inputs"
 
-# The analysis definition every record key digests: the analysis adapters and their policy. The
-# adapters are poser's fixed parts, so their names here are their identities; a changed adapter
-# or a changed policy raises `cache.RECORD_SCHEMA_VERSION`, as a changed rendering raises
-# `RENDER_FORMAT`.
-ANALYSIS_DEFINITION: JsonValue = {
-    "mixer": "gain",
-    "measurer": "standard",
-    "visualizer": "spectrogram",
-    "bands": {name: list(band) for name, band in BANDS.items()},
-}
+
+def analysis_definition(tools: "AnalysisTools") -> JsonValue:
+    """The analysis definition every record key digests: the analysis adapters' identities and
+    the bands policy. Each adapter's identity holds its name and the versions of the libraries
+    whose answers a record keeps, so a library upgrade stops every old record key matching and
+    each song's next analysis measures and draws once more -- declared identity, as a stem's
+    `adapter_version` is. A changed adapter or a changed policy raises
+    `cache.RECORD_SCHEMA_VERSION`, as a changed rendering raises `RENDER_FORMAT`.
+    """
+    return {
+        "mixer": tools.mixer.definition,
+        "measurer": tools.measurer.definition,
+        "visualizer": tools.visualizer.definition,
+        "bands": {name: list(band) for name, band in BANDS.items()},
+    }
 
 
 def measure(
@@ -198,7 +203,9 @@ def _analyze(
             continue
         keys[name] = unit.key
         stored = store.find(unit.key)
-        if stored is not None:
+        # As the render path checks: a unit whose meta lists fewer stems than its plan's nodes
+        # is stale, and its node reports unrendered instead of indexing past the meta.
+        if stored is not None and len(stored.stems()) == len(unit.nodes):
             found[name] = stored
 
     # The mix's key covers the mix's bytes: its leaves' stems, in mix order, at their gains. It
@@ -206,14 +213,15 @@ def _analyze(
     leaves = _leaves(graph)
     mix = _mix_key_of(graph, keys) if all(NodeName(leaf.name) in keys for leaf in leaves) else None
     analysis_key = record_key(
-        RECORD_SCHEMA_VERSION, ANALYSIS_DEFINITION, mix, song_sha256, song_name
+        RECORD_SCHEMA_VERSION, analysis_definition(tools), mix, song_sha256, song_name
     )
 
     if not unplanned and len(found) == len(keys):
         # Every node's current stem is in the store, so the record this input addresses is the
         # one to keep: a key hit is validity by construction, and there is no staleness check to
-        # forget. Unreadable bytes are found when they are read, as anywhere else in the store.
-        current = _stored_report(store, analysis_key)
+        # forget. A stored record whose own bytes disagree with the address is damaged, not a
+        # different analysis: it reads as nothing, and the publish below heals it.
+        current = _stored_report(store, analysis_key, song_sha256)
         if current is not None:
             store.point_latest(analysis_key)
             return replace(current, reused=True)
@@ -328,15 +336,22 @@ def _mix_key_of(graph: Graph, keys: Mapping[NodeName, str]) -> str:
     )
 
 
-def _stored_report(store: SongStore, analysis_key: str) -> CompleteReport | None:
+def _stored_report(store: SongStore, analysis_key: str, song_sha256: str) -> CompleteReport | None:
     """The complete report at the record's key address, or None when the store holds no record
-    there, or one whose report does not parse."""
+    there, one whose report does not parse, or one whose own bytes disagree with the address: a
+    report names its record key and its song's digest, and one that names others is damaged, not
+    a different analysis, so the caller re-analyzes and the publish swaps the damage out.
+    """
     try:
         text = (store.record_path(analysis_key) / REPORT_NAME).read_text(encoding="utf-8")
         report = report_from_data(json.loads(text))
     except (OSError, UnicodeDecodeError, ValueError):
         return None
-    return report if isinstance(report, CompleteReport) else None
+    if not isinstance(report, CompleteReport):
+        return None
+    if report.record_key != analysis_key or report.song_sha256 != song_sha256:
+        return None
+    return report
 
 
 def _mix(

@@ -396,17 +396,19 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     # A record is written at its key address, holds the song text and what the draft wrote, and
     # an exception publishes no record. `latest` names it only when it is complete.
     records = renders.song(SongId("songs/records.yaml"))
+    report_1 = json.dumps({"record_key": RECORD_A, "song": 1})
+    report_2 = json.dumps({"record_key": RECORD_A, "song": 2})
     with records.write_record("song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True) as record:
         image = record.path("images/node-0.png")
         assert image.parent.is_dir()
         image.write_bytes(b"image")
         assert record.relative(image) == "images/node-0.png"
-        record.path("report.json").write_text("report 1", encoding="utf-8", newline="\n")
+        record.path("report.json").write_text(report_1, encoding="utf-8", newline="\n")
         record.path("audio/mix.bin").write_bytes(b"mix 1")
     first = records.record_path(RECORD_A)
     assert (first / "song.yaml").read_text(encoding="utf-8") == "song 1"
     assert (first / "images" / "node-0.png").read_bytes() == b"image"
-    assert (first / "report.json").read_text(encoding="utf-8") == "report 1"
+    assert (first / "report.json").read_text(encoding="utf-8") == report_1
     assert (first / "audio" / "mix.bin").read_bytes() == b"mix 1"
     with pytest.raises(_InterruptedError):
         _interrupt_record(records, RECORD_SUFFIX)
@@ -414,12 +416,14 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     records.sweep()
 
     # Identical bytes under a record key are a no-op, even when the images differ, which are not
-    # compared; different report or mix bytes are refused, naming the key and the file.
+    # compared; different report or mix bytes are refused, naming the key and the file. A
+    # published report reads, parses, and names its own key: a record that does not is damaged,
+    # and a publish swaps it out instead of comparing.
     with records.write_record("song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True) as record:
         record.path("images/node-0.png").write_bytes(b"a different image")
-        record.path("report.json").write_text("report 1", encoding="utf-8", newline="\n")
+        record.path("report.json").write_text(report_1, encoding="utf-8", newline="\n")
         record.path("audio/mix.bin").write_bytes(b"mix 1")
-    assert (first / "report.json").read_text(encoding="utf-8") == "report 1"
+    assert (first / "report.json").read_text(encoding="utf-8") == report_1
     assert (first / "images" / "node-0.png").read_bytes() == b"image"
 
     def publish_record(image: bytes, file: str, bytes_: bytes) -> None:
@@ -430,10 +434,10 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
             record.path("audio/mix.bin").write_bytes(b"mix 1")
             record.path(file).write_bytes(bytes_)
 
-    for file, bytes_ in (("report.json", b"report 2"), ("audio/mix.bin", b"mix 2")):
+    for file, bytes_ in (("report.json", report_2.encode()), ("audio/mix.bin", b"mix 2")):
         with pytest.raises(ValueError, match=RECORD_A):
             publish_record(b"image", file, bytes_)
-    assert (first / "report.json").read_text(encoding="utf-8") == "report 1"
+    assert (first / "report.json").read_text(encoding="utf-8") == report_1
 
     # An incomplete analysis publishes nothing: its report is a swept draft, and no key address
     # or `latest` exists.

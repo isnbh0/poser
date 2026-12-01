@@ -23,9 +23,7 @@ from fakes import (
     TempScratch,
 )
 
-from poser.core import analysis
 from poser.core.analysis import (
-    ANALYSIS_DEFINITION,
     AnalysisTools,
     analyze_song,
     measure,
@@ -186,14 +184,27 @@ class Setup:
         del self.store.state.units[key]
 
 
+class DefinedMeasurer(FakeMeasurer):
+    """The setup's fixed levels, under an analysis definition a test names."""
+
+    def __init__(self, definition: "JsonValue") -> None:
+        super().__init__()
+        self._definition = definition
+
+    @property
+    @override
+    def definition(self) -> "JsonValue":
+        return self._definition
+
+
 def tree(directory: Path) -> list[str]:
     return sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*"))
 
 
-def node_key_of(song: Song, index: int, setup: Setup) -> str | None:
+def node_key_of(song: Song | Graph, index: int, setup: Setup) -> str | None:
     """The key the report records for the song's index'th node: its unit's key in the render
     plan, even when the stem itself is missing, or None when the unit cannot be planned."""
-    graph = song.graph()
+    graph = song if isinstance(song, Graph) else song.graph()
     unit, _ = plan(graph, resolve_all(graph, setup.instruments, setup.effects)).place(
         graph.nodes[index].name
     )
@@ -804,16 +815,80 @@ def test_a_changed_analysis_definition_takes_a_new_record(tmp_path: Path) -> Non
     setup = Setup(tmp_path)
     first = setup.analyze_complete()
 
-    definition = dict(
-        cast("dict[str, JsonValue]", ANALYSIS_DEFINITION), bands={"one": [20.0, 60.0]}
-    )
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(analysis, "ANALYSIS_DEFINITION", definition)
-        changed = setup.analyze_complete()
+    definition = dict(cast("dict[str, JsonValue]", setup.tools.measurer.definition), changed=True)
+    setup.tools = dataclasses.replace(setup.tools, measurer=DefinedMeasurer(definition))
+    changed = setup.analyze_complete()
 
     assert changed.record_key != first.record_key
     assert changed.mix_key == first.mix_key
     assert not changed.reused
+
+
+def test_a_damaged_report_heals_and_the_record_is_rewritten(tmp_path: Path) -> None:
+    """A stored record whose report cannot be parsed is not a record: the next analysis
+    measures again and swaps the damage out, instead of refusing the key forever."""
+    setup = Setup(tmp_path)
+    first = setup.analyze_complete()
+    record = setup.record(first.record_key)
+    (record / "report.json").write_text("{ truncated", encoding="utf-8", newline="\n")
+
+    healed = setup.analyze_complete()
+
+    assert healed.record_key == first.record_key
+    assert not healed.reused
+    assert (record / "report.json").read_text(encoding="utf-8") == report_json(healed)
+
+
+@pytest.mark.parametrize("field", ["record_key", "song_sha256"])
+def test_a_report_that_lied_about_its_identity_heals(tmp_path: Path, field: str) -> None:
+    """A stored report whose own bytes name another key, or another song, than the address it
+    sits at is damaged, not a different analysis: the next analysis re-measures and replaces
+    it."""
+    setup = Setup(tmp_path)
+    first = setup.analyze_complete()
+    record = setup.record(first.record_key)
+    damaged = json.loads((record / "report.json").read_text(encoding="utf-8"))
+    damaged[field] = "d" * 64
+    (record / "report.json").write_text(json.dumps(damaged), encoding="utf-8", newline="\n")
+
+    healed = setup.analyze_complete()
+
+    assert healed.record_key == first.record_key
+    assert not healed.reused
+    assert (record / "report.json").read_text(encoding="utf-8") == report_json(healed)
+
+
+def test_a_unit_whose_meta_lists_fewer_stems_reports_its_node_unrendered(
+    tmp_path: Path,
+) -> None:
+    """A stored unit whose meta lists fewer stems than its plan's nodes is stale, as the render
+    path treats it: its node reports unrendered instead of indexing past the meta."""
+    graph = loop_graph()
+    setup = Setup(
+        tmp_path,
+        song=graph,
+        effects=[
+            FakeEffect("sum", identity="sum", amount=1.0),
+            FakeEffect("drive", identity="drive", amount=1.0),
+        ],
+    )
+    key = node_key_of(graph, [node.name for node in graph.nodes].index("loop"), setup)
+    assert key is not None
+    stored = setup.store.state.units[key]
+    assert len(stored) == 3, "the cycle group rendered one unit of three stems"
+    setup.store.state.units[key] = stored[:2]
+
+    report = setup.analyze(graph)
+
+    assert isinstance(report, IncompleteReport)
+    assert [(node.name, str(node.status)) for node in report.nodes] == [
+        ("track", "measured"),
+        ("bass", "measured"),
+        ("loop", "not_rendered"),
+        ("late", "not_rendered"),
+        ("loop.drive", "not_rendered"),
+        ("out", "measured"),
+    ]
 
 
 def test_a_legacy_numbered_record_is_untouched_and_a_new_one_is_keyed(tmp_path: Path) -> None:

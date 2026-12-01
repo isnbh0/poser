@@ -153,19 +153,29 @@ A complete analysis keeps one record under `records/`, addressed by a digest of 
 the analysis definition, the mix key, and the song snapshot — so a comment-only edit or a renamed
 song file is a new record, and re-analyzing unchanged inputs relinks `latest` to the record it
 names and prints the stored report without measuring or drawing, as `analysis unchanged (record
-<key8>)`. An analysis that cannot complete keeps no record: its report is a `.tmp-records-<key>`
+<key8>)`. The analysis definition carries the analysis adapters' names and the versions of the
+libraries they measure and draw with, so upgrading one stops every old key matching and the
+song's next analysis measures and draws once more — an upgrade never replays old numbers. A
+stored record whose report cannot be read, or that does not name its own key in its bytes, is
+damaged, not a different analysis: the next analysis re-measures and replaces it. Only a
+readable record that disagrees with what the same inputs now publish is refused, which a changed
+analysis cannot disguise — it addresses a new record — so a refusal names real nondeterminism or
+tampering. An analysis that cannot complete keeps no record: its report is a `.tmp-records-<key>`
 draft, swept by the next analysis. `latest` in the song's render directory links to the current
 record, present only when the newest complete analysis is the song's. Numbered `history/` records
 of older poser versions are kept as they are.
 
 The store cleans only what a run changed. A render or an analysis that publishes nothing skips
-its cleanup walks; an analysis sweeps drafts only, never stems, so the fresh stems of a
-just-rendered edit survive until their record pins them. When a record publishes, every object
-no keyed record names and no current plan names is collected: a stem keeps as long as any record
-analyzed it, since poser never deletes records, while a stem only an abandoned edit used is
-reclaimed. A record whose report cannot be read pins every object until the record is repaired.
-A stem only a `history/` record used may be collected — its mix audio is embedded in the
-record, so nothing user-visible is lost.
+its cleanup walks; an analysis sweeps drafts only, never stems. When a record publishes, every
+object no keyed record names and no current plan names is collected: a stem keeps as long as any
+record analyzed it, since poser never deletes records, while a stem only an abandoned edit used
+is reclaimed. The fresh stems of a just-rendered edit survive their own run's walk, and keep
+only while the newest store-changing plan still names them: an analysis pins them for good once
+its record publishes, but an edit that renders again before analyzing stops naming them, and
+they are collected. A record whose report cannot be read pins every object until the record is
+repaired — a damaged one heals when the next analysis publishes its key again. A stem only a
+`history/` record used may be collected — its mix audio is embedded in the record, so nothing
+user-visible is lost.
 
 The report's `status` is `complete` when every node analyzed, and only then does it have a `mix`
 and images; otherwise it is `incomplete`, with no `mix` key. Every node has `name`, `kind`,

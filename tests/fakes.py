@@ -624,7 +624,7 @@ class FakeSongStore:
             self.state.latest = None
             if latest:
                 target = self.record_path(record_key)
-                if target.is_dir() and (target / "report.json").is_file():
+                if target.is_dir() and self._names_the_record(target, draft.directory):
                     disagreement = self._differing_record_file(draft.directory, target)
                     if disagreement is not None:
                         raise ValueError(
@@ -641,6 +641,27 @@ class FakeSongStore:
                     draft.directory.rename(named)
         finally:
             shutil.rmtree(draft.directory, ignore_errors=True)
+
+    def _names_the_record(self, stored: Path, fresh: Path) -> bool:
+        """Whether the stored directory holds the record the fresh draft publishes, as the file
+        store reads one: a report that reads, parses as JSON, names the address's key and, when
+        the draft carries a report, its song digest. Anything else is damaged, and the publish
+        swaps it out.
+        """
+
+        def fields(directory: Path) -> Mapping[str, object] | None:
+            try:
+                report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                return None
+            return json_object(report)
+
+        stored_fields, fresh_fields = fields(stored), fields(fresh)
+        if stored_fields is None or stored_fields.get("record_key") != stored.name:
+            return False
+        return fresh_fields is None or stored_fields.get("song_sha256") == fresh_fields.get(
+            "song_sha256"
+        )
 
     def _differing_record_file(self, draft: Path, target: Path) -> str | None:
         """The first compared file whose bytes differ, as the file store compares records:
@@ -738,6 +759,10 @@ FAKE_LEVELS = Levels(-14.0, dict.fromkeys(BANDS, -20.0))
 class FakeMixer:
     """Applies each stem's gain and sums the stems."""
 
+    @property
+    def definition(self) -> JsonValue:
+        return {"name": "fake", "versions": {"numpy": "fixed"}}
+
     def mix(self, stems: Sequence[MixInput], frames: int) -> Audio:
         total = np.zeros((2, frames), dtype=np.float64)
         for stem in stems:
@@ -750,6 +775,10 @@ class FakeMeasurer:
 
     def __init__(self, levels: Levels = FAKE_LEVELS) -> None:
         self.levels = levels
+
+    @property
+    def definition(self) -> JsonValue:
+        return {"name": "fake", "versions": {"pyloudnorm": "fixed"}}
 
     def measure(self, audio: Audio) -> Levels:
         if not np.any(audio.samples):
@@ -767,6 +796,10 @@ class FakeVisualizer:
     @property
     def suffix(self) -> Suffix:
         return Suffix(".png")
+
+    @property
+    def definition(self) -> JsonValue:
+        return {"name": "fake", "versions": {"matplotlib": "fixed"}}
 
     def draw(self, audio: Audio, path: Path, title: str) -> None:
         assert audio.frames > 0

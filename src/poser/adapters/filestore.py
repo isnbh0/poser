@@ -86,14 +86,20 @@ Each song's results are under `renders/<song path>/`, such as `renders/songs/dem
   Windows, `latest` is a directory junction, which holds an absolute path: after the studio
   moves, a song's `latest` leads to the old location until the song renders or analyzes again.
 - `records/<key>/`: one record per complete analysis, addressed by a digest of the analysis
-  definition, the mix key, and the song snapshot the record holds — so a comment-only edit or a
-  renamed song file is a new record, and re-analyzing unchanged inputs relinks `latest` to the
-  record it names and writes nothing. A record holds the song as analyzed (`song` with the
+  definition — the adapters' names and the versions of the libraries they measure and draw
+  with, so an upgrade stops every old key matching and each song re-analyzes once — the mix
+  key, and the song snapshot the record holds — so a comment-only edit or a renamed song file
+  is a new record, and re-analyzing unchanged inputs relinks `latest` to the record it names
+  and writes nothing. A record holds the song as analyzed (`song` with the
   record's suffix, such as `song.yaml`), `report.json`, the mix in `audio/`, and an image per
-  node and one for the mix in `images/`. Paths in a report are relative to its record's
+  node and one for the mix in `images/`. Paths in a report are relative to the record's
   directory. Publishing refuses different bytes under a key and names the file that disagreed;
   `report.json` and the mix audio are compared, the images are not — the renderer is
-  deterministic, and the key covers their inputs. An analysis that cannot complete leaves its
+  deterministic, and the key covers their inputs. A directory whose report cannot be read as
+  JSON, or whose report names another key, is not a record: the next publish swaps it out, so
+  a damaged record heals, and the refusal stays loud only where a readable record at its own
+  key disagrees — nondeterminism or tampering, which a changed analysis cannot disguise, for
+  it addresses a new record. An analysis that cannot complete leaves its
   report in a `.tmp-records-<key>` draft, which the next analysis sweeps; a key address holds
   exactly one complete record. A record pins the stems it analyzed: they keep as long as the
   record does, and poser never deletes records.
@@ -105,10 +111,14 @@ Each song's results are under `renders/<song path>/`, such as `renders/songs/dem
   edited in place, and `render-song --force` renders every unit again. A run that changes the
   store also collects every object that no keyed record's report names and no current plan's
   keys name: the live set is the records' unit keys together with the plan's keys, never the
-  plan alone, so the stems a fresh render published survive until their analysis pins them. A
+  plan alone, so the stems a fresh render published survive their own run's walk, and keep
+  only while a record or the newest store-changing plan still names them — analysis pins them
+  for good once its record publishes, but an edit that renders again before analyzing stops
+  naming them, and they are collected. A
   stem that was ever analyzed keeps until its record is deleted, and poser has no way to
   delete a record. A record whose report cannot be read pins every object until the record is
-  repaired, and a forced render that fails deletes only units no keyed record pins, so a
+  repaired — a damaged one heals when the next analysis publishes its key again — and a
+  forced render that fails deletes only units no keyed record pins, so a
   record's stems never dangle. The frozen `history/` records are never consulted: a stem only
   a legacy record used may be collected while the record keeps its own mix audio, which is
   embedded in it.
@@ -193,10 +203,30 @@ def _differing_file(left: Path, right: Path, compared: Callable[[PurePath], bool
     return None
 
 
-def _is_a_record(directory: Path) -> bool:
-    """Whether the directory holds a record's report, so its bytes are comparable. A directory
-    whose report is gone is not a record: nothing there is protected from a fresh publish."""
-    return (directory / REPORT_FILE).is_file()
+def _stored_fields(directory: Path) -> Mapping[str, object] | None:
+    """A directory's report as a JSON object, or None when its bytes cannot be read as one."""
+    try:
+        report = json.loads((directory / REPORT_FILE).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return json_object(report)
+
+
+def _names_the_record(stored: Path, fresh: Path) -> bool:
+    """Whether `stored` holds the record the `fresh` draft publishes at its address: a report
+    that reads and parses, naming that address's key and, when the draft carries a report, its
+    song digest -- the one that digests into the key. A report that lies about either is
+    damaged, not a different analysis, and its directory swaps out; a whole report whose
+    measured bytes differ under the same identity is compared and refused, as every byte under
+    a key is.
+    """
+    stored_fields = _stored_fields(stored)
+    if stored_fields is None or stored_fields.get("record_key") != stored.name:
+        return False
+    fresh_fields = _stored_fields(fresh)
+    return fresh_fields is None or stored_fields.get("song_sha256") == fresh_fields.get(
+        "song_sha256"
+    )
 
 
 def _inside_another_song(renders_dir: Path, song_id: SongId) -> str | None:
@@ -596,7 +626,7 @@ class FileSongStore:
         else:
             self._fs.sync(target.parent)
             return
-        if not _is_a_record(target):
+        if not _names_the_record(target, draft):
             self._swap_out(draft, target)
             return
         disagreement = _differing_file(draft, target, _is_compared_record_file)

@@ -4,6 +4,7 @@ It relies on the port's precondition that audio is at least `TAIL_S` long.
 """
 
 from collections.abc import Mapping
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -76,6 +77,18 @@ class SpectrogramVisualizer:
     @property
     def suffix(self) -> Suffix:
         return Suffix(".png")
+
+    @property
+    def definition(self) -> JsonValue:
+        """The visualizer's identity for the analysis definition: its fixed name, and the
+        versions of the libraries whose images a record keeps."""
+        return {
+            "name": "spectrogram",
+            "versions": {
+                "numpy": metadata.version("numpy"),
+                "matplotlib": metadata.version("matplotlib"),
+            },
+        }
 
     @property
     def guide(self) -> str:

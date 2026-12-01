@@ -177,6 +177,17 @@ def test_the_guide_states_the_store_cleanup_liveness() -> None:
     assert "mix audio is embedded in the record" in analysis
 
 
+def test_the_guide_states_the_analysis_identity_and_record_healing() -> None:
+    """What the record key digests beyond the mix and the song: the adapters' library versions,
+    so an upgrade re-analyzes; and a stored record that is damaged, which the next analysis
+    replaces instead of refusing."""
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "versions of the libraries they measure and draw with" in analysis
+    assert "an upgrade never replays old numbers" in analysis
+    assert "the next analysis re-measures and replaces it" in analysis
+    assert "nondeterminism or tampering" in analysis
+
+
 def test_concurrent_rendering_is_documented() -> None:
     """`[render] concurrency`, the dependency order it keeps, the identical-input dedup, and
     the determinism carve-out: what a parallel render changes for a studio's reading."""

@@ -364,49 +364,86 @@ def test_a_damaged_unit_is_swapped_out_when_published_again(tmp_path: Path) -> N
 
 
 def test_publishing_a_record_refuses_different_report_bytes(tmp_path: Path) -> None:
+    """A published record reads, parses, and names its own key: its report and mix bytes are
+    compared, and different ones are refused, naming the key and the file."""
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    report = json.dumps({"record_key": RECORD_A})
 
-    def publish_record(report: str, mix: bytes, *, latest: bool) -> None:
+    def publish_record(text: str, mix: bytes, *, latest: bool) -> None:
         with song.write_record("song", YAML, record_key=RECORD_A, latest=latest) as record:
-            record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
+            record.path("report.json").write_text(text, encoding="utf-8", newline="\n")
             record.path("audio/mix.wav").write_bytes(mix)
 
-    publish_record("report", b"mix", latest=True)
+    publish_record(report, b"mix", latest=True)
     record_dir = song.record_path(RECORD_A)
     with pytest.raises(ValueError, match=f"record {RECORD_A}.*report.json disagrees"):
-        publish_record("changed", b"mix", latest=True)
-    assert (record_dir / "report.json").read_text(encoding="utf-8") == "report"
+        publish_record(json.dumps({"record_key": RECORD_A, "changed": True}), b"mix", latest=True)
+    assert (record_dir / "report.json").read_text(encoding="utf-8") == report
     assert not drafts(tmp_path)
 
 
 def test_publishing_a_record_refuses_different_mix_bytes(tmp_path: Path) -> None:
     """Both compared files are checked: a differing mix under an identical report is refused."""
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    report = json.dumps({"record_key": RECORD_A})
 
-    def publish_record(report: str, mix: bytes, *, latest: bool) -> None:
+    def publish_record(text: str, mix: bytes, *, latest: bool) -> None:
         with song.write_record("song", YAML, record_key=RECORD_A, latest=latest) as record:
-            record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
+            record.path("report.json").write_text(text, encoding="utf-8", newline="\n")
             record.path("audio/mix.wav").write_bytes(mix)
 
-    publish_record("report", b"mix", latest=True)
+    publish_record(report, b"mix", latest=True)
     record_dir = song.record_path(RECORD_A)
     with pytest.raises(ValueError, match=f"record {RECORD_A}.*audio/mix.wav disagrees"):
-        publish_record("report", b"changed mix", latest=True)
+        publish_record(report, b"changed mix", latest=True)
     assert (record_dir / "audio" / "mix.wav").read_bytes() == b"mix"
+
+
+def test_a_record_whose_report_is_not_json_is_swapped_out_when_published_again(
+    tmp_path: Path,
+) -> None:
+    """A report that cannot be read as JSON is no record's bytes: nothing there is protected,
+    so the next publish swaps the damage out and the address heals."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    report = json.dumps({"record_key": RECORD_A})
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text("{ truncated", encoding="utf-8", newline="\n")
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
+    assert (song.record_path(RECORD_A) / "report.json").read_text(encoding="utf-8") == report
+    assert not drafts(tmp_path)
+
+
+def test_a_record_that_names_another_key_is_swapped_out_when_published_again(
+    tmp_path: Path,
+) -> None:
+    """A report that names another key than its address is damaged, not a different analysis:
+    the next publish at the address swaps it out."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    report = json.dumps({"record_key": RECORD_A})
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text(
+            json.dumps({"record_key": "b" * 64}), encoding="utf-8", newline="\n"
+        )
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
+    assert (song.record_path(RECORD_A) / "report.json").read_text(encoding="utf-8") == report
+    assert not drafts(tmp_path)
 
 
 def test_publishing_identical_record_bytes_is_a_no_op_and_skips_the_images(tmp_path: Path) -> None:
     """A record's report and mix are compared; the images are not, so a deterministic renderer's
     identical analysis republishes as a no-op however its images compare."""
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    report = json.dumps({"record_key": RECORD_A})
     with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
-        record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
+        record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
         record.path("audio/mix.wav").write_bytes(b"mix")
         record.path("images/node-0.png").write_bytes(b"image")
     record_dir = song.record_path(RECORD_A)
     before = record_dir.stat().st_mtime_ns
     with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
-        record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
+        record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
         record.path("audio/mix.wav").write_bytes(b"mix")
         record.path("images/node-0.png").write_bytes(b"a different image, never compared")
     assert record_dir.stat().st_mtime_ns == before
