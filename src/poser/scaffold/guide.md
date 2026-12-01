@@ -139,9 +139,14 @@ Exit codes, for both `render-song` and `analyze-song`:
 
 `uv run analyze-song <song> --json` mixes leaf stems with each leaf node's `gain_db` and prints
 the report, which names the files it wrote: the mix, and a spectrogram per node and for the mix.
-Every analysis keeps a numbered record, even a failed one, holding the song as analyzed and that
-run's report, mix, and images. `latest` in the song's render directory links to the newest record
-in which every node analyzed.
+A complete analysis keeps one record under `records/`, addressed by a digest of what it holds —
+the analysis definition, the mix key, and the song snapshot — so a comment-only edit or a renamed
+song file is a new record, and re-analyzing unchanged inputs relinks `latest` to the record it
+names and prints the stored report without measuring or drawing, as `analysis unchanged (record
+<key8>)`. An analysis that cannot complete keeps no record: its report is a `.tmp-records-<key>`
+draft, swept by the next analysis. `latest` in the song's render directory links to the current
+record, present only when the newest complete analysis is the song's. Numbered `history/` records
+of older poser versions are kept as they are.
 
 The report's `status` is `complete` when every node analyzed, and only then does it have a `mix`
 and images; otherwise it is `incomplete`, with no `mix` key. Every node has `name`, `kind`,
@@ -161,7 +166,8 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 
 | Field | Meaning |
 |---|---|
-| `run` | This analysis's record number |
+| `record_key` | Digest addressing the record: the record schema version, the analysis definition, the mix key, and the song snapshot the record holds — its text digest and the song file's name — so a comment-only edit or a rename is a new record, and unchanged inputs reuse it |
+| `mix_key` | Digest of the mix's bytes: the leaf stems' unit keys in mix order and each leaf's `gain_db`; a complete report's only, since an incomplete analysis keeps no mix |
 | `song_sha256` | Digest of the loaded song as the record writer serializes it; it differs from a hash of the source file |
 | `node_key` | Digest of the node's render input: for a track, its sound and the samples and events it plays; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain_db` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
 | `sound_key` | Digest of the sound or recipe itself; it changes when a preset, saved sound file, or effect parameters change. Null for a delay or a sound that does not resolve |

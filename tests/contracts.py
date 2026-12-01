@@ -282,6 +282,8 @@ class _InterruptedError(Exception):
 
 
 KEY_A, KEY_B, KEY_C = ("a" * 64, "b" * 64, "c" * 64)
+RECORD_A, RECORD_B, RECORD_C = ("d" * 64, "e" * 64, "f" * 64)
+RECORD_SUFFIX = Suffix(".yaml")
 
 
 def _interrupt_unit(store: SongStore, key: str) -> None:
@@ -292,7 +294,7 @@ def _interrupt_unit(store: SongStore, key: str) -> None:
 
 
 def _interrupt_record(store: SongStore, suffix: Suffix) -> None:
-    with store.write_record("interrupted", suffix, latest=True) as record:
+    with store.write_record("interrupted", suffix, record_key=RECORD_B, latest=True) as record:
         record.path("report.json").write_text("partial", encoding="utf-8", newline="\n")
         raise _InterruptedError
 
@@ -330,20 +332,29 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     assert store.find(KEY_B) is None, "an exception left a unit"
     store.sweep()
 
-    # Without replace, an existing unit is kept; with it, the unit is replaced.
+    # Identical bytes under a key are a no-op, and different bytes are refused, naming the key
+    # and the stem that disagrees.
     with store.write_unit(KEY_A) as draft:
-        draft.stem_path(0).write_bytes(b"other")
+        draft.stem_path(0).write_bytes(b"first stem")
         draft.describe(0, StemStatus.RENDERED, -1.0)
+        draft.stem_path(1).write_bytes(b"second stem")
+        draft.describe(1, StemStatus.SILENT, -1.0)
     kept = store.find(KEY_A)
     assert kept is not None
-    assert kept.stem_path(0).read_bytes() == b"first stem", "write_unit replaced a unit"
-    with store.write_unit(KEY_A, replace=True) as draft:
-        draft.stem_path(0).write_bytes(b"forced")
-        draft.describe(0, StemStatus.RENDERED, -1.0)
-    replaced = store.find(KEY_A)
-    assert replaced is not None
-    assert replaced.stems() == (StemMeta(StemStatus.RENDERED, -1.0),)
-    assert replaced.stem_path(0).read_bytes() == b"forced", "replace kept the old unit"
+    assert kept.stem_path(0).read_bytes() == b"first stem", "a no-op replaced a unit"
+
+    def publish_unit(first_stem: bytes) -> None:
+        with store.write_unit(KEY_A) as draft:
+            draft.stem_path(0).write_bytes(first_stem)
+            draft.describe(0, StemStatus.RENDERED, -1.0)
+            draft.stem_path(1).write_bytes(b"second stem")
+            draft.describe(1, StemStatus.SILENT, -1.0)
+
+    with pytest.raises(ValueError, match=KEY_A):
+        publish_unit(b"other")
+    kept = store.find(KEY_A)
+    assert kept is not None
+    assert kept.stem_path(0).read_bytes() == b"first stem", "a refusal changed a unit"
 
     # keep_units deletes exactly the units not given.
     for key in (KEY_B, KEY_C):
@@ -361,30 +372,57 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     assert store.find(KEY_A) is not None, "remove_unit deleted another unit"
     store.remove_unit(KEY_C)
 
-    # Records count up from 1, hold the song text and what the draft wrote, and an exception
-    # publishes no record and uses no number.
+    # A record is written at its key address, holds the song text and what the draft wrote, and
+    # an exception publishes no record. `latest` names it only when it is complete.
     records = renders.song(SongId("songs/records.yaml"))
-    with records.write_record("song 1", Suffix(".yaml"), latest=True) as record:
-        assert record.run == 1
+    with records.write_record("song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True) as record:
         image = record.path("images/node-0.png")
         assert image.parent.is_dir()
         image.write_bytes(b"image")
         assert record.relative(image) == "images/node-0.png"
         record.path("report.json").write_text("report 1", encoding="utf-8", newline="\n")
-    first = records.record_path(1)
+        record.path("audio/mix.bin").write_bytes(b"mix 1")
+    first = records.record_path(RECORD_A)
     assert (first / "song.yaml").read_text(encoding="utf-8") == "song 1"
     assert (first / "images" / "node-0.png").read_bytes() == b"image"
     assert (first / "report.json").read_text(encoding="utf-8") == "report 1"
+    assert (first / "audio" / "mix.bin").read_bytes() == b"mix 1"
     with pytest.raises(_InterruptedError):
-        _interrupt_record(records, suffix)
-    assert not records.record_path(2).exists(), "an exception left a record"
+        _interrupt_record(records, RECORD_SUFFIX)
+    assert not records.record_path(RECORD_B).exists(), "an exception left a record"
     records.sweep()
-    for run in (2, 3):
-        with records.write_record(f"song {run}", suffix, latest=False) as record:
-            assert record.run == run, f"record {record.run} published where {run} was next"
-        text = (records.record_path(run) / f"song{suffix}").read_text(encoding="utf-8")
-        assert text == f"song {run}"
-    assert (first / "song.yaml").read_text(encoding="utf-8") == "song 1", "a record changed"
+
+    # Identical bytes under a record key are a no-op, even when the images differ, which are not
+    # compared; different report or mix bytes are refused, naming the key and the file.
+    with records.write_record("song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True) as record:
+        record.path("images/node-0.png").write_bytes(b"a different image")
+        record.path("report.json").write_text("report 1", encoding="utf-8", newline="\n")
+        record.path("audio/mix.bin").write_bytes(b"mix 1")
+    assert (first / "report.json").read_text(encoding="utf-8") == "report 1"
+    assert (first / "images" / "node-0.png").read_bytes() == b"image"
+
+    def publish_record(image: bytes, file: str, bytes_: bytes) -> None:
+        with records.write_record(
+            "song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True
+        ) as record:
+            record.path("images/node-0.png").write_bytes(image)
+            record.path("audio/mix.bin").write_bytes(b"mix 1")
+            record.path(file).write_bytes(bytes_)
+
+    for file, bytes_ in (("report.json", b"report 2"), ("audio/mix.bin", b"mix 2")):
+        with pytest.raises(ValueError, match=RECORD_A):
+            publish_record(b"image", file, bytes_)
+    assert (first / "report.json").read_text(encoding="utf-8") == "report 1"
+
+    # An incomplete analysis publishes nothing: its report is a swept draft, and no key address
+    # or `latest` exists.
+    with records.write_record("draft", RECORD_SUFFIX, record_key=RECORD_C, latest=False) as record:
+        record.path("report.json").write_text("draft report", encoding="utf-8", newline="\n")
+    assert not records.record_path(RECORD_C).exists(), "an incomplete record took a key address"
+    draft = records.record_path(RECORD_C).parent / f".tmp-records-{RECORD_C}"
+    assert (draft / "report.json").read_text(encoding="utf-8") == "draft report"
+    records.sweep()
+    assert not draft.exists(), "sweep left an incomplete record's draft"
     records.clear_latest()
 
     with store.lock():
@@ -401,17 +439,17 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     with other.write_unit(KEY_A) as draft:
         draft.stem_path(0).write_bytes(b"other song")
         draft.describe(0, StemStatus.RENDERED, -6.0)
-    with other.write_record("song", Suffix(".yaml"), latest=True) as record:
+    with other.write_record("song", Suffix(".yaml"), record_key=RECORD_A, latest=True) as record:
         record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
     other_unit = other.find(KEY_A)
     assert other_unit is not None
-    paths += [other_unit.stem_path(0), other.record_path(1) / "song.yaml"]
+    paths += [other_unit.stem_path(0), other.record_path(RECORD_A) / "song.yaml"]
     preview = renders.preview_path(Identifier("lead"), Identifier("song"))
     assert preview.parent.is_dir()
     paths.append(preview)
     shared = sorted({str(path) for path in paths if paths.count(path) > 1})
     assert not shared, f"two files share a path: {shared}"
-    assert unit.stem_path(0).read_bytes() == b"forced", "another song's unit replaced this one's"
+    assert unit.stem_path(0).read_bytes() == b"first stem", "another song's unit changed this one's"
 
 
 def check_mixer_contract(mixer: object) -> None:

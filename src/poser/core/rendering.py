@@ -238,6 +238,16 @@ class _RenderRun:
     published: set[str] = field(default_factory=set[str])
     """Keys published by this run, which a unit with an identical input reuses even when
     forced."""
+    finds: dict[str, StoredUnit | None] = field(default_factory=dict[str, StoredUnit | None])
+    """The store's answers to `find`, memoized for the run. A publish overwrites the entry with
+    a fresh lookup, so a memoized miss never outlives the write that answers it."""
+
+
+def _find(run: _RenderRun, key: str) -> StoredUnit | None:
+    """The published unit with this key, asked of the store once per run."""
+    if key not in run.finds:
+        run.finds[key] = run.store.find(key)
+    return run.finds[key]
 
 
 def render_song(
@@ -331,7 +341,7 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
     if isinstance(unit, Unplanned):
         failures = ((name, *unit.failure_of(name)) for name in unit.nodes)
         return tuple(NotRendered(name, status, detail) for name, status, detail in failures)
-    stored = run.store.find(unit.key)
+    stored = _find(run, unit.key)
     current = not run.force or unit.key in run.published
     if current and stored is not None and len(stored.stems()) == len(unit.nodes):
         return _cached(unit.nodes, stored)
@@ -347,8 +357,8 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
         case DelayUnit():
             rendered = _one(_render_delay_node(run, unit))
     if isinstance(rendered, _Failed):
-        # A failed unit leaves nothing under its key, even a unit a forced render meant to
-        # replace, so a later run renders it again.
+        # A failed unit leaves nothing under its key, so a unit a forced render meant to measure
+        # again is removed, and a later run renders it again.
         if stored is not None:
             run.store.remove_unit(unit.key)
         return tuple(NotRendered(name, rendered.status, rendered.detail) for name in unit.nodes)
@@ -357,7 +367,6 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
         unit.key,
         unit.nodes,
         rendered,
-        replace=stored is not None,
         seconds=perf_counter() - began,
     )
 
@@ -380,16 +389,16 @@ def _publish(
     nodes: tuple[NodeName, ...],
     outputs: tuple[Audio, ...],
     *,
-    replace: bool,
     seconds: float,
 ) -> tuple[TrackResult, ...]:
     """Write a unit's finished renders as its stems, publish them under its key, and report them.
 
-    `replace` swaps out a unit the store already holds under the key, which a forced render or an
-    incomplete stored unit needs. `seconds` is the unit's render wall time, kept with its audio's
-    duration in the published unit's metadata.
+    Bytes under a key never change: identical stems are a no-op and different ones are refused by
+    the store. `seconds` is the unit's render wall time, kept with its audio's duration in the
+    published unit's metadata. The find after publishing refreshes the run's memo with a fresh
+    lookup and raises on a miss, so a memoized pre-publish miss never survives a publish.
     """
-    with run.store.write_unit(key, replace=replace) as draft:
+    with run.store.write_unit(key) as draft:
         draft.time(seconds, outputs[0].frames / SAMPLE_RATE)
         for index, audio in enumerate(outputs):
             run.audio_files.write(draft.stem_path(index), audio)
@@ -399,6 +408,7 @@ def _publish(
     stored = run.store.find(key)
     if stored is None:
         raise RuntimeError(f"the store did not publish unit {key}")
+    run.finds[key] = stored
     run.published.add(key)
     return tuple(
         Rendered(name, meta.status, meta.peak_dbfs, stored.stem_path(index))
@@ -549,7 +559,7 @@ def _read_stem(run: _RenderRun, ref: StemRef, frames: int) -> Audio:
 
     Units render after their upstream units, so the upstream unit exists; a missing one is a bug.
     """
-    stored = run.store.find(ref.unit_key)
+    stored = _find(run, ref.unit_key)
     if stored is None:
         raise RuntimeError(f"upstream unit {ref.unit_key} is not in the store")
     return run.audio_files.read(stored.stem_path(ref.index), frames)

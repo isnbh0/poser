@@ -294,11 +294,13 @@ def test_analyze_prints_the_report_and_keeps_a_record(
 
     report = json.loads(out(capsys))
     assert report["song"] == "tune"
-    assert report["run"] == 1
+    assert len(report["record_key"]) == 64
+    assert report["record_key"] != report["mix_key"]
+    assert "run" not in report
     (node,) = report["nodes"]
     assert node["status"] == "analyzed"
     assert report["mix"] is not None
-    record = workspace.renders / SONG / "history" / "1"
+    record = workspace.renders / SONG / "records" / report["record_key"]
     song_bytes = (record / "song.yaml").read_bytes()
     assert b"\r" not in song_bytes
     assert hashlib.sha256(song_bytes).hexdigest() == report["song_sha256"]
@@ -327,8 +329,26 @@ def test_analyze_table_has_a_mix_row(
     ]
     assert lines[1].split()[:3] == ["lead", "analyzed", "0.0"]
     assert lines[2].split()[:3] == ["[mix]", "written", "-"]
-    assert lines[3] == f"record: {workspace.renders / SONG / 'history' / '1'}"
+    (record,) = (workspace.renders / SONG / "records").iterdir()
+    assert lines[3] == f"record: {record}"
     assert len(lines) == 4
+
+
+def test_an_unchanged_song_prints_the_stored_report_unchanged(
+    workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_song(workspace.root / SONG, ("lead", "synth:lead"))
+    render.main([SONG])
+    assert analyze.main([SONG, "--json"]) == EXIT_ALL_PASS
+    capsys.readouterr()
+
+    assert analyze.main([SONG]) == EXIT_ALL_PASS
+
+    lines = out(capsys).splitlines()
+    (record,) = (workspace.renders / SONG / "records").iterdir()
+    assert lines[-2] == f"record: {record}"
+    assert lines[-1] == f"analysis unchanged (record {record.name[:8]})"
+    assert len(lines) == 5
 
 
 def test_an_unrendered_node_fails_the_analysis(
@@ -342,7 +362,8 @@ def test_an_unrendered_node_fails_the_analysis(
     assert lines[1].split() == ["lead", "not_rendered", "0.0", "-", "-", "-", "-"]
     assert lines[2].split() == ["[mix]", "not_written", "-", "-", "-", "-", "-"]
     assert lines[3] == "lead: render-song has not rendered this node's current inputs"
-    assert lines[4] == f"record: {workspace.renders / SONG / 'history' / '1'}"
+    (draft,) = (workspace.renders / SONG / "records").glob(".tmp-records-*")
+    assert lines[4] == f"record: draft {draft.name[13:21]} (swept by the next analysis)"
     assert len(lines) == 5
 
 

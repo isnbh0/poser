@@ -15,9 +15,11 @@ from links import LINK_KINDS, make_link
 from poser.adapters.filestore import (
     DEEPEST_DIRECTORY,
     LOCK_NAME,
+    RECORD_DRAFT_PREFIX,
     SONGS_LOCK_NAME,
     FileRenderStore,
     FileSongStore,
+    FileUnitDraft,
 )
 from poser.adapters.filesystem import native
 from poser.cli.workspace import Workspace
@@ -28,15 +30,16 @@ from poser.core.statuses import StemStatus
 
 WAV, PNG, YAML = Suffix(".wav"), Suffix(".png"), Suffix(".yaml")
 KEY_A, KEY_B, KEY_C = "a" * 64, "b" * 64, "c" * 64
+RECORD_A, RECORD_B, RECORD_C = "d" * 64, "e" * 64, "f" * 64
 
 
 class WriteInterruptedError(Exception):
     """Stands in for a failure while a unit or record is written."""
 
 
-def publish(song: FileSongStore, key: str, *stems: bytes, replace: bool = False) -> None:
+def publish(song: FileSongStore, key: str, *stems: bytes) -> None:
     """Publish a unit holding `stems`, each rendered at -6 dBFS."""
-    with song.write_unit(key, replace=replace) as draft:
+    with song.write_unit(key) as draft:
         for index, data in enumerate(stems):
             draft.stem_path(index).write_bytes(data)
             draft.describe(index, StemStatus.RENDERED, -6.0)
@@ -49,8 +52,8 @@ def interrupt_unit(song: FileSongStore, key: str) -> None:
         raise WriteInterruptedError
 
 
-def interrupt_record(song: FileSongStore) -> None:
-    with song.write_record("song", YAML, latest=True) as record:
+def interrupt_record(song: FileSongStore, key: str) -> None:
+    with song.write_record("song", YAML, record_key=key, latest=True) as record:
         record.path("report.json").write_text("partial", encoding="utf-8", newline="\n")
         raise WriteInterruptedError
 
@@ -102,7 +105,7 @@ def test_file_render_store_keeps_the_documented_layout(tmp_path: Path) -> None:
     song = store.song(SongId("songs/demo.yaml"))
     with song.lock():
         publish(song, KEY_A, b"lead", b"bass")
-        with song.write_record("song text", YAML, latest=True) as record:
+        with song.write_record("song text", YAML, record_key=RECORD_A, latest=True) as record:
             for relative in ("images/node-0.png", "images/mix.png", "audio/mix.wav"):
                 record.path(relative).write_bytes(b"file")
             record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
@@ -110,22 +113,21 @@ def test_file_render_store_keeps_the_documented_layout(tmp_path: Path) -> None:
     preview.write_bytes(b"preview")
 
     song_dir = tmp_path / "renders" / "songs" / "demo.yaml"
-    assert record.run == 1
-    assert song.record_path(1) == song_dir / "history" / "1"
+    assert song.record_path(RECORD_A) == song_dir / "records" / RECORD_A
     assert files_under(tmp_path / "renders") == {
         ".songs.lock",
         "songs/demo.yaml/.lock",
         f"songs/demo.yaml/objects/{KEY_A}/meta.json",
         f"songs/demo.yaml/objects/{KEY_A}/0.wav",
         f"songs/demo.yaml/objects/{KEY_A}/1.wav",
-        "songs/demo.yaml/history/1/song.yaml",
-        "songs/demo.yaml/history/1/report.json",
-        "songs/demo.yaml/history/1/audio/mix.wav",
-        "songs/demo.yaml/history/1/images/node-0.png",
-        "songs/demo.yaml/history/1/images/mix.png",
+        f"songs/demo.yaml/records/{RECORD_A}/song.yaml",
+        f"songs/demo.yaml/records/{RECORD_A}/report.json",
+        f"songs/demo.yaml/records/{RECORD_A}/audio/mix.wav",
+        f"songs/demo.yaml/records/{RECORD_A}/images/node-0.png",
+        f"songs/demo.yaml/records/{RECORD_A}/images/mix.png",
         ".sound-previews/serum/pad.wav",
     }
-    assert leads_to(song_dir / "latest", song.record_path(1))
+    assert leads_to(song_dir / "latest", song.record_path(RECORD_A))
     assert (song_dir / "latest" / "report.json").read_text(encoding="utf-8") == "report"
     assert (song_dir / "objects" / KEY_A / "meta.json").read_text(encoding="utf-8") == (
         '{"stems": [{"status": "rendered", "peak_dbfs": -6.0}, '
@@ -287,31 +289,129 @@ def test_drafts_are_never_found_and_sweep_deletes_them(tmp_path: Path) -> None:
         '{"stems": [{"status": "rendered", "peak_dbfs": 0}]}', encoding="utf-8", newline="\n"
     )
     (unit_draft / "0.wav").write_bytes(b"stem")
-    record_draft = song_dir / "history" / ".tmp-left"
+    record_draft = song_dir / "records" / ".tmp-left"
     record_draft.mkdir(parents=True)
     (record_draft / "song.yaml").write_text("song", encoding="utf-8", newline="\n")
-    native().make_link(song_dir / "latest.tmp-left", "history/.tmp-left")
+    legacy_draft = song_dir / "history" / ".tmp-left"
+    legacy_draft.mkdir(parents=True)
+    native().make_link(song_dir / "latest.tmp-left", "records/.tmp-left")
     with song.lock():
-        with song.write_record("song", YAML, latest=False) as record:
-            assert record.run == 1
+        with song.write_record("song", YAML, record_key=RECORD_A, latest=True):
+            pass
         song.sweep()
     assert not drafts(tmp_path)
-    assert song.record_path(1).is_dir()
+    assert song.record_path(RECORD_A).is_dir()
 
 
-def test_replace_swaps_an_existing_unit(tmp_path: Path) -> None:
+def test_publishing_identical_stem_bytes_is_a_no_op(tmp_path: Path) -> None:
+    """Bytes under a key never change: identical stems keep the object, untouched."""
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
-    publish(song, KEY_A, b"old", b"old")
-    publish(song, KEY_A, b"ignored")
-    kept = song.find(KEY_A)
-    assert kept is not None
-    assert len(kept.stems()) == 2
-    publish(song, KEY_A, b"new", replace=True)
-    replaced = song.find(KEY_A)
-    assert replaced is not None
-    assert len(replaced.stems()) == 1
-    assert replaced.stem_path(0).read_bytes() == b"new"
+    publish(song, KEY_A, b"one", b"two")
+    directory = tmp_path / "renders" / "songs" / "a.yaml" / "objects" / KEY_A
+    before = directory.stat().st_mtime_ns
+    publish(song, KEY_A, b"one", b"two")
+    assert directory.stat().st_mtime_ns == before, "a no-op touched the published object"
+    unit = song.find(KEY_A)
+    assert unit is not None
+    assert [unit.stem_path(index).read_bytes() for index in range(2)] == [b"one", b"two"]
     assert not drafts(tmp_path)
+
+
+def test_publishing_different_stem_bytes_under_a_key_is_refused(tmp_path: Path) -> None:
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"one", b"two")
+    with pytest.raises(ValueError, match=f"unit {KEY_A}.*0.wav disagrees"):
+        publish(song, KEY_A, b"other", b"two")
+    unit = song.find(KEY_A)
+    assert unit is not None
+    assert [unit.stem_path(index).read_bytes() for index in range(2)] == [b"one", b"two"]
+    assert not drafts(tmp_path)
+
+
+def test_a_damaged_unit_is_swapped_out_when_published_again(tmp_path: Path) -> None:
+    """A directory that is not a complete unit holds no bytes to protect: publishing the key
+    again replaces it, so a damaged object heals."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"one", b"two")
+    unit = tmp_path / "renders" / "songs" / "a.yaml" / "objects" / KEY_A
+    (unit / "meta.json").unlink()
+    assert song.find(KEY_A) is None
+    publish(song, KEY_A, b"fresh")
+    found = song.find(KEY_A)
+    assert found is not None
+    assert found.stem_path(0).read_bytes() == b"fresh"
+    assert not drafts(tmp_path)
+
+
+def test_publishing_a_record_refuses_different_report_bytes(tmp_path: Path) -> None:
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+
+    def publish_record(report: str, mix: bytes, *, latest: bool) -> None:
+        with song.write_record("song", YAML, record_key=RECORD_A, latest=latest) as record:
+            record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
+            record.path("audio/mix.wav").write_bytes(mix)
+
+    publish_record("report", b"mix", latest=True)
+    record_dir = song.record_path(RECORD_A)
+    with pytest.raises(ValueError, match=f"record {RECORD_A}.*report.json disagrees"):
+        publish_record("changed", b"mix", latest=True)
+    assert (record_dir / "report.json").read_text(encoding="utf-8") == "report"
+    assert not drafts(tmp_path)
+
+
+def test_publishing_a_record_refuses_different_mix_bytes(tmp_path: Path) -> None:
+    """Both compared files are checked: a differing mix under an identical report is refused."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+
+    def publish_record(report: str, mix: bytes, *, latest: bool) -> None:
+        with song.write_record("song", YAML, record_key=RECORD_A, latest=latest) as record:
+            record.path("report.json").write_text(report, encoding="utf-8", newline="\n")
+            record.path("audio/mix.wav").write_bytes(mix)
+
+    publish_record("report", b"mix", latest=True)
+    record_dir = song.record_path(RECORD_A)
+    with pytest.raises(ValueError, match=f"record {RECORD_A}.*audio/mix.wav disagrees"):
+        publish_record("report", b"changed mix", latest=True)
+    assert (record_dir / "audio" / "mix.wav").read_bytes() == b"mix"
+
+
+def test_publishing_identical_record_bytes_is_a_no_op_and_skips_the_images(tmp_path: Path) -> None:
+    """A record's report and mix are compared; the images are not, so a deterministic renderer's
+    identical analysis republishes as a no-op however its images compare."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
+        record.path("audio/mix.wav").write_bytes(b"mix")
+        record.path("images/node-0.png").write_bytes(b"image")
+    record_dir = song.record_path(RECORD_A)
+    before = record_dir.stat().st_mtime_ns
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
+        record.path("audio/mix.wav").write_bytes(b"mix")
+        record.path("images/node-0.png").write_bytes(b"a different image, never compared")
+    assert record_dir.stat().st_mtime_ns == before
+    assert (record_dir / "images" / "node-0.png").read_bytes() == b"image"
+    assert leads_to(tmp_path / "renders" / "songs" / "a.yaml" / "latest", record_dir)
+    assert not drafts(tmp_path)
+
+
+def test_a_damaged_record_directory_is_swapped_out_when_published_again(tmp_path: Path) -> None:
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text("first", encoding="utf-8", newline="\n")
+    (song.record_path(RECORD_A) / "report.json").unlink()
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
+    assert (song.record_path(RECORD_A) / "report.json").is_file()
+    assert not drafts(tmp_path)
+
+
+def test_a_record_key_refuses_bytes_that_are_not_a_digest(tmp_path: Path) -> None:
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    with pytest.raises(ValueError, match="64 lowercase hex"):
+        song.record_path("../../escape")
+    with pytest.raises(ValueError, match="64 lowercase hex"):
+        song.point_latest("nope")
 
 
 def test_keep_units_deletes_exactly_the_units_not_given(tmp_path: Path) -> None:
@@ -326,18 +426,24 @@ def test_keep_units_deletes_exactly_the_units_not_given(tmp_path: Path) -> None:
 def test_latest_follows_the_newest_complete_record(tmp_path: Path) -> None:
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
     latest = tmp_path / "renders" / "songs" / "a.yaml" / "latest"
-    with song.write_record("first", YAML, latest=True) as record:
+    with song.write_record("first", YAML, record_key=RECORD_A, latest=True) as record:
         record.path("report.json").write_text("1", encoding="utf-8", newline="\n")
-    assert leads_to(latest, song.record_path(1))
-    with song.write_record("second", YAML, latest=True) as record:
+    assert leads_to(latest, song.record_path(RECORD_A))
+    with song.write_record("second", YAML, record_key=RECORD_B, latest=True) as record:
         record.path("report.json").write_text("2", encoding="utf-8", newline="\n")
-    assert leads_to(latest, song.record_path(2))
+    assert leads_to(latest, song.record_path(RECORD_B))
     assert (latest / "report.json").read_text(encoding="utf-8") == "2"
-    with song.write_record("third", YAML, latest=False):
+    with song.write_record("third", YAML, record_key=RECORD_C, latest=False):
         pass
     assert not latest.exists()
     assert not is_link(latest)
-    assert (song.record_path(2) / "report.json").read_text(encoding="utf-8") == "2"
+    assert (song.record_path(RECORD_B) / "report.json").read_text(encoding="utf-8") == "2"
+    # An incomplete analysis addresses no record: its report stays a swept draft.
+    assert not song.record_path(RECORD_C).exists()
+    assert (
+        song.record_path(RECORD_C).parent / f"{RECORD_DRAFT_PREFIX}{RECORD_C}" / "song.yaml"
+    ).is_file()
+    song.sweep()
     assert not drafts(tmp_path)
 
 
@@ -348,11 +454,11 @@ def test_latest_follows_the_newest_complete_record(tmp_path: Path) -> None:
 )
 def test_latest_holds_a_relative_target_that_survives_moving_the_studio(tmp_path: Path) -> None:
     song = renders(tmp_path / "before").song(SongId("songs/a.yaml"))
-    with song.write_record("first", YAML, latest=True) as record:
+    with song.write_record("first", YAML, record_key=RECORD_A, latest=True) as record:
         record.path("report.json").write_text("1", encoding="utf-8", newline="\n")
     (tmp_path / "before").rename(tmp_path / "after")
     latest = tmp_path / "after" / "renders" / "songs" / "a.yaml" / "latest"
-    assert latest.readlink() == Path("history/1")
+    assert latest.readlink() == Path("records") / RECORD_A
     assert (latest / "report.json").read_text(encoding="utf-8") == "1"
 
 
@@ -360,7 +466,7 @@ def test_a_moved_studio_s_latest_leads_inside_a_protected_root(tmp_path: Path) -
     """On Windows, `latest` still leads to the old location, which is protected; elsewhere it
     moved with the studio."""
     song = renders(tmp_path / "before").song(SongId("songs/a.yaml"))
-    with song.write_record("first", YAML, latest=True) as record:
+    with song.write_record("first", YAML, record_key=RECORD_A, latest=True) as record:
         record.path("report.json").write_text("1", encoding="utf-8", newline="\n")
     (tmp_path / "before").rename(tmp_path / "after")
     roots = renders(tmp_path / "after").protected_roots()
@@ -394,45 +500,52 @@ def test_latest_is_cleared_before_a_record_is_published(
     naming an older record."""
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
     latest = tmp_path / "renders" / "songs" / "a.yaml" / "latest"
-    with song.write_record("first", YAML, latest=True):
+    with song.write_record("first", YAML, record_key=RECORD_A, latest=True):
         pass
     rename = Path.rename
 
     def crash_on_publish(self: Path, target: Path) -> Path:
-        if Path(target) == song.record_path(2):
+        if Path(target) in (
+            song.record_path(RECORD_B),
+            song.record_path(RECORD_B).parent / f"{RECORD_DRAFT_PREFIX}{RECORD_B}",
+        ):
             assert not is_link(latest)
             raise WriteInterruptedError
         return rename(self, target)
 
     monkeypatch.setattr(Path, "rename", crash_on_publish)
-    with pytest.raises(WriteInterruptedError), song.write_record("second", YAML, latest=complete):
+    with (
+        pytest.raises(WriteInterruptedError),
+        song.write_record("second", YAML, record_key=RECORD_B, latest=complete),
+    ):
         pass
     assert not is_link(latest)
-    assert song.record_path(1).is_dir()
+    assert song.record_path(RECORD_A).is_dir()
 
 
 def test_an_exception_leaves_no_record_and_latest_as_it_was(tmp_path: Path) -> None:
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
     latest = tmp_path / "renders" / "songs" / "a.yaml" / "latest"
-    with song.write_record("first", YAML, latest=True):
+    with song.write_record("first", YAML, record_key=RECORD_A, latest=True):
         pass
     with pytest.raises(WriteInterruptedError):
-        interrupt_record(song)
-    assert not song.record_path(2).exists()
-    assert leads_to(latest, song.record_path(1))
+        interrupt_record(song, RECORD_B)
+    assert not song.record_path(RECORD_B).exists()
+    assert leads_to(latest, song.record_path(RECORD_A))
     assert not drafts(tmp_path)
-    with song.write_record("second", YAML, latest=True) as record:
-        assert record.run == 2
+    with song.write_record("second", YAML, record_key=RECORD_C, latest=True):
+        pass
+    assert leads_to(latest, song.record_path(RECORD_C))
 
 
 def test_clear_latest_removes_only_the_link(tmp_path: Path) -> None:
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
     song_dir = tmp_path / "renders" / "songs" / "a.yaml"
-    with song.write_record("first", YAML, latest=True):
+    with song.write_record("first", YAML, record_key=RECORD_A, latest=True):
         pass
     song.clear_latest()
     assert not is_link(song_dir / "latest")
-    assert (song.record_path(1) / "song.yaml").read_text(encoding="utf-8") == "first"
+    assert (song.record_path(RECORD_A) / "song.yaml").read_text(encoding="utf-8") == "first"
     song.clear_latest()
 
 
@@ -441,9 +554,9 @@ def test_a_latest_directory_from_an_older_layout_is_replaced(tmp_path: Path) -> 
     old = tmp_path / "renders" / "songs" / "a.yaml" / "latest"
     old.mkdir(parents=True)
     (old / "mix.wav").write_bytes(b"old mix")
-    with song.write_record("first", YAML, latest=True):
+    with song.write_record("first", YAML, record_key=RECORD_A, latest=True):
         pass
-    assert leads_to(old, song.record_path(1))
+    assert leads_to(old, song.record_path(RECORD_A))
 
 
 def test_song_refuses_the_store_s_own_names(tmp_path: Path) -> None:
@@ -496,19 +609,22 @@ def limited(
 
 
 def deepest(tmp_path: Path, key: str = "0" * 64) -> Path:
-    return (tmp_path / "renders" / SONG / "objects" / key).absolute()
+    """The store's deepest directory: an incomplete analysis's record draft."""
+    return (tmp_path / "renders" / SONG / "records" / f"{RECORD_DRAFT_PREFIX}{key}").absolute()
 
 
 def test_a_song_whose_results_fit_the_path_limit_exactly_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    unit = deepest(tmp_path, KEY_A)
+    deepest_directory = deepest(tmp_path)
     store = limited(
-        monkeypatch, tmp_path, PathLimit(len(str(unit)), len(str(unit / "meta.json")), UNITS)
+        monkeypatch,
+        tmp_path,
+        PathLimit(len(str(deepest_directory)), len(str(deepest_directory / "meta.json")), UNITS),
     )
     publish(store.song(SONG), KEY_A, b"stem")
-    assert (unit / "meta.json").is_file()
-    assert (unit / "0.wav").is_file()
+    assert (tmp_path / "renders" / SONG / "objects" / KEY_A / "meta.json").is_file()
+    assert (tmp_path / "renders" / SONG / "objects" / KEY_A / "0.wav").is_file()
 
 
 @pytest.mark.parametrize("kind", ["directory", "file"])
@@ -547,31 +663,32 @@ def test_a_stem_name_longer_than_meta_json_sets_the_song_s_limit(
 def test_a_stem_past_the_path_limit_is_refused_by_its_published_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`meta.json` and `99999.wav` are the same length; `100000.wav` is one more."""
-    unit = deepest(tmp_path, KEY_A)
-    store = limited(
-        monkeypatch, tmp_path, PathLimit(len(str(unit)), len(str(unit / "meta.json")), UNITS)
-    )
-    with store.song(SONG).write_unit(KEY_A) as draft:
-        assert draft.stem_path(99999).name == "99999.wav"
-        with pytest.raises(ValueError, match="cannot be kept") as refused:
-            draft.stem_path(100000)
-        draft.stem_path(0).write_bytes(b"stem")
-        draft.describe(0, StemStatus.RENDERED, -6.0)
-    assert str(refused.value).startswith(f"stem 100000 cannot be kept: its file {unit}")
-    assert (unit / "0.wav").is_file()
+    """`meta.json` and `99999.wav` are the same length; `100000.wav` is one more. The draft is
+    checked against its published path, the longer of the two, so the published name binds."""
+    published = (tmp_path / "renders" / SONG / "objects" / KEY_A).absolute()
+    published.parent.mkdir(parents=True)
+    limit = PathLimit(len(str(published)), len(str(published / "meta.json")), UNITS)
+    fs = native()
+    monkeypatch.setattr(fs, "path_limit", lambda: limit)
+    draft_directory = published.parent / ".tmp-draft"
+    draft_directory.mkdir()
+    draft = FileUnitDraft(draft_directory, WAV, published, limit)
+    assert draft.stem_path(99999).name == "99999.wav"
+    with pytest.raises(ValueError, match="cannot be kept") as refused:
+        draft.stem_path(100000)
+    assert str(refused.value).startswith(f"stem 100000 cannot be kept: its file {published}")
 
 
 def test_a_record_file_past_the_path_limit_is_refused_by_its_longer_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A record's draft, `history/.tmp-<8 characters>`, is longer than its published path,
-    `history/1`, so the draft sets the limit."""
+    """A record's published path, `records/<64 hex>`, is longer than its live draft's, so the
+    published path sets the limit; every path a record names is checked in both."""
     unit = deepest(tmp_path)
     limit = PathLimit(len(str(unit)), len(str(unit / "meta.json")), UNITS)
     song = limited(monkeypatch, tmp_path, limit).song(SONG)
-    with song.write_record("song", YAML, latest=False) as record:
-        images = record.directory.absolute() / "images"
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=False) as record:
+        images = song.record_path(RECORD_A).absolute() / "images"
         room = limit.file - len(str(images)) - 1
         assert record.path(f"images/{'x' * room}").name == "x" * room
         with pytest.raises(ValueError, match="cannot be kept") as refused:
@@ -698,7 +815,7 @@ def test_sibling_songs_keep_their_files(tmp_path: Path) -> None:
     for song in (a, b):
         with song.lock():
             publish(song, KEY_A, b"stem")
-            with song.write_record("song", YAML, latest=True):
+            with song.write_record("song", YAML, record_key=RECORD_A, latest=True):
                 pass
     before = files_under(tmp_path / "renders" / "songs" / "b.yaml")
     a.clear_latest()
@@ -707,7 +824,7 @@ def test_sibling_songs_keep_their_files(tmp_path: Path) -> None:
     assert b.find(KEY_A) is not None
     assert files_under(tmp_path / "renders" / "songs" / "a.yaml") == {
         ".lock",
-        "history/1/song.yaml",
+        f"records/{RECORD_A}/song.yaml",
     }
 
 
@@ -720,24 +837,39 @@ def test_finding_a_unit_creates_nothing(tmp_path: Path) -> None:
     assert not (tmp_path / "renders").exists()
 
 
-def test_records_number_after_the_highest_record(tmp_path: Path) -> None:
+def test_legacy_history_records_are_kept_and_sweep_takes_only_their_drafts(tmp_path: Path) -> None:
+    """Records of poser versions before records were keyed stay as they are: sweep deletes the
+    drafts an interrupted old run left and never prunes a numbered record."""
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
     history = tmp_path / "renders" / "songs" / "a.yaml" / "history"
     (history / "7").mkdir(parents=True)
-    (history / "notes").mkdir()
-    with song.write_record("song", YAML, latest=False) as record:
-        assert record.run == 8
+    (history / "7" / "song.yaml").write_text("song", encoding="utf-8", newline="\n")
+    (history / ".tmp-interrupted").mkdir()
+    with song.lock():
+        song.sweep()
+    assert (history / "7" / "song.yaml").is_file()
+    assert not (history / ".tmp-interrupted").exists()
+    assert not drafts(tmp_path)
 
 
 def test_a_record_path_cannot_leave_the_record(tmp_path: Path) -> None:
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
-    with song.write_record("song", YAML, latest=False) as record:
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=False) as record:
         outer = ["../escape", "/abs", ""]
         if sys.platform == "win32":
             outer += ["a\\..\\..\\escape", "C:escape", "\\abs"]
         for relative in outer:
             with pytest.raises(ValueError, match="inside the record"):
                 record.path(relative)
+
+
+def test_publish_answers_a_find_that_missed_it(tmp_path: Path) -> None:
+    """The find-publish-find sequence a render does: a miss asked before the publish must not
+    survive it."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    assert song.find(KEY_A) is None
+    publish(song, KEY_A, b"stem")
+    assert song.find(KEY_A) is not None
 
 
 LOCK_HOLDER = """
@@ -773,7 +905,7 @@ def test_a_second_process_finds_the_song_busy(tmp_path: Path) -> None:
 def test_guide_names_each_kept_directory(tmp_path: Path) -> None:
     guide = renders(tmp_path).guide
     assert guide.startswith("## ")
-    for directory in ("objects/", "`latest`", "history/"):
+    for directory in ("objects/", "`latest`", "records/", "history/"):
         assert directory in guide
     assert "latest/audio/mix.wav" in guide
 
@@ -781,12 +913,12 @@ def test_guide_names_each_kept_directory(tmp_path: Path) -> None:
 def test_records_and_unit_metadata_are_utf_8_with_lf(tmp_path: Path) -> None:
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
     text = "bpm: 120\nmarks:\n  parts:\n    - {beat: 0, end: 4, text: café 한글}\n"
-    with song.write_record(text, YAML, latest=False):
+    with song.write_record(text, YAML, record_key=RECORD_A, latest=True):
         pass
     publish(song, KEY_A, b"stem")
 
     # The analysis digests the song text as UTF-8, so the record's bytes must be exactly that.
-    assert (song.record_path(1) / "song.yaml").read_bytes() == text.encode("utf-8")
+    assert (song.record_path(RECORD_A) / "song.yaml").read_bytes() == text.encode("utf-8")
     (meta,) = (tmp_path / "renders").rglob("meta.json")
     assert meta.read_bytes().endswith(b"}\n")
     assert b"\r" not in meta.read_bytes()

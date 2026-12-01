@@ -970,11 +970,6 @@ class UnitDraft(Protocol):
 class RecordDraft(Protocol):
     """An analysis record being written, invisible until it publishes."""
 
-    @property
-    def run(self) -> int:
-        """The number the record publishes under: 1 for the first, then one above the highest."""
-        ...
-
     def path(self, relative: str) -> Path:
         """Where the record's file at the relative path `relative` goes, inside the draft. `/`
         separates on every platform, and `\\` on Windows. Parent exists on return. Raises
@@ -1009,10 +1004,11 @@ class SongStore(Protocol):
         """The published unit with this key, or None."""
         ...
 
-    def write_unit(self, key: str, *, replace: bool = False) -> AbstractContextManager[UnitDraft]:
+    def write_unit(self, key: str) -> AbstractContextManager[UnitDraft]:
         """Write a unit, publishing it under `key` when the context exits cleanly and deleting
-        it when the context raises. Every index from 0 up must be described. An existing unit
-        under the key is kept unless `replace` is true."""
+        it when the context raises. Every index from 0 up must be described. Bytes under a key
+        never change: an existing unit is kept when its stems are byte-identical and refused
+        otherwise."""
         ...
 
     def keep_units(self, keys: Collection[str]) -> None:
@@ -1024,16 +1020,21 @@ class SongStore(Protocol):
         ...
 
     def write_record(
-        self, song_text: str, suffix: Suffix, *, latest: bool
+        self, song_text: str, suffix: Suffix, *, record_key: str, latest: bool
     ) -> AbstractContextManager[RecordDraft]:
-        """Write the next record, holding the song text as `song<suffix>`, publishing it when
-        the context exits cleanly and deleting it when the context raises. On publishing, the
-        latest record becomes this one if `latest` is true, and none otherwise. A latest record,
-        when there is one, is the newest record and is complete."""
+        """Write the record addressed by `record_key`, holding the song text as `song<suffix>`,
+        publishing it when the context exits cleanly and leaving it as a swept draft when the
+        context raises. With `latest`, the record publishes at its key address and becomes the
+        latest record; without, it stays a draft and no key address is written. A latest record,
+        when there is one, is the current record and is complete."""
         ...
 
-    def record_path(self, run: int) -> Path:
-        """The directory of the published record numbered `run`."""
+    def record_path(self, record_key: str) -> Path:
+        """The directory of the published record with this key."""
+        ...
+
+    def point_latest(self, record_key: str) -> None:
+        """Make `latest` link to the published record with this key. The caller holds the lock."""
         ...
 
     def clear_latest(self) -> None:

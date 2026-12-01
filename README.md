@@ -42,7 +42,8 @@ to its record:
 {
   "status": "complete",
   "song": "demo",
-  "run": 1,
+  "record_key": "d4edefb124d29385aa9dabe1e052d41b50498e6f84a8dfa7193faf82ad4bc9d1",
+  "mix_key": "32a4524bc7bac220b1013c68b22a266ee02eb057ca79ff8670d90ef2ee18eb44",
   "nodes": [
     {
       "name": "lead",

@@ -142,7 +142,7 @@ def test_bundle_hashes_portability_and_later_runs(harness: Harness) -> None:
         for p in harness.destination.rglob("*")
         if p.is_file()
     }
-    (record,) = (harness.root / "renders").rglob(f"history/{result.report.run}")
+    (record,) = (harness.root / "renders").rglob(result.report.record_key)
     copied = [
         path.relative_to(record)
         for folder in ("audio", "images")
@@ -160,7 +160,9 @@ def test_bundle_hashes_portability_and_later_runs(harness: Harness) -> None:
     assert data["lockfiles"] == [
         {"roles": ["source-root", "configuration-root"], "state": "absent", "sha256": None}
     ]
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == 3
+    assert data["record_key"] == result.report.record_key
+    assert "run" not in data
     assert "guidance" not in data
     report = json.loads(original[Path("report.json")])
     assert report["mix"]["path"] == "audio/mix.npy"
@@ -178,7 +180,7 @@ def test_bundle_hashes_portability_and_later_runs(harness: Harness) -> None:
     assert (moved / report["mix"]["path"]).is_file()
     harness.destination = harness.root / "second"
     assert isinstance(harness.run(), PublishedDelivery)
-    harness.instrument = FakeInstrument("fake", {None: FakeSound(amplitude=0)})
+    harness.instrument = FakeInstrument("fake", {None: FakeSound("a silent sound", "silent", 0.0)})
     harness.destination = harness.root / "failed"
     assert isinstance(harness.run(), RenderFailed)
     assert {
@@ -335,23 +337,30 @@ def test_failure_outcomes_preserve_history_and_never_publish(
         )
         expected = RenderFailed
     elif failure == "silent":
-        harness.instrument = FakeInstrument("fake", {None: FakeSound(amplitude=0.0)})
+        harness.instrument = FakeInstrument(
+            "fake", {None: FakeSound("a silent sound", "silent", 0.0)}
+        )
         expected = RenderFailed
     elif failure == "incomplete":
         harness.audio_files = UnreadableAudioFiles()
         harness.writer = HookWriter(lambda: pytest.fail("an incomplete analysis was staged"))
     elif failure == "defect":
-        harness.instrument = FakeInstrument("fake", {None: FakeSound(amplitude=0.95)})
+        harness.instrument = FakeInstrument("fake", {None: FakeSound("a loud sound", "loud", 0.95)})
     elif failure == "missing_mix":
         original = FileSongStore.write_record
 
         @contextmanager
         def missing(
-            store: FileSongStore, song_text: str, suffix: Suffix, *, latest: bool
+            store: FileSongStore,
+            song_text: str,
+            suffix: Suffix,
+            *,
+            record_key: str,
+            latest: bool,
         ) -> Generator[RecordDraft]:
-            with original(store, song_text, suffix, latest=latest) as record:
+            with original(store, song_text, suffix, record_key=record_key, latest=latest) as record:
                 yield record
-            for mix in (store.record_path(record.run) / "audio").glob("mix.*"):
+            for mix in (store.record_path(record_key) / "audio").glob("mix.*"):
                 mix.unlink()
 
         monkeypatch.setattr(FileSongStore, "write_record", missing)
@@ -371,7 +380,7 @@ def test_failure_outcomes_preserve_history_and_never_publish(
     if failure in ("render", "silent"):
         assert result.detail.startswith(f"lead: {failure if failure == 'silent' else 'crashed'}: ")
     else:
-        assert list((harness.root / "renders").rglob("history/*/report.json"))
+        assert list((harness.root / "renders").rglob("records/*/report.json"))
 
 
 def test_an_unknown_effect_recipe_fails_naming_its_track(harness: Harness) -> None:
@@ -713,8 +722,8 @@ def test_success_constructor_rejects_forbidden_bundle_states(
         data = {"artifacts": {}}
     elif corruption == "schema":
         data["schema_version"] = 1
-    elif corruption == "run":
-        data["run"] += 1
+    elif corruption == "record_key":
+        data["record_key"] = "0" * 64
     elif corruption == "digest":
         data["song_sha256"] = "0" * 64
     elif corruption == "missing_mix":

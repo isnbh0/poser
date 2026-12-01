@@ -193,5 +193,7 @@ def test_analysis_reads_the_stems_render_wrote(
     song_dir = workspace.renders / "songs" / "x.yaml"
     assert report["mix"]["path"] == "audio/mix.wav"
     # A relative symlink, or on Windows a junction with an absolute target.
-    assert (song_dir / "latest").resolve() == (song_dir / "history" / "1").resolve()
+    assert (song_dir / "latest").resolve() == (
+        song_dir / "records" / report["record_key"]
+    ).resolve()
     assert (song_dir / "latest" / report["mix"]["path"]).is_file()

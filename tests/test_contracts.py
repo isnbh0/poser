@@ -121,9 +121,9 @@ class LeakingSongStore(FakeSongStore):
 
     @override
     @contextmanager
-    def write_unit(self, key: str, *, replace: bool = False) -> Generator[FakeUnitDraft]:
+    def write_unit(self, key: str) -> Generator[FakeUnitDraft]:
         error: Exception | None = None
-        with super().write_unit(key, replace=replace) as draft:
+        with super().write_unit(key) as draft:
             try:
                 yield draft
             except Exception as raised:  # noqa: BLE001 -- the broken behavior under test.

@@ -473,7 +473,7 @@ def test_two_engine_mix_sums_the_leaves(tmp_path: Path) -> None:
         composition.analysis_tools(),
         effects=composition.effects(),
     )
-    record = composition.render_store().song(song_id).record_path(report.run)
+    record = composition.render_store().song(song_id).record_path(report.record_key)
     assert isinstance(report, CompleteReport), report
     mix = composition.audio_files().read(record / report.mix.path, frames)
     assert isinstance(mix, Audio)

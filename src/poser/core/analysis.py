@@ -1,20 +1,25 @@
 """Analysis: mixing a song's current stems, measuring them, and keeping the report as a record.
 
 Each node's stem is found by its render unit's key in the current plan, never from a listing, so a
-stem rendered from other inputs cannot enter the mix. Every analysis that runs to the end keeps a
-record, even a failed one, and the record becomes the latest only when every node analyzed. Paths
-in the report are relative to the record.
+stem rendered from other inputs cannot enter the mix. Analysis is a fold over the artifact DAG: it
+computes the mix key and record key from the plan first, and if the store already holds that
+record, it relinks `latest` and reads the report back without measuring or drawing. A fresh run
+measures, draws, and publishes the record at its key; an analysis that cannot complete publishes
+nothing and leaves its report in a draft the next analysis sweeps. Paths in the report are
+relative to the record.
 """
 
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from poser.core.audio import Audio, stem_samples, to_dbfs
+from poser.core.cache import RECORD_SCHEMA_VERSION, mix_key, record_key
 from poser.core.graph import Graph, GraphNode
+from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, NodeName, SongId
 from poser.core.planning import (
@@ -37,10 +42,12 @@ from poser.core.ports import (
     RecordWriter,
     RenderStore,
     SongStore,
+    StoredUnit,
     Visualizer,
 )
 from poser.core.rendering import require_stem_format
 from poser.core.report import (
+    BANDS,
     MIX_NAME,
     AnalyzedNode,
     CompleteReport,
@@ -54,6 +61,7 @@ from poser.core.report import (
     UnrenderedNode,
     level_spans,
     mix_defects,
+    report_from_data,
     report_to_data,
     silent_defects,
     span_dbfs,
@@ -64,6 +72,17 @@ from poser.core.statuses import UnrenderedStatus
 # The report's name in a record.
 REPORT_NAME = "report.json"
 NOT_RENDERED_DETAIL = "render-song has not rendered this node's current inputs"
+
+# The analysis definition every record key digests: the analysis adapters and their policy. The
+# adapters are poser's fixed parts, so their names here are their identities; a changed adapter
+# or a changed policy raises `cache.RECORD_SCHEMA_VERSION`, as a changed rendering raises
+# `RENDER_FORMAT`.
+ANALYSIS_DEFINITION: JsonValue = {
+    "mixer": "gain",
+    "measurer": "standard",
+    "visualizer": "spectrogram",
+    "bands": {name: list(band) for name, band in BANDS.items()},
+}
 
 
 def measure(
@@ -112,14 +131,16 @@ def analyze_song(
     *,
     effects: Mapping[Identifier, Effect] = EMPTY_EFFECTS,
 ) -> Report:
-    """Mix and measure a song's stems, and keep the analysis as the next record.
+    """Mix and measure a song's stems, and keep the analysis as the record its key addresses.
 
-    The song's effect references are checked against the configured recipes first. `song_name`
-    is the song file's name without its suffix. Raises SongError for a track or node naming an
-    unknown effect recipe, SongBusyError when another run holds the song's lock, and ValueError
-    when the store's stem suffix differs from the audio files' or the mixer returns the wrong
-    length. An OSError from the store, the audio files, the mixer, or the visualizer propagates
-    after the lock is released.
+    The song's effect references are checked against the configured recipes first. When the store
+    already holds the record this song's inputs address, `latest` is relinked to it and its stored
+    report is returned, marked `reused`, without measuring or drawing. `song_name` is the song
+    file's name without its suffix. Raises SongError for a track or node naming an unknown effect
+    recipe, SongBusyError when another run holds the song's lock, and ValueError when the store's
+    stem suffix differs from the audio files' or the mixer returns the wrong length. An OSError
+    from the store, the audio files, the mixer, or the visualizer propagates after the lock is
+    released.
     """
     require_stem_format(renders, audio_files)
     with song_session(renders, song_id) as store:
@@ -144,11 +165,18 @@ def _analyze(
     spans = level_spans(graph)
     resolutions = resolve_all(graph, instruments, effects)
     planned = plan(graph, resolutions)
+    # Before the reuse check, so a crash's drafts never linger behind an early return.
     store.sweep()
+    song_text = record_writer.dump(loaded.source)
+    song_sha256 = hashlib.sha256(song_text.encode("utf-8")).hexdigest()
+    suffix = tools.visualizer.suffix
+
+    # The plan's keys, before any work: each node's unit key, whether its stem is in the store,
+    # and which nodes cannot be planned at all.
     keys: dict[NodeName, str] = {}
     sound_keys: dict[NodeName, str | None] = {}
-    stems: dict[NodeName, Audio] = {}
-    failures: dict[NodeName, UnrenderedNode | UnplannedNode] = {}
+    found: dict[NodeName, StoredUnit] = {}
+    unplanned: dict[NodeName, UnplannedNode] = {}
     for node in graph.nodes:
         name = NodeName(node.name)
         upstream = tuple(wire.from_name for wire in graph.incoming(node.name))
@@ -159,15 +187,44 @@ def _analyze(
             else None
         )
         sound_keys[name] = sound
-        unit, index = planned.place(name)
+        unit, _ = planned.place(name)
         if isinstance(unit, Unplanned):
             status, detail = unit.failure_of(name)
-            failures[name] = UnplannedNode(
+            unplanned[name] = UnplannedNode(
                 node.name, node.kind, upstream, node.gain_db, sound, status, detail
             )
             continue
         keys[name] = unit.key
         stored = store.find(unit.key)
+        if stored is not None:
+            found[name] = stored
+
+    # The mix's key covers the mix's bytes: its leaves' stems, in mix order, at their gains. It
+    # needs every leaf planned; a mix the plan cannot key is not a mix any record holds.
+    leaves = _leaves(graph)
+    mix = _mix_key_of(graph, keys) if all(NodeName(leaf.name) in keys for leaf in leaves) else None
+    analysis_key = record_key(
+        RECORD_SCHEMA_VERSION, ANALYSIS_DEFINITION, mix, song_sha256, song_name
+    )
+
+    if not unplanned and len(found) == len(keys):
+        # Every node's current stem is in the store, so the record this input addresses is the
+        # one to keep: a key hit is validity by construction, and there is no staleness check to
+        # forget. Unreadable bytes are found when they are read, as anywhere else in the store.
+        current = _stored_report(store, analysis_key)
+        if current is not None:
+            store.point_latest(analysis_key)
+            return replace(current, reused=True)
+
+    stems: dict[NodeName, Audio] = {}
+    failures: dict[NodeName, UnrenderedNode | UnplannedNode] = dict(unplanned)
+    for node in graph.nodes:
+        name = NodeName(node.name)
+        if name in unplanned:
+            continue
+        upstream = tuple(wire.from_name for wire in graph.incoming(node.name))
+        _, index = planned.place(name)
+        stored = found.get(name)
         if stored is None:
             status, detail = UnrenderedStatus.NOT_RENDERED, NOT_RENDERED_DETAIL
         else:
@@ -177,15 +234,21 @@ def _analyze(
             except AudioFileError as error:
                 status, detail = UnrenderedStatus.UNREADABLE_STEM, str(error)
         failures[name] = UnrenderedNode(
-            node.name, node.kind, upstream, node.gain_db, unit.key, sound, status, detail
+            node.name,
+            node.kind,
+            upstream,
+            node.gain_db,
+            keys[name],
+            sound_keys[name],
+            status,
+            detail,
         )
 
-    song_text = record_writer.dump(loaded.source)
-    song_sha256 = hashlib.sha256(song_text.encode("utf-8")).hexdigest()
     complete = not failures
-    suffix = tools.visualizer.suffix
     report: Report
-    with store.write_record(song_text, record_writer.suffix, latest=complete) as record:
+    with store.write_record(
+        song_text, record_writer.suffix, record_key=analysis_key, latest=complete
+    ) as record:
         analyzed: list[AnalyzedNode] = []
         incomplete: list[MeasuredNode | UnrenderedNode | UnplannedNode] = []
         for position, node in enumerate(graph.nodes):
@@ -228,12 +291,44 @@ def _analyze(
                 )
 
         if complete:
-            mix = _mix(graph, stems, frames, spans, audio_files, tools, record)
-            report = CompleteReport(song_name, record.run, song_sha256, spans, tuple(analyzed), mix)
+            mix_report = _mix(graph, stems, frames, spans, audio_files, tools, record)
+            # A complete analysis planned every leaf, so its mix has a key.
+            report = CompleteReport(
+                song_name,
+                analysis_key,
+                _mix_key_of(graph, keys),
+                song_sha256,
+                spans,
+                tuple(analyzed),
+                mix_report,
+            )
         else:
-            report = IncompleteReport(song_name, record.run, song_sha256, spans, tuple(incomplete))
+            report = IncompleteReport(
+                song_name, analysis_key, song_sha256, spans, tuple(incomplete)
+            )
         record.path(REPORT_NAME).write_text(report_json(report), encoding="utf-8", newline="\n")
     return report
+
+
+def _mix_key_of(graph: Graph, keys: Mapping[NodeName, str]) -> str:
+    """Return the key of the mix the graph's leaves make: their stems, in graph order, each at
+    its `gain_db`. Every leaf must be planned, as a complete analysis's are."""
+    leaves = _leaves(graph)
+    return mix_key(
+        [float(leaf.gain_db) for leaf in leaves],
+        [keys[NodeName(leaf.name)] for leaf in leaves],
+    )
+
+
+def _stored_report(store: SongStore, analysis_key: str) -> CompleteReport | None:
+    """The complete report at the record's key address, or None when the store holds no record
+    there, or one whose report does not parse."""
+    try:
+        text = (store.record_path(analysis_key) / REPORT_NAME).read_text(encoding="utf-8")
+        report = report_from_data(json.loads(text))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return report if isinstance(report, CompleteReport) else None
 
 
 def _mix(

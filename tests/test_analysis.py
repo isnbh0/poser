@@ -5,7 +5,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import override
+from typing import TYPE_CHECKING, cast, override
 
 import numpy as np
 import pytest
@@ -23,7 +23,14 @@ from fakes import (
     TempScratch,
 )
 
-from poser.core.analysis import AnalysisTools, analyze_song, measure
+from poser.core import analysis
+from poser.core.analysis import (
+    ANALYSIS_DEFINITION,
+    AnalysisTools,
+    analyze_song,
+    measure,
+    report_json,
+)
 from poser.core.audio import (
     SAMPLE_RATE,
     Audio,
@@ -34,6 +41,9 @@ from poser.core.audio import (
 from poser.core.graph import DelayNode, EffectNode, Graph, TrackNode, Wire
 from poser.core.loading import LoadedSong
 from poser.core.meter import Meter, MeterSpan
+
+if TYPE_CHECKING:
+    from poser.core.jsonvalue import JsonValue
 from poser.core.names import Identifier, SongId, TrackName
 from poser.core.planning import Unplanned, plan, resolve_all
 from poser.core.ports import (
@@ -148,8 +158,12 @@ class Setup:
         assert isinstance(report, CompleteReport), report
         return report
 
-    def record(self, run: int) -> Path:
-        return self.store.record_path(run)
+    def record(self, key: str) -> Path:
+        return self.store.record_path(key)
+
+    def records(self) -> Path:
+        """The song's records directory."""
+        return self.store.records()
 
     def mix_path(self) -> Path:
         """The latest record's mix."""
@@ -239,7 +253,9 @@ def test_a_metered_song_has_one_level_per_declared_bar(tmp_path: Path) -> None:
     for levels in (report.nodes[0].measurements.span_dbfs, report.mix.measurements.span_dbfs):
         assert levels[0] == LEVEL_FLOOR_DBFS
         assert levels[1] > -40
-    data = json.loads(setup.record(report.run).joinpath("report.json").read_text(encoding="utf-8"))
+    data = json.loads(
+        setup.record(report.record_key).joinpath("report.json").read_text(encoding="utf-8")
+    )
     assert data["spans"] == [{"beat": 0, "end": 3, "number": 1}, {"beat": 3, "end": 6, "number": 2}]
 
 
@@ -277,12 +293,12 @@ def test_full_analysis_writes_latest_results_and_a_record(tmp_path: Path) -> Non
 
     report = setup.analyze_complete()
 
-    assert report.run == 1
+    assert not report.reused
     assert report.song == "demo"
     assert len(report.nodes) == 2
     assert all(isinstance(node, AnalyzedNode) for node in report.nodes)
     assert not report_failed(report)
-    record = setup.record(1)
+    record = setup.record(report.record_key)
     assert setup.store.latest() == record
     assert report.mix.path == "audio/mix.npy"
     images = [node.spectrogram for node in report.nodes] + [report.mix.spectrogram]
@@ -302,6 +318,9 @@ def test_full_analysis_writes_latest_results_and_a_record(tmp_path: Path) -> Non
     ]
     kept = json.loads((record / "report.json").read_text(encoding="utf-8"))
     assert kept == report_to_data(report)
+    assert kept["record_key"] == report.record_key
+    assert kept["mix_key"] == report.mix_key
+    assert "run" not in kept
 
 
 def test_mix_is_the_gain_weighted_sum_of_the_stems(tmp_path: Path) -> None:
@@ -387,11 +406,10 @@ NOT_RENDERED = "render-song has not rendered this node's current inputs"
         ("not_finite", UnrenderedStatus.UNREADABLE_STEM, "audio contains NaN or infinity"),
     ],
 )
-def test_unusable_stem_fails_the_run_and_removes_earlier_results(
+def test_an_unusable_stem_fails_the_run_into_a_swept_draft(
     tmp_path: Path, case: str, status: UnrenderedStatus, detail: str
 ) -> None:
     setup = Setup(tmp_path)
-    setup.analyze_complete()
     song = spoil(setup, case)
 
     report = setup.analyze(song)
@@ -407,12 +425,59 @@ def test_unusable_stem_fails_the_run_and_removes_earlier_results(
     assert (bass.gain_db, bass.kind, bass.upstream) == (0.0, "track", ())
     assert report_failed(report)
     assert setup.store.latest() is None
-    assert report.run == 2
-    assert tree(setup.record(2)) == ["report.json", "song.json"]
-    kept = json.loads((setup.record(2) / "report.json").read_text(encoding="utf-8"))
+    # Keys address complete artifacts only: the partial report is a draft, swept by the next
+    # analysis, named for the record it would have completed, and no key address exists.
+    assert not setup.record(report.record_key).exists()
+    draft = setup.records() / f".tmp-records-{report.record_key}"
+    assert tree(draft) == ["report.json", "song.json"]
+    kept = json.loads((draft / "report.json").read_text(encoding="utf-8"))
     assert kept["status"] == "incomplete"
+    assert kept["record_key"] == report.record_key
     assert "mix" not in kept
     assert "spectrogram" not in kept["nodes"][0]
+
+
+def test_a_record_hit_trusts_the_stems_it_was_built_from(tmp_path: Path) -> None:
+    """A key hit is validity by construction: the store is trusted, as everywhere else, so stems
+    corrupted after their record was written do not reopen the analysis."""
+    setup = Setup(tmp_path)
+    first = setup.analyze_complete()
+    stem = setup.stored_stem(make_song(), 0)
+    write_raw_audio(stem, np.full((2, FRAMES - 1), 0.5, dtype=np.float32))
+
+    again = setup.analyze_complete()
+
+    assert again.record_key == first.record_key
+    assert again.reused
+
+
+def test_a_missing_stem_fails_fresh_and_leaves_the_record_it_mismatched(
+    tmp_path: Path,
+) -> None:
+    """A unit gone from the store misses its record's key set, so the run is fresh and
+    incomplete; the complete record the key still addresses is untouched, and `latest` is
+    cleared, since the song's newest analysis is not complete."""
+    setup = Setup(tmp_path)
+    complete = setup.analyze_complete()
+    setup.forget(make_song(), 1)
+
+    report = setup.analyze()
+
+    assert isinstance(report, IncompleteReport)
+    assert report.record_key == complete.record_key
+    assert tree(setup.record(complete.record_key)) == [
+        "audio",
+        "audio/mix.npy",
+        "images",
+        "images/mix.png",
+        "images/node-0.png",
+        "images/node-1.png",
+        "report.json",
+        "song.json",
+    ]
+    assert setup.store.latest() is None
+    draft = setup.records() / f".tmp-records-{report.record_key}"
+    assert (draft / "report.json").is_file()
 
 
 @pytest.mark.parametrize(
@@ -488,23 +553,38 @@ def test_a_fractional_pitch_on_a_whole_pitch_instrument_reports_unsupported_pitc
     assert lead.status is SkipStatus.UNSUPPORTED_PITCH
 
 
-def test_records_number_on_and_hold_the_song_and_its_digest(tmp_path: Path) -> None:
+def test_records_address_the_song_and_hold_its_text_and_digest(tmp_path: Path) -> None:
     setup = Setup(tmp_path)
 
-    runs = [setup.analyze().run, setup.analyze(make_song(gain=-3.0)).run]
+    first = setup.analyze()
+    changed = setup.analyze(make_song(gain=-3.0))
     setup.forget(make_song(), 1)
     failed = setup.analyze()
 
-    assert [*runs, failed.run] == [1, 2, 3]
-    for run in (1, 2, 3):
-        song_file = setup.record(run) / "song.json"
+    # Each song version addresses its own record, and a failed run addresses one too, but only
+    # complete analyses take their key address.
+    assert first.record_key != changed.record_key != failed.record_key
+    for report in (first, changed, failed):
+        song_file = (
+            setup.records()
+            / (
+                report.record_key
+                if isinstance(report, CompleteReport)
+                else f".tmp-records-{report.record_key}"
+            )
+            / "song.json"
+        )
         assert song_file.is_file()
     assert (
         failed.song_sha256
-        == hashlib.sha256((setup.record(3) / "song.json").read_bytes()).hexdigest()
+        == hashlib.sha256(
+            (setup.records() / f".tmp-records-{failed.record_key}" / "song.json").read_bytes()
+        ).hexdigest()
     )
     assert (
-        json.loads((setup.record(2) / "song.json").read_text(encoding="utf-8"))["tracks"][0]["gain"]
+        json.loads((setup.record(changed.record_key) / "song.json").read_text(encoding="utf-8"))[
+            "tracks"
+        ][0]["gain"]
         == -3
     )
 
@@ -611,11 +691,15 @@ def test_visualizer_error_propagates_and_publishes_no_record(tmp_path: Path) -> 
 
     with setup.store.lock():
         pass
-    assert not setup.record(1).exists()
     assert setup.store.latest() is None
     assert not list((setup.store.directory / "drafts").glob("*"))
+    records = setup.records()
+    assert not any(records.iterdir()) if records.is_dir() else True
     setup.visualizer.raises = None
-    assert setup.analyze().run == 1
+    published = setup.analyze_complete()
+    assert not published.reused
+    assert setup.record(published.record_key).is_dir()
+    assert setup.store.latest() == setup.record(published.record_key)
 
 
 # Graph songs (C17): the record holds the wiring and mode, and digests it as the song text.
@@ -648,14 +732,14 @@ def test_a_graph_song_is_analyzed_and_its_record_holds_the_wiring(tmp_path: Path
     # The mix sums the leaves: the driven lead and the dry bass, each at its own gain.
     assert np.allclose(mix.samples, 0.5 * 10 ** (-6 / 20) + 0.2)
 
-    record = json.loads((setup.record(1) / "song.json").read_text(encoding="utf-8"))
+    record = json.loads((setup.record(report.record_key) / "song.json").read_text(encoding="utf-8"))
     assert record["mode"] == "acyclic"
     assert record["wires"] == [
         {"from_name": "lead", "to_name": "lead.drive", "kind": "audio", "gain_db": 0}
     ]
     assert (
         report.song_sha256
-        == hashlib.sha256((setup.record(1) / "song.json").read_bytes()).hexdigest()
+        == hashlib.sha256((setup.record(report.record_key) / "song.json").read_bytes()).hexdigest()
     )
 
 
@@ -666,18 +750,85 @@ def test_rewiring_changes_the_record_digest_and_reanalysis_keeps_it(tmp_path: Pa
     rewired = setup.analyze(graph_song(rewired=True))
 
     assert rewired.song_sha256 != first.song_sha256
-    assert rewired.run == 2
+    assert rewired.record_key != first.record_key
+    assert isinstance(rewired, IncompleteReport)
+    draft = setup.records() / f".tmp-records-{rewired.record_key}"
     assert (
-        json.loads((setup.record(2) / "song.json").read_text(encoding="utf-8"))["wires"][0][
-            "gain_db"
-        ]
-        == -12
+        json.loads((draft / "song.json").read_text(encoding="utf-8"))["wires"][0]["gain_db"] == -12
     )
 
     again = setup.analyze(graph_song(rewired=True))
 
     assert again.song_sha256 == rewired.song_sha256
-    assert again.run == 3
+    assert again.record_key == rewired.record_key
+    # The next analysis swept the first draft and left its own, under the same name.
+    assert (draft / "song.json").is_file()
+    assert [
+        entry.name for entry in setup.records().iterdir() if entry.name.startswith(".tmp-")
+    ] == [f".tmp-records-{rewired.record_key}"]
+
+
+# Reproduction: analysis is a fold — recompute iff the record key is absent.
+
+
+def test_an_unchanged_song_reuses_its_record_and_relinks_latest(tmp_path: Path) -> None:
+    setup = Setup(tmp_path)
+
+    first = setup.analyze_complete()
+    before = tree(setup.records())
+
+    again = setup.analyze_complete()
+
+    assert again.record_key == first.record_key
+    assert again.reused
+    assert tree(setup.records()) == before, "a reused analysis wrote a record"
+    assert setup.store.latest() == setup.record(first.record_key)
+
+
+def test_a_reused_report_is_byte_identical_to_the_stored_and_fresh_one(
+    tmp_path: Path,
+) -> None:
+    """The stored report is what a fresh analysis wrote, and the reused run hands back exactly
+    those bytes."""
+    setup = Setup(tmp_path)
+    fresh = setup.analyze_complete()
+    stored = (setup.record(fresh.record_key) / "report.json").read_text(encoding="utf-8")
+    assert stored == report_json(fresh)
+
+    reused = setup.analyze_complete()
+
+    assert report_json(reused) == stored
+
+
+def test_a_changed_analysis_definition_takes_a_new_record(tmp_path: Path) -> None:
+    setup = Setup(tmp_path)
+    first = setup.analyze_complete()
+
+    definition = dict(
+        cast("dict[str, JsonValue]", ANALYSIS_DEFINITION), bands={"one": [20.0, 60.0]}
+    )
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(analysis, "ANALYSIS_DEFINITION", definition)
+        changed = setup.analyze_complete()
+
+    assert changed.record_key != first.record_key
+    assert changed.mix_key == first.mix_key
+    assert not changed.reused
+
+
+def test_a_legacy_numbered_record_is_untouched_and_a_new_one_is_keyed(tmp_path: Path) -> None:
+    setup = Setup(tmp_path)
+    history = setup.store.directory / "history" / "1"
+    history.mkdir(parents=True)
+    (history / "report.json").write_text("{}", encoding="utf-8", newline="\n")
+    (history / "song.json").write_text("{}", encoding="utf-8", newline="\n")
+
+    report = setup.analyze_complete()
+
+    assert tree(history) == ["report.json", "song.json"], "a legacy record changed"
+    assert not (setup.store.directory / "history" / "2").exists()
+    assert setup.record(report.record_key).is_dir()
+    assert setup.store.latest() == setup.record(report.record_key)
 
 
 # The feedback regime: cycle members' keys come from the group digest, so analysis finds the same

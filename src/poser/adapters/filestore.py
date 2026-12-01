@@ -1,21 +1,27 @@
-"""The render store on the filesystem: one directory per song, units kept by key, records kept by
-number.
+"""The render store on the filesystem: one directory per song, units and records kept by key.
 
 A song's directory is `<renders dir>/<song id>`, and it holds:
 
 - `.lock`, held for a whole run;
 - `objects/<key>/`, one render unit: `meta.json`, listing each stem's status and peak, and the
   stems `0<stem>`, `1<stem>`, ..., one per node of the unit in the unit's node order;
-- `history/<n>/`, the records, numbered from 1: `song<record>`, `report.json`, and, in a
-  complete record, `audio/mix<stem>` and `images/`;
-- `latest`, a directory link to `history/<n>`, present only while the newest record is complete.
+- `records/<key>/`, the records of complete analyses, each addressed by the digest of what the
+  record holds: `song<record>`, `report.json`, `audio/mix<stem>`, and `images/`;
+- `history/<n>/`, records of poser versions before records were keyed by content, kept as they
+  are and never written again;
+- `latest`, a directory link to the current record, present only while a complete analysis is
+  the song's newest.
 
 A unit or record is written in a `.tmp-<random>` directory beside its final place and renamed
-into place when complete, so a reader sees each complete or not at all. `latest` is removed
-before a record is published and linked to it afterward, so whenever it exists it leads to the
-newest record. `sweep` deletes the drafts an interrupted run left. Node names never appear in a
-path. Locking, syncing, links, writing files, and renaming and removing entries go through the
-`FileSystem` facility the store is built with, and every walk of the store enters no link.
+into place when complete, so a reader sees each complete or not at all. Bytes under a key never
+change: publishing identical bytes again is a no-op, and publishing different bytes raises, so
+an analysis whose inputs are unchanged cannot corrupt its record. An incomplete analysis
+publishes nothing: its report is left in a `.tmp-records-<key>` draft, which the next analysis's
+`sweep` deletes along with the drafts an interrupted run left. `latest` is removed before a
+record is published and linked to it afterward, so whenever it exists it leads to a complete
+record. Node names never appear in a path. Locking, syncing, links, writing files, and renaming
+and removing entries go through the `FileSystem` facility the store is built with, and every
+walk of the store enters no link.
 
 Every run takes the lock, so every song directory that holds anything holds `.lock`, and
 `song` refuses an id whose directory would be inside another song's, or hold one. `lock` checks
@@ -28,7 +34,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path, PurePath
 
@@ -45,19 +51,25 @@ LOCK_NAME = ".lock"
 SONGS_LOCK_NAME = ".songs.lock"  # The leading dot keeps it apart from every song's directory.
 OBJECTS_DIR = "objects"
 HISTORY_DIR = "history"
+RECORDS_DIR = "records"
 LATEST_NAME = "latest"
 META_NAME = "meta.json"
+REPORT_FILE = "report.json"
 SONG_NAME = "song"
 DRAFT_PREFIX = ".tmp-"
+# An incomplete analysis's draft, named for the record it would have completed; the leading
+# `.tmp-` puts it in the sweeper's reach.
+RECORD_DRAFT_PREFIX = f"{DRAFT_PREFIX}records-"
 PREVIEWS_DIR = ".sound-previews"  # The leading dot keeps it apart from every song's directory.
 
 KEY_LENGTH = 64
 _KEY = re.compile(rf"[0-9a-f]{{{KEY_LENGTH}}}")
 SHORTEN_SONG = "move the studio or the song to a shorter path"
-# The deepest directory a song's store makes, relative to the song's directory: a unit's, which
-# holds `meta.json` and stem 0. `song` checks both against the path limit before any work, and
-# each draft checks every path it names, both in the draft and as published.
-DEEPEST_DIRECTORY = PurePath(OBJECTS_DIR, "0" * KEY_LENGTH)
+# The deepest directory a song's store makes, relative to the song's directory: an incomplete
+# analysis's record draft, which holds `report.json` and the song file. `song` checks the
+# deepest directory and its files against the path limit before any work, and each draft checks
+# every path it names, both in the draft and as published.
+DEEPEST_DIRECTORY = PurePath(RECORDS_DIR, f"{RECORD_DRAFT_PREFIX}{'0' * KEY_LENGTH}")
 
 GUIDE = """\
 ## Where results are kept
@@ -65,18 +77,27 @@ GUIDE = """\
 Each song's results are under `renders/<song path>/`, such as `renders/songs/demo.yaml/` for
 `songs/demo.yaml`:
 
-- `latest`: a link to the newest record, present only when every node of that analysis
-  analyzed. The mix is `latest/audio/mix{stem}`, and the images are in `latest/images/`. On
+- `latest`: a link to the current record, present only while the newest complete analysis is
+  this song's. The mix is `latest/audio/mix{stem}`, and the images are in `latest/images/`. On
   Windows, `latest` is a directory junction, which holds an absolute path: after the studio
   moves, a song's `latest` leads to the old location until the song renders or analyzes again.
-- `history/<n>/`: one record per analysis, numbered from 1: the song as it was analyzed (`song`
-  with the record's suffix, such as `song.yaml`) and that run's `report.json`, and, when every
-  node analyzed, the mix in `audio/` and an image per node and one for the mix in `images/`.
-  Paths in a report are relative to its record's directory.
+- `records/<key>/`: one record per complete analysis, addressed by a digest of the analysis
+  definition, the mix key, and the song snapshot the record holds — so a comment-only edit or a
+  renamed song file is a new record, and re-analyzing unchanged inputs relinks `latest` to the
+  record it names and writes nothing. A record holds the song as analyzed (`song` with the
+  record's suffix, such as `song.yaml`), `report.json`, the mix in `audio/`, and an image per
+  node and one for the mix in `images/`. Paths in a report are relative to its record's
+  directory. Publishing refuses different bytes under a key and names the file that disagreed;
+  `report.json` and the mix audio are compared, the images are not — the renderer is
+  deterministic, and the key covers their inputs. An analysis that cannot complete leaves its
+  report in a `.tmp-records-<key>` draft, which the next analysis sweeps; a key address holds
+  exactly one complete record.
+- `history/<n>/`: records of poser versions before records were addressed by content. poser
+  keeps them as they are: it never writes there again, and never prunes them.
 - `objects/`: rendered stems, one directory per render unit, named by a digest of everything
-  the unit's render reads. A later render reuses a unit whose digest is unchanged. poser owns
-  this directory: it does not notice a stem edited in place, and `render-song --force` renders
-  every unit again.
+  the unit's render reads. A later render reuses a unit whose digest is unchanged, and refuses
+  different bytes under an existing one. poser owns this directory: it does not notice a stem
+  edited in place, and `render-song --force` renders every unit again.
 """
 
 
@@ -118,7 +139,50 @@ def _draft_dir(parent: Path) -> Path:
 
 def _check_key(key: str) -> None:
     if not (isinstance(key, str) and _KEY.fullmatch(key)):
-        raise ValueError(f"a unit key must be {KEY_LENGTH} lowercase hex digits, got {key!r}")
+        raise ValueError(f"a key must be {KEY_LENGTH} lowercase hex digits, got {key!r}")
+
+
+def _is_stem(inner: PurePath) -> bool:
+    """Whether a unit file is a stem: every file of a unit but its `meta.json` is compared."""
+    return inner != PurePath(META_NAME)
+
+
+def _is_compared_record_file(inner: PurePath) -> bool:
+    """Whether a record file's bytes are compared when the record's key is already published.
+
+    A record's `report.json` and mix audio are compared; the images are not — a named checked
+    rule, since the renderer is deterministic and the key covers their inputs.
+    """
+    return inner == PurePath(REPORT_FILE) or (len(inner.parts) > 1 and inner.parts[0] == "audio")
+
+
+def _differing_file(left: Path, right: Path, compared: Callable[[PurePath], bool]) -> str | None:
+    """Return the relative path of the first compared file whose bytes differ between the two
+    directories, counting a file one side lacks, or None when every compared file is identical.
+    """
+    names = {
+        path.relative_to(root).as_posix()
+        for root in (left, right)
+        for path in walk(root)
+        if path.is_file()
+    }
+    for name in sorted(names):
+        if not compared(PurePath(name)):
+            continue
+        written, stored = left / name, right / name
+        if (
+            not written.is_file()
+            or not stored.is_file()
+            or written.read_bytes() != stored.read_bytes()
+        ):
+            return name
+    return None
+
+
+def _is_a_record(directory: Path) -> bool:
+    """Whether the directory holds a record's report, so its bytes are comparable. A directory
+    whose report is gone is not a record: nothing there is protected from a fresh publish."""
+    return (directory / REPORT_FILE).is_file()
 
 
 def _inside_another_song(renders_dir: Path, song_id: SongId) -> str | None:
@@ -248,9 +312,8 @@ class FileUnitDraft:
 class FileRecordDraft:
     """A record being written in its draft directory, which publishes as `published`."""
 
-    def __init__(self, directory: Path, run: int, published: Path, limit: PathLimit) -> None:
+    def __init__(self, directory: Path, published: Path, limit: PathLimit) -> None:
         self.directory = directory
-        self.run = run
         self._published = published
         self._limit = limit
 
@@ -282,6 +345,7 @@ class FileSongStore:
         self._directory = renders_dir / song_id
         self._stem_suffix = stem_suffix
         self._fs = fs
+        self._nesting_ok = False
 
     @contextmanager
     def lock(self) -> Generator[None]:
@@ -310,17 +374,25 @@ class FileSongStore:
         """Raise ValueError if another song's directory took this one's place since `song`.
 
         Once a song's `.lock` exists, no song can lock inside or around it, so only a song
-        without one is searched for another song's `.lock` below it.
+        without one is searched for another song's `.lock` below it. A negative result holds for
+        the store's lifetime, so one run walks its directory once.
         """
+        if self._nesting_ok:
+            return
         if problem := _inside_another_song(self._renders_dir, self._song_id):
             raise ValueError(problem)
         if (self._directory / LOCK_NAME).exists() or not self._directory.is_dir():
             return
         if any(path.name == LOCK_NAME for path in walk(self._directory)):
             raise ValueError(_holding_another_song(self._song_id))
+        self._nesting_ok = True
 
     def sweep(self) -> None:
-        for parent in (self._directory / OBJECTS_DIR, self._directory / HISTORY_DIR):
+        for parent in (
+            self._directory / OBJECTS_DIR,
+            self._directory / HISTORY_DIR,
+            self._directory / RECORDS_DIR,
+        ):
             if parent.is_dir():
                 for entry in parent.iterdir():
                     if entry.name.startswith(DRAFT_PREFIX):
@@ -348,7 +420,7 @@ class FileSongStore:
         return FileStoredUnit(directory, self._stem_suffix, stems)
 
     @contextmanager
-    def write_unit(self, key: str, *, replace: bool = False) -> Generator[FileUnitDraft]:
+    def write_unit(self, key: str) -> Generator[FileUnitDraft]:
         _check_key(key)
         objects = self._directory / OBJECTS_DIR
         draft = FileUnitDraft(
@@ -358,13 +430,14 @@ class FileSongStore:
             yield draft
             write_text_file(self._fs, draft.directory / META_NAME, draft.meta_text())
             _sync_tree(self._fs, draft.directory)
-            self._publish(draft.directory, objects / key, replace=replace)
+            self._publish(draft.directory, objects / key)
         finally:
             _discard(self._fs, draft.directory)
 
-    def _publish(self, draft: Path, target: Path, *, replace: bool) -> None:
-        """Rename the draft to `target`. An existing complete unit there is kept unless
-        `replace`; anything else there is swapped out and deleted."""
+    def _publish(self, draft: Path, target: Path) -> None:
+        """Rename the draft to `target`. Bytes under a key never change: a complete unit already
+        there is kept when every stem is byte-identical and refused otherwise, and anything that
+        is not a complete unit is swapped out, so a damaged object heals."""
         try:
             self._fs.rename_directory(draft, target)
         except FileExistsError:
@@ -372,8 +445,18 @@ class FileSongStore:
         else:
             self._fs.sync(target.parent)
             return
-        if not replace and self.find(target.name) is not None:
+        if self.find(target.name) is None:
+            self._swap_out(draft, target)
             return
+        disagreement = _differing_file(draft, target, _is_stem)
+        if disagreement is not None:
+            raise ValueError(
+                f"unit {target.name} is already published with different bytes: "
+                f"{disagreement} disagrees"
+            )
+
+    def _swap_out(self, draft: Path, target: Path) -> None:
+        """Move what is at `target` aside and rename the draft into its place."""
         old = target.parent / f"{DRAFT_PREFIX}{os.urandom(8).hex()}"
         self._fs.rename_directory(target, old)
         try:
@@ -397,27 +480,63 @@ class FileSongStore:
 
     @contextmanager
     def write_record(
-        self, song_text: str, suffix: Suffix, *, latest: bool
+        self, song_text: str, suffix: Suffix, *, record_key: str, latest: bool
     ) -> Generator[FileRecordDraft]:
-        history = self._directory / HISTORY_DIR
-        history.mkdir(parents=True, exist_ok=True)
-        taken = [int(entry.name) for entry in history.iterdir() if entry.name.isdecimal()]
-        run = max(taken, default=0) + 1
-        draft = FileRecordDraft(
-            _draft_dir(history), run, self.record_path(run), self._fs.path_limit()
-        )
+        """Write the record addressed by `record_key`.
+
+        With `latest`, the record publishes at its key address and becomes the current record;
+        without, the analysis could not complete, so the report stays in a
+        `.tmp-records-<key>` draft for the next analysis to sweep, and no key address is written.
+        Either way `latest` is removed before the record is finished, so whenever it exists it
+        leads to a complete record.
+        """
+        _check_key(record_key)
+        records = self._directory / RECORDS_DIR
+        records.mkdir(parents=True, exist_ok=True)
+        draft = FileRecordDraft(_draft_dir(records), records / record_key, self._fs.path_limit())
+        kept = False
         try:
             write_text_file(self._fs, draft.path(f"{SONG_NAME}{suffix}"), song_text)
             yield draft
             _sync_tree(self._fs, draft.directory)
-            # Before the rename, so `latest`, whenever it exists, names the newest record.
             self.clear_latest()
-            self._fs.rename_directory(draft.directory, self.record_path(run))
-            self._fs.sync(history)
+            if latest:
+                self._publish_record(draft.directory, records / record_key)
+                self._point_latest(f"{RECORDS_DIR}/{record_key}")
+            else:
+                self._leave_draft(draft.directory, records / f"{RECORD_DRAFT_PREFIX}{record_key}")
+                kept = True
         finally:
-            _discard(self._fs, draft.directory)
-        if latest:
-            self._point_latest(f"{HISTORY_DIR}/{run}")
+            if not kept:
+                _discard(self._fs, draft.directory)
+
+    def _publish_record(self, draft: Path, target: Path) -> None:
+        """Rename the draft to `target`. Bytes under a key never change: a record already there
+        is kept when its compared files are byte-identical and refused otherwise, and anything
+        that is not a record is swapped out, so a damaged directory heals."""
+        try:
+            self._fs.rename_directory(draft, target)
+        except FileExistsError:
+            pass
+        else:
+            self._fs.sync(target.parent)
+            return
+        if not _is_a_record(target):
+            self._swap_out(draft, target)
+            return
+        disagreement = _differing_file(draft, target, _is_compared_record_file)
+        if disagreement is not None:
+            raise ValueError(
+                f"record {target.name} is already published with different bytes: "
+                f"{disagreement} disagrees"
+            )
+
+    def _leave_draft(self, draft: Path, named: Path) -> None:
+        """Leave the draft under the record draft's name. When another draft holds it, the
+        draft stays under its unique name, which the sweep takes too."""
+        with suppress(OSError):
+            self._fs.rename_directory(draft, named)
+            self._fs.sync(named.parent)
 
     def _point_latest(self, target: str) -> None:
         """Make `latest` a link to `target`, relative to the song's directory, replacing anything
@@ -425,8 +544,13 @@ class FileSongStore:
         self.clear_latest()
         self._fs.make_link(self._directory / LATEST_NAME, target)
 
-    def record_path(self, run: int) -> Path:
-        return self._directory / HISTORY_DIR / str(run)
+    def record_path(self, record_key: str) -> Path:
+        _check_key(record_key)
+        return self._directory / RECORDS_DIR / record_key
+
+    def point_latest(self, record_key: str) -> None:
+        _check_key(record_key)
+        self._point_latest(f"{RECORDS_DIR}/{record_key}")
 
     def clear_latest(self) -> None:
         link = self._directory / LATEST_NAME

@@ -717,14 +717,15 @@ def test_planning_runs_before_the_old_stem_is_discarded(
 
 def test_render_clears_latest_and_keeps_the_records(tmp_path: Path) -> None:
     setup = Setup(tmp_path)
-    with setup.store.write_record("song", setup.renders.stem_suffix, latest=True) as draft:
-        run = draft.run
-    assert setup.store.latest() == setup.store.record_path(run)
+    key = "9" * 64
+    with setup.store.write_record("song", setup.renders.stem_suffix, record_key=key, latest=True):
+        pass
+    assert setup.store.latest() == setup.store.record_path(key)
 
     setup.render(make_song())
 
     assert setup.store.latest() is None
-    assert setup.store.record_path(run).is_dir()
+    assert setup.store.record_path(key).is_dir()
 
 
 def test_render_refuses_to_start_while_the_song_is_locked(tmp_path: Path) -> None:

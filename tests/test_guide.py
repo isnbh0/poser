@@ -207,7 +207,8 @@ def test_report_fields_exist() -> None:
     names = set(first_column("Reading the analysis"))
     assert names <= fields
     assert {
-        "run",
+        "record_key",
+        "mix_key",
         "song_sha256",
         "node_key",
         "sound_key",

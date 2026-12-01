@@ -245,12 +245,12 @@ class PublishedDelivery:
         if not manifest.is_file() or sha256(manifest.read_bytes()) != self.manifest_sha256:
             raise ValueError("published delivery requires its verified manifest")
         data = json.loads(manifest.read_bytes())
-        if not isinstance(data, dict) or data.get("schema_version") != 2:
-            raise ValueError("published delivery requires schema version 2")
+        if not isinstance(data, dict) or data.get("schema_version") != 3:
+            raise ValueError("published delivery requires schema version 3")
         required_fields = {
             "schema_version",
             "song_id",
-            "run",
+            "record_key",
             "song_sha256",
             "sources",
             "artifacts",
@@ -265,7 +265,10 @@ class PublishedDelivery:
         artifacts, sources = data.get("artifacts"), data.get("sources")
         if not isinstance(artifacts, dict) or not isinstance(sources, dict) or not sources:
             raise ValueError("published delivery requires source and artifact hashes")
-        if data.get("run") != self.report.run or data.get("song_sha256") != self.report.song_sha256:
+        if (
+            data.get("record_key") != self.report.record_key
+            or data.get("song_sha256") != self.report.song_sha256
+        ):
             raise ValueError("published delivery analysis identity does not match")
         song_id = data.get("song_id")
         if not isinstance(song_id, str) or f"source/{song_id}" not in sources:
@@ -334,9 +337,9 @@ def _bundle(
     if configuration_bytes is None:
         raise ValueError("configuration snapshot has no bytes")
     manifest: dict[str, JsonValue] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "song_id": str(song_id),
-        "run": report.run,
+        "record_key": report.record_key,
         "song_sha256": report.song_sha256,
         "sources": sources,
         "artifacts": {path.as_posix(): sha256(data) for path, data in files.items()},
@@ -422,8 +425,8 @@ def export_song(
                 tools,
             )
             if not isinstance(report, CompleteReport) or report_failed(report):
-                return AnalysisFailed(f"analysis run {report.run} failed")
-            record = store.record_path(report.run)
+                return AnalysisFailed(f"analysis record {report.record_key[:8]} failed")
+            record = store.record_path(report.record_key)
             if not (record / report.mix.path).is_file():
                 return AnalysisFailed(f"reported mix is missing: {record / report.mix.path}")
             files = _bundle(inputs, report, record, poser_version, song_id)

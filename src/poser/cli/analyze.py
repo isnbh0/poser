@@ -1,8 +1,10 @@
 """`analyze-song`: mix a song's rendered stems and report defects an agent can read.
 
-Every analysis keeps a numbered record, even a failed one, and paths in its report are relative to
-the record's directory. Each stem is found by a digest of its inputs, so a stem rendered from other
-inputs cannot enter the mix.
+A complete analysis keeps one record, addressed by a digest of what it holds, so re-analyzing
+unchanged inputs relinks `latest` and prints the stored report unchanged; an incomplete one leaves
+a draft the next analysis sweeps. Paths in a report are relative to its record's directory. Each
+stem is found by a digest of its inputs, so a stem rendered from other inputs cannot enter the
+mix.
 """
 
 import argparse
@@ -43,7 +45,7 @@ def exit_code(report: Report) -> int:
     return EXIT_SOME_FAILED if report_failed(report) else EXIT_ALL_PASS
 
 
-def format_table(report: Report, record: Path) -> str:
+def format_table(report: Report, record: str) -> str:
     def number(value: float | None) -> str:
         return "-" if value is None else f"{value:.1f}"
 
@@ -132,5 +134,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(report_json(report), end="")
     else:
-        print(format_table(report, store.record_path(report.run)))
+        match report:
+            case CompleteReport():
+                record = str(store.record_path(report.record_key))
+            case IncompleteReport():
+                record = f"draft {report.record_key[:8]} (swept by the next analysis)"
+        print(format_table(report, record))
+        if isinstance(report, CompleteReport) and report.reused:
+            print(f"analysis unchanged (record {report.record_key[:8]})")
     return exit_code(report)

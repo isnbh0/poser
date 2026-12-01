@@ -3,11 +3,15 @@
 A render input holds exactly what one render unit's renderer passes on: a track's resolved sound
 and performance, an effect's recipe and the stems fed into it, a delay's line and its inputs, or a
 cycle group's members, inner wires, and external feeds. A unit's key is the digest of its input,
-so a key covers everything its render reads and nothing else.
+so a key covers everything its render reads and nothing else. Mixes and analysis records are
+addressed the same way: a mix key digests the mix definition and its stems' unit keys, and a
+record key digests the record schema version, the analysis definition, the mix key, and the song
+snapshot the record holds.
 """
 
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, STEM_BIT_DEPTH
@@ -19,6 +23,11 @@ from poser.core.performance import Performance, performance_to_data
 # Raise whenever rendering code changes what a stem contains for the same inputs, so every
 # existing key stops matching.
 RENDER_FORMAT = 3
+
+# Raise whenever analysis code changes what a record holds for the same inputs, so every existing
+# record key stops matching. The declared code input for records, as `adapter_version` is for
+# stems. poser's package version stays out of every key.
+RECORD_SCHEMA_VERSION = 1
 
 _KEY = re.compile(r"[0-9a-f]{64}")
 
@@ -250,6 +259,60 @@ type RenderInput = TrackInput | EffectInput | DelayInput | GroupInput
 def unit_key(render_input: RenderInput) -> str:
     """Return a render unit's key: the digest of its render input."""
     return digest(render_input.to_data())
+
+
+def mix_key(mix_definition: JsonValue, stem_keys: Sequence[str]) -> str:
+    """Return a mix's key: the digest of its definition and its stems' unit keys, in mix order.
+
+    The definition holds what the mix applies to the stems beyond their bytes: one entry per stem
+    in mix order, its `gain_db` normalized like a `StemRef`'s, so `1` and `1.0` give one key. The
+    keys cover the audio and the definition the gains, so the key covers every byte the mix holds
+    and nothing else: a node rename or a song comment changes no mix byte and no mix key.
+    """
+    keys: list[JsonValue] = list(stem_keys)
+    for index, key in enumerate(keys):
+        _check_key(f"mix_key stem {index}", key)
+    payload: JsonValue = {
+        "kind": "mix",
+        "format": _format(),
+        "mix": mix_definition,
+        "stems": keys,
+    }
+    return digest(payload)
+
+
+def record_key(
+    schema_version: int,
+    analysis_definition: JsonValue,
+    mix_key: str | None,
+    song_sha256: str,
+    song_name: str,
+) -> str:
+    """Return an analysis record's key: the digest of what the record holds and how it was made.
+
+    A record stores the song text snapshot and a report whose bytes embed the song's digest and
+    name, so `song_sha256` and `song_name` are in the key: a comment-only edit or a rename
+    honestly yields a new record. `mix_key` digests the mix the record holds; it is None before
+    the mix can be keyed, which names only a draft, never a published record.
+    """
+    _count("record_key.schema_version", schema_version, 1)
+    if mix_key is not None:
+        _check_key("record_key.mix_key", mix_key)
+    for owner, value in (
+        ("record_key.song_sha256", song_sha256),
+        ("record_key.song_name", song_name),
+    ):
+        if not (isinstance(value, str) and value):
+            raise ValueError(f"{owner} must be a non-empty str, got {value!r}")
+    payload: JsonValue = {
+        "kind": "record",
+        "schema_version": schema_version,
+        "analysis": analysis_definition,
+        "mix": mix_key,
+        "song_sha256": song_sha256,
+        "song_name": song_name,
+    }
+    return digest(payload)
 
 
 def _refs(owner: str, value: object) -> tuple[StemRef, ...]:

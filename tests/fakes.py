@@ -9,7 +9,7 @@ import time
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, cast
 from urllib.parse import quote
 
@@ -465,9 +465,9 @@ class FakeUnitDraft:
 
 
 class FakeRecordDraft:
-    def __init__(self, directory: Path, run: int) -> None:
+    def __init__(self, directory: Path, record_key: str) -> None:
         self.directory = directory
-        self.run = run
+        self.record_key = record_key
 
     def path(self, relative: str) -> Path:
         assert not Path(relative).is_absolute()
@@ -482,16 +482,18 @@ class FakeRecordDraft:
 
 @dataclass
 class FakeSongState:
-    """What a fake song store keeps in memory: each unit's metadata and the latest record."""
+    """What a fake song store keeps in memory: each unit's metadata and the current record."""
 
     units: dict[str, tuple[StemMeta, ...]]
-    latest: int | None = None
+    latest: str | None = None
 
 
 class FakeSongStore:
-    """One song's files in a flat layout, with unit metadata and the latest record in memory.
+    """One song's files in a flat layout, with unit metadata and the current record in memory.
 
-    Units are `units/<key>/stem-<i>`, records are `records/<n>/`, and drafts are under `drafts/`.
+    Units are `units/<key>/stem-<i>`, records are `records/<key>/`, incomplete reports are
+    `records/.tmp-records-<key>/`, and drafts are under `drafts/`. Like the file store, it keeps
+    bytes under a key: identical bytes are a no-op and different ones raise.
     """
 
     def __init__(self, directory: Path, stem_suffix: Suffix, state: FakeSongState) -> None:
@@ -518,6 +520,11 @@ class FakeSongStore:
 
     def sweep(self) -> None:
         shutil.rmtree(self.directory / "drafts", ignore_errors=True)
+        records = self.records()
+        if records.is_dir():
+            for entry in records.iterdir():
+                if entry.name.startswith(".tmp-"):
+                    shutil.rmtree(entry, ignore_errors=True)
 
     def find(self, key: str) -> FakeStoredUnit | None:
         stems = self.state.units.get(key)
@@ -526,7 +533,7 @@ class FakeSongStore:
         return FakeStoredUnit(self.directory / "units" / key, self._stem_suffix, stems)
 
     @contextmanager
-    def write_unit(self, key: str, *, replace: bool = False) -> Generator[FakeUnitDraft]:
+    def write_unit(self, key: str) -> Generator[FakeUnitDraft]:
         draft = FakeUnitDraft(self._draft(), self._stem_suffix)
         try:
             yield draft
@@ -534,15 +541,33 @@ class FakeSongStore:
             assert count
             assert set(draft.described) == set(range(count))
             target = self.directory / "units" / key
-            if key in self.state.units and not replace:
+            if key in self.state.units:
+                disagreement = self._differing_stem(draft.directory, target, count)
+                if disagreement is not None:
+                    raise ValueError(
+                        f"unit {key} is already published with different bytes: "
+                        f"{disagreement} disagrees"
+                    )
                 return
-            self.state.units.pop(key, None)
             shutil.rmtree(target, ignore_errors=True)
             target.parent.mkdir(parents=True, exist_ok=True)
             draft.directory.rename(target)
             self.state.units[key] = tuple(meta for _, meta in sorted(draft.described.items()))
         finally:
             shutil.rmtree(draft.directory, ignore_errors=True)
+
+    def _differing_stem(self, draft: Path, target: Path, count: int) -> str | None:
+        names = {f"stem-{index}{self._stem_suffix}" for index in range(count)}
+        names |= {entry.name for entry in target.iterdir()}
+        for name in sorted(names):
+            written, stored = draft / name, target / name
+            if (
+                not written.is_file()
+                or not stored.is_file()
+                or written.read_bytes() != stored.read_bytes()
+            ):
+                return name
+        return None
 
     def keep_units(self, keys: Collection[str]) -> None:
         for key in [key for key in self.state.units if key not in keys]:
@@ -558,25 +583,68 @@ class FakeSongStore:
 
     @contextmanager
     def write_record(
-        self, song_text: str, suffix: Suffix, *, latest: bool
+        self, song_text: str, suffix: Suffix, *, record_key: str, latest: bool
     ) -> Generator[FakeRecordDraft]:
         records = self.records()
         records.mkdir(parents=True, exist_ok=True)
-        runs = [int(entry.name) for entry in records.iterdir() if entry.name.isdigit()]
-        draft = FakeRecordDraft(self._draft(), max(runs, default=0) + 1)
+        draft = FakeRecordDraft(self._draft(), record_key)
         try:
             draft.path(f"song{suffix}").write_text(song_text, encoding="utf-8", newline="\n")
             yield draft
-            draft.directory.rename(self.record_path(draft.run))
+            # Before the rename, so `latest`, whenever it exists, names a complete record.
+            self.state.latest = None
+            if latest:
+                target = self.record_path(record_key)
+                if target.is_dir() and (target / "report.json").is_file():
+                    disagreement = self._differing_record_file(draft.directory, target)
+                    if disagreement is not None:
+                        raise ValueError(
+                            f"record {record_key} is already published with different bytes: "
+                            f"{disagreement} disagrees"
+                        )
+                else:
+                    shutil.rmtree(target, ignore_errors=True)
+                    draft.directory.rename(target)
+                self.state.latest = record_key
+            else:
+                named = records / f".tmp-records-{record_key}"
+                if not named.is_dir():
+                    draft.directory.rename(named)
         finally:
             shutil.rmtree(draft.directory, ignore_errors=True)
-        self.state.latest = draft.run if latest else None
 
-    def record_path(self, run: int) -> Path:
-        return self.records() / str(run)
+    def _differing_record_file(self, draft: Path, target: Path) -> str | None:
+        """The first compared file whose bytes differ, as the file store compares records:
+        `report.json` and everything under `audio/`; images are not compared."""
+        names = {
+            path.relative_to(root).as_posix()
+            for root in (draft, target)
+            for path in root.rglob("*")
+            if path.is_file()
+        }
+        for name in sorted(names):
+            inner = PurePosixPath(name)
+            if inner != PurePosixPath("report.json") and (
+                len(inner.parts) < 2 or inner.parts[0] != "audio"
+            ):
+                continue
+            written, stored = draft / name, target / name
+            if (
+                not written.is_file()
+                or not stored.is_file()
+                or written.read_bytes() != stored.read_bytes()
+            ):
+                return name
+        return None
+
+    def record_path(self, record_key: str) -> Path:
+        return self.records() / record_key
+
+    def point_latest(self, record_key: str) -> None:
+        self.state.latest = record_key
 
     def latest(self) -> Path | None:
-        """The latest record's directory, or None."""
+        """The current record's directory, or None."""
         return None if self.state.latest is None else self.record_path(self.state.latest)
 
     def clear_latest(self) -> None:

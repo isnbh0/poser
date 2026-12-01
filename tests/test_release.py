@@ -389,7 +389,7 @@ def test_readme_analysis_example_matches_serialized_report() -> None:
     )
     mix = MixReport("audio/mix.wav", measurements, "images/mix.png", ())
     serialized = report_to_data(
-        CompleteReport("example", 1, "2" * 64, (LevelSpan(0, 4),), (node,), mix)
+        CompleteReport("example", "3" * 64, "2" * 64, "4" * 64, (LevelSpan(0, 4),), (node,), mix)
     )
     assert isinstance(serialized, dict)
     assert isinstance(documented, dict)
