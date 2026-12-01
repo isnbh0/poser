@@ -1061,8 +1061,9 @@ class SongStore(Protocol):
         holds it. Released when the process dies."""
         ...
 
-    def sweep(self) -> None:
-        """Delete the drafts an interrupted run left. The caller holds the lock."""
+    def sweep(self, plan_keys: Collection[str] | None = None) -> None:
+        """Delete the drafts an interrupted run left, and published units neither a keyed
+        record nor `plan_keys` reference. The caller holds the lock."""
         ...
 
     def find(self, key: str) -> StoredUnit | None:
@@ -1074,10 +1075,6 @@ class SongStore(Protocol):
         it when the context raises. Every index from 0 up must be described. Bytes under a key
         never change: an existing unit is kept when its stems are byte-identical and refused
         otherwise."""
-        ...
-
-    def keep_units(self, keys: Collection[str]) -> None:
-        """Delete every published unit whose key is not in `keys`."""
         ...
 
     def remove_unit(self, key: str) -> None:

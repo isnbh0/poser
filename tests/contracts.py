@@ -307,8 +307,7 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     suffix = renders.stem_suffix
     assert isinstance(suffix, Suffix)
     store = renders.song(SongId("songs/contract.yaml"))
-    # The calls below are the structural SongStore check: `isinstance(store, SongStore)` waits
-    # for the protocol to drop the retired `keep_units`, which no implementation carries.
+    assert isinstance(store, SongStore)
 
     # A unit is found only once it publishes, with its stems in order.
     assert store.find(KEY_A) is None
