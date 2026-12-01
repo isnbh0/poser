@@ -19,6 +19,12 @@ INITIALIZATION_TIMEOUT_S = 30.0
 # An instrument renders in chunks of this many samples, and a cycle group reports its progress
 # this often: the whole blocks in one second, so a chunk boundary is always a block boundary.
 RENDER_CHUNK_SAMPLES = (SAMPLE_RATE // BUFFER_SIZE) * BUFFER_SIZE
+# The longest one instrument plugin call: consecutive chunks batch into one call up to this many
+# samples. Pedalboard converts a call's duration to a 32-bit float and truncates
+# `duration * sample_rate`, which `render_duration_s`'s half-sample margin makes exact only
+# below the point the model first misses, 6144004 samples or about 128 s. This cap, 32 chunks or
+# about 31.7 s, stays well inside that envelope, so a batched call is exact by construction.
+MAX_CALL_SAMPLES = RENDER_CHUNK_SAMPLES * 32
 # How long a render waits, after restoring a sound and before playing, on each attempt the core
 # makes. A plugin can load a sound's samples in the background after its state is restored, and
 # notes played before they arrive stay silent. Pedalboard's own warm-up runs only when the plugin

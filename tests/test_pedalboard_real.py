@@ -30,7 +30,12 @@ from helpers import (
 
 from poser.adapters.filesystem import native
 from poser.adapters.pedalboard import instrument as instrument_module
-from poser.adapters.pedalboard.config import RENDER_CHUNK_SAMPLES, PedalboardLimits, from_options
+from poser.adapters.pedalboard.config import (
+    MAX_CALL_SAMPLES,
+    RENDER_CHUNK_SAMPLES,
+    PedalboardLimits,
+    from_options,
+)
 from poser.adapters.pedalboard.formats import SavedFormat, SavedSound
 from poser.adapters.pedalboard.instrument import (
     PedalboardInstrument,
@@ -262,8 +267,10 @@ def test_surge_factory_presets_take_effect_headlessly(
 
 
 # Runs in a subprocess, so plugin code stays out of the test process. Renders one performance on
-# a new instance, prepared as `render_fresh` prepares it, and saves the audio. "single" makes one
-# plugin call over the whole performance; "chunked" is `render_fresh`.
+# a new instance, prepared as `render_fresh` prepares it, and saves the audio with the number of
+# plugin calls it made. "single" makes one plugin call over the whole performance; "unbatched"
+# is `render_fresh` with batching off, one call per chunk, the renderer before this phase; and
+# "batched" is `render_fresh` as production renders.
 RENDER_ONCE = """
 import json
 import sys
@@ -283,9 +290,7 @@ mode, out = sys.argv[1], sys.argv[2]
 job = json.load(open(sys.argv[3], encoding="utf-8"))
 state = decode_state(job["state"])
 performance = performance_from_data(job["performance"])
-if mode == "chunked":
-    audio = render_fresh(job["path"], None, state, performance, lambda *marker: None)
-else:
+if mode == "single":
     plugin = load(job["path"], None, state)
     shape = dict(sample_rate=SAMPLE_RATE, num_channels=2, buffer_size=BUFFER_SIZE, reset=False)
     plugin([], duration=render_duration_s(BUFFER_SIZE), **shape)
@@ -296,17 +301,36 @@ else:
         duration=(performance.samples + 0.5) / SAMPLE_RATE,
         **shape,
     )
+    calls = 1
+else:
+    ends = []
+
+    def report(phase, done=0, total=None):
+        if phase == "render":
+            ends.append(done)
+
+    audio = render_fresh(
+        job["path"],
+        None,
+        state,
+        performance,
+        report,
+        batched=(mode == "batched"),
+    )
+    # One marker before the first call, then one after each call.
+    calls = len(ends) - 1
 assert isinstance(audio, np.ndarray), audio
 np.save(out, audio)
+print(json.dumps({"calls": calls}))
 """
 
 
-def test_a_chunked_render_equals_one_plugin_call_bit_for_bit(tmp_path: Path) -> None:
-    """Surge XT's `Init Sine` renders the same samples in chunks as in one plugin call.
+def test_a_batched_render_equals_one_plugin_call_bit_for_bit(tmp_path: Path) -> None:
+    """Surge XT's `Init Sine` renders the same samples in batched calls as in one plugin call.
 
-    Two single calls are compared first: a patch that does not repeat cannot show that chunking
+    Two single calls are compared first: a patch that does not repeat cannot show that batching
     changes nothing, so that is a failure naming the cause, and another repeatable patch must
-    take its place. A skip would leave the chunking unchecked.
+    take its place. A skip would leave the batching unchecked.
     """
     composition = real_composition(tmp_path)
     spec = require_instrument(composition, "surge")
@@ -359,21 +383,24 @@ def test_a_chunked_render_equals_one_plugin_call_bit_for_bit(tmp_path: Path) -> 
         newline="\n",
     )
 
-    def rendered(mode: str, label: str) -> np.ndarray:
+    def rendered(mode: str, label: str) -> tuple[np.ndarray, int]:
         out = tmp_path / f"{label}.npy"
-        subprocess.run(
+        run = subprocess.run(
             [sys.executable, "-c", RENDER_ONCE, mode, str(out), str(job_path)],
             check=True,
             timeout=300,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
         )
         audio = np.load(out)
         assert audio.shape == (2, samples), label
         assert audio.dtype == np.float32, label
-        return audio
+        return audio, json.loads(run.stdout.strip().splitlines()[-1])["calls"]
 
-    first = rendered("single", "single-first")
-    second = rendered("single", "single-again")
-    chunked = rendered("chunked", "chunked")
+    first, _ = rendered("single", "single-first")
+    second, _ = rendered("single", "single-again")
+    batched, calls = rendered("batched", "batched")
 
     versions = f"pedalboard {metadata.version('pedalboard')}, Surge {plugin_version(config.path)}"
     assert measure_peak_dbfs(first) > SILENCE_DBFS, "Init Sine is silent"
@@ -382,12 +409,108 @@ def test_a_chunked_render_equals_one_plugin_call_bit_for_bit(tmp_path: Path) -> 
         assert measure_peak_dbfs(first[:, start : start + chunk]) > SILENCE_DBFS, start
     assert np.array_equal(first, second), (
         f"Init Sine does not repeat between two single plugin calls ({versions}), so it cannot "
-        "show whether chunking changes the audio; name another repeatable patch for this test"
+        "show whether batching changes the audio; name another repeatable patch for this test"
     )
-    differing = np.flatnonzero(np.any(chunked != first, axis=0))
+    assert calls < samples // chunk, (
+        f"the render made {calls} calls for {samples // chunk} chunks ({versions}), so batching "
+        "did not engage"
+    )
+    differing = np.flatnonzero(np.any(batched != first, axis=0))
     assert differing.size == 0, (
-        f"the chunked render differs from one plugin call at {differing.size} samples, first at "
+        f"the batched render differs from one plugin call at {differing.size} samples, first at "
         f"sample {int(differing[0])} ({versions})"
+    )
+
+
+def test_a_batched_render_is_byte_identical_to_one_call_per_chunk(tmp_path: Path) -> None:
+    """The phase gate: with a real stateful plugin, batching produces the phase's reference
+    bytes exactly.
+
+    A controller ramp runs through every chunk of the first capped call, so its last event sits
+    more than 20 s into a 31.7 s call, where the float32 time truncation is the live risk; a
+    note is held across the span cut; and the tail batches into one event-free fill. The
+    unbatched path is the renderer before this phase, one call per chunk. A plugin whose sound
+    is not continuous across call boundaries fails here, and that is a material finding, not a
+    test to weaken.
+    """
+    composition = real_composition(tmp_path)
+    spec = require_instrument(composition, "surge")
+    config = from_options(spec.name, spec.spec.options, composition.context.root)
+    instrument = real_pedalboard_instruments(tmp_path)["surge"]
+    sine = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init Sine"))
+    assert isinstance(sine, ResolvedSound), sine
+    state = payload_state(sine.payload)
+    assert state, "Init Sine must resolve to nonempty state"
+
+    chunk = RENDER_CHUNK_SAMPLES
+    cap = MAX_CALL_SAMPLES
+    chunks = cap // chunk
+    samples = 2 * cap + 700
+    late = (chunks - 1) * chunk + chunk // 2
+    assert late > 20 * SAMPLE_RATE, "the fixture's late event must sit over 20 s into its call"
+    performance = Performance(
+        samples,
+        (
+            Control(0, 1, 0),
+            NoteOn(0, 57, 100),
+            *(Control(k * chunk + chunk // 2, 74, 20 + k) for k in range(chunks)),
+            NoteOn(cap, 61, 80),
+            NoteOff(cap + chunk + 5, 57),
+            NoteOff(samples - 1, 61),
+        ),
+    )
+    job_path = tmp_path / "job.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "path": str(config.path),
+                "state": state,
+                "performance": performance_to_data(performance),
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    def rendered(mode: str, label: str) -> tuple[np.ndarray, int]:
+        out = tmp_path / f"{label}.npy"
+        run = subprocess.run(
+            [sys.executable, "-c", RENDER_ONCE, mode, str(out), str(job_path)],
+            check=True,
+            timeout=600,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        audio = np.load(out)
+        assert audio.shape == (2, samples), label
+        assert audio.dtype == np.float32, label
+        return audio, json.loads(run.stdout.strip().splitlines()[-1])["calls"]
+
+    unbatched, unbatched_calls = rendered("unbatched", "unbatched")
+    batched, batched_calls = rendered("batched", "batched")
+    batched_again, _ = rendered("batched", "batched-again")
+
+    versions = f"pedalboard {metadata.version('pedalboard')}, Surge {plugin_version(config.path)}"
+    # The batched structure: one capped cluster call with the late ramp event, one cluster for
+    # the notes at the cut, then event-free fills. Per chunk, the reference made one call each.
+    assert batched_calls == 4, f"the batched render made {batched_calls} calls ({versions})"
+    assert unbatched_calls == (samples + chunk - 1) // chunk, (
+        f"the unbatched reference made {unbatched_calls} calls ({versions})"
+    )
+    # Both paths sound in every call window, so the cuts compare on audible samples.
+    for start, end in ((0, cap), (cap, cap + 2 * chunk), (cap + 2 * chunk, samples)):
+        window = batched[:, start:end]
+        assert measure_peak_dbfs(window) > SILENCE_DBFS, (start, end)
+    assert np.array_equal(batched, batched_again), (
+        f"the batched render does not repeat between two runs ({versions}), so it cannot show "
+        "whether batching changed the audio"
+    )
+    differing = np.flatnonzero(np.any(batched != unbatched, axis=0))
+    assert differing.size == 0, (
+        f"the batched render differs from one call per chunk at {differing.size} samples, first "
+        f"at sample {int(differing[0])} ({versions}): the plugin's sound is not continuous "
+        "across batched call boundaries, which is a material finding, not a test to weaken"
     )
 
 

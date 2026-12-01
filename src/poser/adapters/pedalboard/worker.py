@@ -22,6 +22,7 @@ from poser.adapters.isolation import MalformedJobError, Report, job_fields, opti
 from poser.adapters.pedalboard.config import (
     INITIALIZATION_TIMEOUT_S,
     LOAD,
+    MAX_CALL_SAMPLES,
     PROCESS,
     RENDER,
     RENDER_CHUNK_SAMPLES,
@@ -95,14 +96,14 @@ def midi_note(pitch: float) -> int:
     return pitch
 
 
-def performance_messages(events: Iterable[Event], chunk_start: int) -> list[mido.Message]:
-    """Return one chunk's events as MIDI messages for Pedalboard, in the order given.
+def performance_messages(events: Iterable[Event], call_start: int) -> list[mido.Message]:
+    """Return one plugin call's events as MIDI messages for Pedalboard, in the order given.
 
-    `chunk_start` is the sample the plugin call starts at. Pedalboard reads `time` as seconds
+    `call_start` is the sample the plugin call starts at. Pedalboard reads `time` as seconds
     from the start of the call's buffer, not mido deltas, converts it to a 32-bit float, and
-    truncates `time * sample_rate` to a sample, so each time sits half a sample past its sample.
-    A chunk is shorter than a second, so every message lands on its exact sample, however long
-    the performance.
+    truncates `time * sample_rate` to a sample, so each time sits half a sample past its
+    sample. A batched call's offsets reach `MAX_CALL_SAMPLES`, so `render_spans` checks every
+    offset it emits against the same truncation and splits at an event the model would miss.
     """
     messages = []
     for event in events:
@@ -113,13 +114,27 @@ def performance_messages(events: Iterable[Event], chunk_start: int) -> list[mido
                 message = mido.Message("control_change", control=control, value=value)
             case NoteOn(sample, pitch, velocity):
                 message = mido.Message("note_on", note=midi_note(pitch), velocity=velocity)
-        messages.append(message.copy(time=(sample - chunk_start + 0.5) / SAMPLE_RATE))
+        messages.append(message.copy(time=(sample - call_start + 0.5) / SAMPLE_RATE))
     return messages
 
 
+def offset_lands_exactly(offset: int) -> bool:
+    """Return whether Pedalboard truncates a message's float32 time to exactly `offset` samples
+    into its call.
+
+    The time sits half a sample past the count, as `render_duration_s`'s duration does, and is
+    exact on the same terms: to 6144004 samples, about 128 s, where the float32 product first
+    misses. `MAX_CALL_SAMPLES` is a quarter of that, so an offset inside a batched call is
+    exact unless the environment's float32 arithmetic differs from this model, in which case
+    `render_spans` splits the span at the event instead of letting the message land off its
+    sample.
+    """
+    return int(np.float32((offset + 0.5) / SAMPLE_RATE) * np.float32(SAMPLE_RATE)) == offset
+
+
 def chunk_events(performance: Performance) -> list[tuple[int, int, list[Event]]]:
-    """Split a performance into the chunks it renders in: each chunk's start, its end, and the
-    events whose sample it contains, in the performance's order.
+    """Split a performance into the chunks `render_spans` groups into plugin calls: each
+    chunk's start, its end, and the events whose sample it contains, in the performance's order.
 
     Every chunk but the last is a whole number of blocks, so the blocks fall where one call over
     the whole performance puts them. Every event's sample is below `performance.samples`, so
@@ -137,14 +152,49 @@ def render_duration_s(samples: int) -> float:
     """Return the duration to ask Pedalboard for so that it renders exactly `samples` frames.
 
     Pedalboard converts the duration to a 32-bit float and truncates `duration * sample_rate`,
-    so the duration sits half a sample past the count. That is exact only for short calls, so a
-    count above one chunk raises ValueError.
+    so the duration sits half a sample past the count. That lands on the count exactly while
+    the float32 product stays within half a sample of it, to 6144004 samples or about 128 s;
+    a count the model misses raises ValueError, and `render_spans` never asks for one.
     """
-    if not 1 <= samples <= RENDER_CHUNK_SAMPLES:
+    duration = (samples + 0.5) / SAMPLE_RATE
+    if samples < 1 or int(np.float32(duration) * np.float32(SAMPLE_RATE)) != samples:
         raise ValueError(
-            f"one plugin call renders 1 to {RENDER_CHUNK_SAMPLES} samples, got {samples}"
+            f"one plugin call renders a count of samples its float32 duration gives exactly, "
+            f"got {samples}"
         )
-    return (samples + 0.5) / SAMPLE_RATE
+    return duration
+
+
+def render_spans(performance: Performance) -> list[tuple[int, int, list[Event]]]:
+    """Return a performance's plugin calls: each call's start, its end, and the events whose
+    sample it contains, in the performance's order.
+
+    Consecutive chunks of `chunk_events` join one call until a run of them ends, the span would
+    pass `MAX_CALL_SAMPLES` samples, or it would hold an event whose offset in it
+    `offset_lands_exactly` refuses. A run ends where eventful chunks give way to event-free
+    ones, so the calls are the event clusters, one call each, and the event-free spans between
+    them, batched into calls of whole chunks. A span is therefore always unions of whole
+    chunks, every call keeps the block layout the per-chunk renderer had, and a performance
+    longer than one chunk is split into calls, never refused. Every event keeps its absolute
+    sample: the call carrying it starts at a chunk boundary, and the message's time sits half a
+    sample past the event's offset in that call.
+    """
+    chunks = chunk_events(performance)
+    calls: list[tuple[int, int, list[Event]]] = []
+    start, events, end = 0, [], 0
+    for chunk_start, chunk_end, held in chunks:
+        if chunk_start > start and (
+            chunk_end - start > MAX_CALL_SAMPLES
+            or bool(held) != bool(events)
+            or any(not offset_lands_exactly(event.sample - start) for event in held)
+        ):
+            calls.append((start, chunk_start, events))
+            start, events = chunk_start, []
+        events.extend(held)
+        end = chunk_end
+    if chunks:
+        calls.append((start, end, events))
+    return calls
 
 
 def _parse(
@@ -688,17 +738,23 @@ def render_fresh(
     performance: Performance,
     report: Report,
     settle_s: float = 0.0,
+    *,
+    batched: bool = True,
 ) -> np.ndarray | NotLoaded:
     """Load a plugin, restore a state and process one no-MIDI block, then wait `settle_s` seconds
     for background loading and render the performance. Default patches skip the state block.
 
-    The performance renders in the chunks `chunk_events` gives, one plugin call each, on the one
-    instance. A call with `reset=False` sends no all-notes-off, flushes nothing and renders no
-    tail, so a note held across a chunk boundary keeps sounding, and the chunks together are the
-    audio one call would return. Reports `load` first, `render` before the first chunk, so a hang
-    in it is a hang while rendering, and `render` after each chunk.
+    The performance renders in the calls `render_spans` gives: consecutive event-free chunks
+    batch into one call up to `MAX_CALL_SAMPLES`, so a sparse track pays the per-call cost a
+    handful of times instead of once per chunk. `batched=False` renders one call per chunk, as
+    the renderer did before batching; the byte-identity tests render both ways and compare, so
+    a plugin whose sound is not continuous across call boundaries shows there and not in a
+    stem. A call with `reset=False` sends no all-notes-off, flushes nothing and renders no
+    tail, so a note held across a call boundary keeps sounding, and the calls together are the
+    audio one call would return. Reports `load` first, `render` before the first call, so a
+    hang in it is a hang while rendering, and `render` after each call.
 
-    Returns the audio as `(NUM_CHANNELS, samples)` float32, its values unchecked. A chunk of
+    Returns the audio as `(NUM_CHANNELS, samples)` float32, its values unchecked. A call of
     another shape raises ValueError. An exception raised while processing escapes.
     """
     report(LOAD)
@@ -728,7 +784,8 @@ def render_fresh(
     # note, which a long amp release or an effect tail carries into the render.
     report(RENDER, 0, performance.samples)
     audio = np.zeros((NUM_CHANNELS, performance.samples), dtype=np.float32)
-    for start, end, events in chunk_events(performance):
+    calls = render_spans(performance) if batched else chunk_events(performance)
+    for start, end, events in calls:
         # Pedalboard's stubs take a `list` of its message union, and `list` is invariant.
         messages: list[MIDIMessageLike] = [*performance_messages(events, start)]
         chunk = plugin(

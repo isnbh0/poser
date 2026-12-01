@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from importlib import metadata
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -41,6 +41,7 @@ from poser.adapters.pedalboard import worker as worker_module
 from poser.adapters.pedalboard.config import (
     INITIALIZATION_TIMEOUT_S,
     LOAD_SETTLE_S,
+    MAX_CALL_SAMPLES,
     RENDER_CHUNK_SAMPLES,
     EffectConfig,
     JobKind,
@@ -75,6 +76,7 @@ from poser.adapters.pedalboard.worker import (
     render_fresh,
     render_group_job,
     render_job,
+    render_spans,
 )
 from poser.core.audio import SAMPLE_RATE, Audio, read_raw_audio, write_raw_audio
 from poser.core.graph import Wire
@@ -1239,8 +1241,8 @@ def test_the_factories_pass_the_context_s_patience_and_the_default_limits(
     ]
 
 
-def test_the_instrument_s_adapter_version_is_5(tmp_path: Path) -> None:
-    assert make_instrument(tmp_path).adapter_version == "5"
+def test_the_instrument_s_adapter_version_is_6(tmp_path: Path) -> None:
+    assert make_instrument(tmp_path).adapter_version == "6"
 
 
 @pytest.mark.parametrize("kind", ["instrument", "effect", "group"])
@@ -1547,18 +1549,46 @@ def test_messages_carry_every_event_field_in_order() -> None:
     assert [pedalboard_sample(f["time"]) for f in fields] == [0, 0, 50]
 
 
-def test_render_duration_gives_exactly_the_samples_for_every_chunk_length() -> None:
-    # Pedalboard's frame count: float32 duration times the rate, truncated.
-    counts = np.arange(1, RENDER_CHUNK_SAMPLES + 1)
+def test_render_duration_gives_exactly_the_samples_for_every_span_length() -> None:
+    # Pedalboard's frame count: float32 duration times the rate, truncated. Every length a
+    # batched call can ask for is checked, not sampled.
+    counts = np.arange(1, MAX_CALL_SAMPLES + 1)
     durations = np.array([render_duration_s(int(samples)) for samples in counts], dtype=np.float32)
 
     assert np.array_equal((durations * np.float32(SAMPLE_RATE)).astype(np.int64), counts)
 
 
-@pytest.mark.parametrize("samples", [0, RENDER_CHUNK_SAMPLES + 1, 3600 * SAMPLE_RATE])
-def test_render_duration_refuses_a_length_outside_one_chunk(samples: int) -> None:
+def test_every_batched_message_offset_truncates_to_its_sample() -> None:
+    # The same truncation, on message times: at every offset a batched call can hold, the
+    # event lands on its offset exactly, not one sample off.
+    offsets = np.arange(1, MAX_CALL_SAMPLES + 1)
+    times = ((offsets + 0.5) / SAMPLE_RATE).astype(np.float32)
+
+    assert np.array_equal((times * np.float32(SAMPLE_RATE)).astype(np.int64), offsets)
+    events = (NoteOn(int(offset), 60, 100) for offset in (1, CHUNK, MAX_CALL_SAMPLES))
+    messages = performance_messages(events, 0)
+
+    assert [pedalboard_sample(m.dict()["time"]) for m in messages] == [1, CHUNK, MAX_CALL_SAMPLES]
+
+
+@pytest.mark.parametrize("samples", [0, -RENDER_CHUNK_SAMPLES])
+def test_render_duration_refuses_a_count_outside_the_float32_model(samples: int) -> None:
     with pytest.raises(ValueError, match="one plugin call renders"):
         render_duration_s(samples)
+
+
+def test_render_duration_accepts_everything_the_float32_model_proves_exact() -> None:
+    """The old whole-call guard refused more than one chunk; the model is the guard now, and a
+    chunk either side of the batching cap renders. The first count the model misses, just past
+    128 s, is refused."""
+    assert render_duration_s(CHUNK + 1) == (CHUNK + 1.5) / SAMPLE_RATE
+    assert render_duration_s(MAX_CALL_SAMPLES) == (MAX_CALL_SAMPLES + 0.5) / SAMPLE_RATE
+    counts = np.arange(MAX_CALL_SAMPLES + 1, 6_500_000)  # Well past the documented envelope.
+    durations = ((counts + 0.5) / SAMPLE_RATE).astype(np.float32)
+    first_missed = int(counts[(durations * np.float32(SAMPLE_RATE)).astype(np.int64) != counts][0])
+
+    with pytest.raises(ValueError, match="one plugin call renders"):
+        render_duration_s(first_missed)
 
 
 # The factory
@@ -1848,7 +1878,7 @@ def loader(monkeypatch: pytest.MonkeyPatch) -> FakeLoader:
     return fake
 
 
-def message_values(messages: list[object]) -> list[tuple[object, ...]]:
+def message_values(messages: Sequence[object]) -> list[tuple[object, ...]]:
     return [(m.type, m.dict()) for m in messages]  # ty: ignore[unresolved-attribute]
 
 
@@ -3165,6 +3195,26 @@ def test_every_event_is_in_exactly_one_chunk_at_its_chunk_relative_time() -> Non
         assert [m.dict() | {"time": 0} for m in messages] == [m.dict() | {"time": 0} for m in whole]
 
 
+# Events spread past one batched call: chunk-crossing boundaries inside spans, an event more
+# than 20 s into its span where the float32 time truncation is the live risk, a note held
+# across the span cut, and events in every span the performance renders.
+SPREAD = Performance(
+    2 * MAX_CALL_SAMPLES + 700,
+    (
+        Control(0, 74, 10),
+        NoteOn(0, 60, 100),
+        Control(CHUNK - 1, 74, 40),
+        NoteOn(CHUNK - 1, 64, 90),
+        NoteOff(CHUNK, 60),
+        NoteOff(2 * CHUNK - 1, 64),
+        NoteOn(MAX_CALL_SAMPLES - SAMPLE_RATE, 67, 80),
+        NoteOn(MAX_CALL_SAMPLES, 72, 110),
+        NoteOff(MAX_CALL_SAMPLES + 700, 67),
+        Control(2 * MAX_CALL_SAMPLES + 699, 74, 90),
+    ),
+)
+
+
 class HeldNotePlugin:
     """An instrument whose every sample depends on its absolute position, the notes held then,
     and the controller's value, all of which it carries from one call to the next."""
@@ -3206,26 +3256,116 @@ class HeldNotePlugin:
         return np.stack([mono, -mono])[:, : frames - self.frames_off]
 
 
-def test_a_chunked_render_equals_one_call(loader: FakeLoader) -> None:
-    chunked = HeldNotePlugin()
-    loader.queue.append(chunked)  # ty: ignore[invalid-argument-type]
+def test_a_batched_render_equals_one_call(loader: FakeLoader) -> None:
+    batched = HeldNotePlugin()
+    loader.queue.append(batched)  # ty: ignore[invalid-argument-type]
     single = HeldNotePlugin()
 
-    audio = render_fresh("/S.vst3", None, None, STRADDLING, ignore)
+    audio = render_fresh("/S.vst3", None, None, SPREAD, ignore)
     one_call = single(
-        [*performance_messages(STRADDLING.events, 0)],
+        [*performance_messages(SPREAD.events, 0)],
         # One call over the whole performance, which `render_fresh` never makes.
-        duration=(STRADDLING.samples + 0.5) / SAMPLE_RATE,
+        duration=(SPREAD.samples + 0.5) / SAMPLE_RATE,
         reset=False,
     )
 
-    assert (chunked.calls, single.calls) == (3, 1)
+    assert (batched.calls, single.calls) == (7, 1)
+    assert [(start, end) for start, end, _ in render_spans(SPREAD)] == [
+        (0, 2 * CHUNK),
+        (2 * CHUNK, 30 * CHUNK),
+        (30 * CHUNK, 31 * CHUNK),
+        (31 * CHUNK, MAX_CALL_SAMPLES),
+        (MAX_CALL_SAMPLES, 33 * CHUNK),
+        (33 * CHUNK, 2 * MAX_CALL_SAMPLES),
+        (2 * MAX_CALL_SAMPLES, 2 * MAX_CALL_SAMPLES + 700),
+    ]
     assert isinstance(audio, np.ndarray)
     assert audio.dtype == np.float32
-    assert audio.shape == (2, STRADDLING.samples)
+    assert audio.shape == (2, SPREAD.samples)
+    # Every event keeps its absolute sample across the span cuts: the output depends on where
+    # each event landed and on the notes held at every sample, so a sample off anywhere shows.
     assert np.array_equal(audio, one_call)
-    # The note held across the first boundary sounds on both sides of it.
-    assert np.any(audio[:, CHUNK - 1 : CHUNK + 300] != 0)
+    # The note held across the span cut sounds on both sides of it.
+    assert np.any(audio[:, MAX_CALL_SAMPLES - 1 : MAX_CALL_SAMPLES + 700] != 0)
+
+
+def test_adjacent_eventful_chunks_join_one_call(loader: FakeLoader) -> None:
+    plugin = FakePlugin()
+    loader.queue.append(plugin)
+
+    audio = render_fresh("/S.vst3", None, None, STRADDLING, ignore)
+
+    assert [(start, end) for start, end, _ in render_spans(STRADDLING)] == [(0, STRADDLING.samples)]
+    assert plugin.calls[0][1]["duration"] == render_duration_s(STRADDLING.samples)
+    # One call carries all of it, so the events' offsets are their absolute samples.
+    assert message_values(plugin.calls[0][0]) == message_values(
+        performance_messages(STRADDLING.events, 0)
+    )
+    assert isinstance(audio, np.ndarray)
+    assert audio.shape == (2, STRADDLING.samples)
+
+
+def test_an_eventful_prefix_and_an_event_free_tail_render_as_the_expected_calls(
+    loader: FakeLoader,
+) -> None:
+    """A sparse track pays the per-call cost once per event cluster and a bounded number of
+    times for the long event-free fills: events only in the first 5 chunks, then the tail as
+    ceil(rest / MAX_CALL_SAMPLES) calls."""
+    plugin = FakePlugin()
+    loader.queue.append(plugin)
+    events = tuple(NoteOn(chunk * CHUNK, 60, 100) for chunk in range(5))
+    performance = Performance(186 * CHUNK, events)
+    tail_chunks = 186 - 5
+
+    audio = render_fresh("/S.vst3", None, None, performance, ignore)
+
+    lengths = [5 * CHUNK] + [32 * CHUNK] * (tail_chunks // 32) + [(tail_chunks % 32) * CHUNK]
+    assert [kwargs["duration"] for _, kwargs, _ in plugin.calls] == [
+        render_duration_s(length) for length in lengths
+    ]
+    assert [len(messages) for messages, _, _ in plugin.calls] == [5, 0, 0, 0, 0, 0, 0]
+    assert isinstance(audio, np.ndarray)
+    assert audio.shape == (2, 186 * CHUNK)
+
+
+def test_a_performance_past_the_call_cap_is_split_never_rejected(loader: FakeLoader) -> None:
+    """The old whole-song guard refused a call longer than one chunk; a batched performance is
+    split into capped calls instead, and renders."""
+    samples = 2 * MAX_CALL_SAMPLES + 700
+
+    assert [(start, end) for start, end, _ in render_spans(Performance(samples, ()))] == [
+        (0, MAX_CALL_SAMPLES),
+        (MAX_CALL_SAMPLES, 2 * MAX_CALL_SAMPLES),
+        (2 * MAX_CALL_SAMPLES, samples),
+    ]
+    audio = render_fresh("/S.vst3", None, None, Performance(samples, ()), ignore)
+
+    assert isinstance(audio, np.ndarray)
+    assert audio.shape == (2, samples)
+
+
+def test_an_offset_the_time_model_refuses_splits_the_span_at_its_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Below the cap the model refuses nothing, so the split is forced: the event whose offset
+    the model would miss leaves the span, and its own call starts at its chunk."""
+    events = (Control(10, 74, 1), Control(CHUNK, 74, 2), Control(2 * CHUNK, 74, 3))
+    monkeypatch.setattr(worker_module, "offset_lands_exactly", lambda offset: offset != CHUNK)
+
+    spans = render_spans(Performance(3 * CHUNK + 10, events))
+
+    assert [(start, end) for start, end, _ in spans] == [
+        (0, CHUNK),
+        (CHUNK, 2 * CHUNK),
+        (2 * CHUNK, 3 * CHUNK),
+        (3 * CHUNK, 3 * CHUNK + 10),
+    ]
+    assert [events_in_span for _, _, events_in_span in spans] == [
+        [events[0]],
+        [events[1]],
+        [events[2]],
+        [],
+    ]
 
 
 def test_a_chunk_of_the_wrong_shape_crashes_the_render(loader: FakeLoader, tmp_path: Path) -> None:
@@ -3259,7 +3399,6 @@ def test_a_render_job_reports_its_load_each_chunk_and_its_write(
         ("load", 0, None),
         ("render", 0, samples),
         ("render", CHUNK, samples),
-        ("render", 2 * CHUNK, samples),
         ("render", samples, samples),
         ("write", 0, None),
     ]

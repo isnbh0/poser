@@ -216,7 +216,9 @@ class PedalboardInstrument:
         # 4: process restored state before authored MIDI; stems from 3 may miss the first note.
         # 5: render in chunks, so every message lands on its exact sample; stems from 4 longer
         # than 128 seconds may place a message a sample off.
-        return "5"
+        # 6: batch event-free spans into calls capped by the same float32 models; the audio is
+        # unchanged, and stems from 5 re-key once as the declared-code-identity law asks.
+        return "6"
 
     @property
     def pitches(self) -> PitchSupport:
