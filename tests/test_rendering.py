@@ -340,11 +340,12 @@ def test_only_changed_tracks_render_again(tmp_path: Path) -> None:
     results = by_name(setup.render(changed))
 
     assert [ok(results[LEAD]).cached, ok(results[BASS]).cached] == [True, False]
-    # Nodes render in topological order, so the pad plays before the default sound.
-    assert [request.sound.ref.name for request in setup.instrument.renders] == [
-        "pad",
-        None,
+    # The two runs render exactly the pad, the default sound, and the deep sound once each,
+    # whatever order the concurrent units start in.
+    assert sorted(request.sound.ref.name or "" for request in setup.instrument.renders) == [
+        "",
         "deep",
+        "pad",
     ]
 
 
@@ -689,15 +690,14 @@ def test_requests_carry_the_performance_to_a_path_that_is_gone_afterwards(tmp_pa
     statuses_seen = statuses(setup.render(song))
 
     crashed = RenderFailureStatus.CRASHED
-    # Nodes render in the graph's topological order: bass, drums, lead.
     assert same(statuses_seen, [crashed, crashed, StemStatus.RENDERED])
     requests = setup.instrument.renders
-    assert [request.sound.ref.name for request in requests] == ["pad", "dead", None]
-    assert [request.performance for request in requests] == [
-        perform(song.graph(), song.tracks[1]),
-        perform(song.graph(), song.tracks[2]),
-        perform(song.graph(), song.tracks[0]),
-    ]
+    # Every unit renders, whatever order the concurrent units start in.
+    assert sorted(request.sound.ref.name or "" for request in requests) == ["", "dead", "pad"]
+    performances = {request.sound.ref.name: request.performance for request in requests}
+    assert performances["pad"] == perform(song.graph(), song.tracks[1])
+    assert performances["dead"] == perform(song.graph(), song.tracks[2])
+    assert performances[None] == perform(song.graph(), song.tracks[0])
     assert len({request.audio_path for request in requests}) == 3
     assert not [request.audio_path for request in requests if request.audio_path.exists()]
     assert not [
@@ -1575,9 +1575,10 @@ def test_a_whole_pitch_song_on_a_semitone_instrument_renders_as_before(tmp_path:
     results = by_name(setup.render(song))
 
     assert same(statuses(list(results.values())), [StemStatus.RENDERED] * 2)
-    assert [request.performance for request in setup.instrument.renders] == [
-        perform(song.graph(), track) for track in song.tracks
-    ]
+    seen = [request.performance for request in setup.instrument.renders]
+    expected = [perform(song.graph(), track) for track in song.tracks]
+    # Both performances reach the instrument, whatever order the concurrent units start in.
+    assert sorted(seen, key=repr) == sorted(expected, key=repr)
 
 
 # Marks: the author's marks reach neither render key.

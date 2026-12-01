@@ -409,6 +409,12 @@ class FileSongStore:
         prunes for it, so a stem only a legacy record used may dangle — the record keeps its own
         mix audio. A record whose report cannot be read pins every object, because what it names
         is unknowable.
+
+        Concurrent unit renders add no locking here: units publish to distinct
+        `objects/<key>/` directories (write-temp, then rename), and the immutability refusal
+        keeps a key two units share idempotent for identical bytes and loud for different ones —
+        a bug, not a race to absorb. Both sweeps run inside the song lock after every unit of
+        the run has joined, so no unit's draft is in flight while this walks.
         """
         for parent in (
             self._directory / OBJECTS_DIR,

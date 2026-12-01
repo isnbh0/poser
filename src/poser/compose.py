@@ -64,6 +64,7 @@ from poser.core.ports import (
     Visualizer,
     Vocabulary,
     WorkspaceInitializer,
+    default_concurrency,
 )
 from poser.core.text import AUTHORED_ENCODING
 
@@ -227,6 +228,8 @@ class WorkspaceConfig:
     patience: float = 1.0
     # `[render] pool`: whether renders may serve through the run's pooled workers.
     pool: bool = True
+    # `[render] concurrency`: how many units one render renders at once.
+    concurrency: int = field(default_factory=default_concurrency)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adapters", MappingProxyType(dict(self.adapters)))
@@ -384,15 +387,17 @@ def _guidance(path: Path, value: object) -> GuidanceConfig:
     return GuidanceConfig(advice)
 
 
-def _render_options(path: Path, value: object) -> tuple[float, bool]:
-    """Read the optional `[render]` table: `patience`, and whether pooling is on."""
+def _render_options(path: Path, value: object) -> tuple[float, bool, int]:
+    """Read the optional `[render]` table: `patience`, whether pooling is on, and how many
+    units render at once."""
     table = _table(value)
     if table is None:
         raise ConfigError(f"{path}: render: must be a table holding render.patience")
     for key in table:
-        if key not in ("patience", "pool"):
+        if key not in ("patience", "pool", "concurrency"):
             raise ConfigError(
-                f"{path}: render.{key}: unknown key; use render.patience and render.pool"
+                f"{path}: render.{key}: unknown key; "
+                "use render.patience, render.pool, and render.concurrency"
             )
     patience = table.get("patience", 1.0)
     if (
@@ -407,7 +412,13 @@ def _render_options(path: Path, value: object) -> tuple[float, bool]:
     pool = table.get("pool", True)
     if not isinstance(pool, bool):
         raise ConfigError(f"{path}: render.pool: must be a boolean, got {pool!r}")
-    return float(patience), pool
+    concurrency = table.get("concurrency", default_concurrency())
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise ConfigError(
+            f"{path}: render.concurrency: must be a whole number of at least one, "
+            f"got {concurrency!r}"
+        )
+    return float(patience), pool, concurrency
 
 
 def read_config(path: Path) -> WorkspaceConfig:
@@ -439,7 +450,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
     instruments = _instruments(path, data["instruments"])
     effects = _effects(path, data.get("effects", {}))
     adapters, presets = _adapters(path, data.get("adapters", {}))
-    patience, pool = _render_options(path, data.get("render", {}))
+    patience, pool, concurrency = _render_options(path, data.get("render", {}))
     return WorkspaceConfig(
         path,
         instruments,
@@ -450,6 +461,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         vocabulary_preset=presets[VOCABULARIES],
         patience=patience,
         pool=pool,
+        concurrency=concurrency,
     )
 
 
@@ -459,13 +471,18 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
 class Composition:
     """A workspace's adapters, each built on first use and kept.
 
-    Every factory receives the given context with its `patience` and `pool` replaced by the
-    config's, so a command that builds its own context still honours `[render]`.
+    Every factory receives the given context with its `patience`, `pool`, and `concurrency`
+    replaced by the config's, so a command that builds its own context still honours `[render]`.
     """
 
     def __init__(self, config: WorkspaceConfig, context: AdapterContext) -> None:
         self._config = config
-        self._context = replace(context, patience=config.patience, pool=config.pool)
+        self._context = replace(
+            context,
+            patience=config.patience,
+            pool=config.pool,
+            concurrency=config.concurrency,
+        )
         self._built: dict[str, object] = {}
 
     @property

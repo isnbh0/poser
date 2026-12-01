@@ -12,12 +12,18 @@ nothing. A track whose sound begins late after its first note is rendered again,
 `RENDER_ATTEMPTS` times, because a plugin that loads its samples in the background can miss notes
 played before they arrive. If every attempt starts late by the same amount, the start is the
 sound's own and the track renders; if by different amounts, the track fails as `late_start`.
-Units render in plan order, every upstream unit first, so every upstream stem a unit reads was
-published or found in the same run. A feedback graph's cycle groups render one job per group,
-stepped through fixed blocks with previous-block feedback buffers that live in the job.
+Units whose inputs are ready render concurrently, up to the run's concurrency, and every unit
+waits for its upstream units first, so every upstream stem a unit reads was published or found in
+the same run before the unit starts. Units with the same key — identical render inputs — render
+once under a per-key lock, and every unit of them consumes the published key. A feedback graph's
+cycle groups render one job per group, stepped through fixed blocks with previous-block feedback
+buffers that live in the job.
 """
 
+import threading
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -67,6 +73,7 @@ from poser.core.ports import (
     Scratch,
     SongStore,
     StoredUnit,
+    default_concurrency,
 )
 from poser.core.session import song_session
 from poser.core.song import is_number
@@ -244,6 +251,9 @@ class _RenderRun:
     finds: dict[str, StoredUnit | None] = field(default_factory=dict[str, StoredUnit | None])
     """The store's answers to `find`, memoized for the run. A publish overwrites the entry with
     a fresh lookup, so a memoized miss never outlives the write that answers it."""
+    locks: dict[str, threading.Lock] = field(default_factory=dict[str, threading.Lock])
+    """One lock per unit key, made on first use: identical-input units render one after the
+    other under it, so only the first renders and the rest find its unit."""
 
 
 def _find(run: _RenderRun, key: str) -> StoredUnit | None:
@@ -265,12 +275,16 @@ def render_song(
     force: bool,
     notify: Notify = ignore_progress,
     print_summary: bool = True,
+    concurrency: int | None = None,
 ) -> list[TrackResult]:
     """Render each unit whose key the store does not hold, or every unit if forced.
 
-    The song's effect references are checked against the configured recipes first. Units render
-    in plan order, every upstream unit first, so a unit reads stems its run just wrote or found
-    current. A feedback graph's cycle group renders as one job, stepped through fixed blocks,
+    The song's effect references are checked against the configured recipes first. Units whose
+    upstream stems are ready render concurrently, up to `concurrency` at a time, or the
+    machine's CPU count capped at four when None; a unit starts only after every unit it reads
+    stems from has finished, so a unit reads stems its run just wrote or found current. Units
+    with the same key render once, and every node of them consumes the published key. A
+    feedback graph's cycle group renders as one job, stepped through fixed blocks,
     under its adapter's time limits for the whole job. Every adapter sets its own limits. A node
     whose upstream did not produce a stem is not rendered, and a group none of whose external
     inputs are met fails whole. Each rendering of a track again after a
@@ -293,6 +307,7 @@ def render_song(
             scratch=scratch,
             force=force,
             notify=notify,
+            concurrency=concurrency,
         )
     if print_summary:
         print(render_summary(timing))
@@ -309,10 +324,15 @@ def _render(
     scratch: Scratch,
     force: bool,
     notify: Notify,
+    concurrency: int | None = None,
 ) -> tuple[list[TrackResult], RenderTiming]:
     """Render inside a caller-owned song session; never acquire a second lock. Returns the
     results with the run's timing: the units it published, their audio's total length, and the
     run's wall time."""
+    if concurrency is None:
+        concurrency = default_concurrency()
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise ValueError(f"concurrency must be a whole number of at least one, got {concurrency!r}")
     began = perf_counter()
     loaded.check_effects([*effects])
     graph = loaded.graph
@@ -330,32 +350,105 @@ def _render(
     )
     if run.force or not all_current:
         store.clear_latest()
-    timed: list[tuple[Unit, float]] = []
-    for unit in planned.units:
-        unit_began = perf_counter()
-        for result in _render_unit(run, unit):
-            run.results[result.track] = result
-        timed.append((unit, perf_counter() - unit_began))
+    timed = _render_all(run, concurrency)
     if run.published or run.removed:
         # The store's keys changed: collect every object neither a keyed record nor this plan
-        # names. The records pin the stems they analyzed; the plan pins the fresh ones.
+        # names. The records pin the stems they analyzed; the plan pins the fresh ones. Every
+        # unit has joined by here, so no unit's draft is in flight while the store walks.
         store.sweep(planned.keys())
     wall_seconds = perf_counter() - began
     rendered = [
         unit for unit, _ in timed if not isinstance(unit, Unplanned) and unit.key in run.published
     ]
     timing = RenderTiming(len(rendered), sum(unit_seconds(unit) for unit in rendered), wall_seconds)
-    return list(run.results.values()), timing
+    # The results come back in the plan's order, not completion order, so a run's report reads
+    # the same whichever units finished first.
+    ordered = [run.results[name] for unit in planned.units for name in unit.nodes]
+    return ordered, timing
+
+
+def _render_all(run: _RenderRun, concurrency: int) -> list[tuple[Unit, float]]:
+    """Render the plan's units on an executor of `concurrency` threads, every unit only after
+    the units it reads stems from, and return one wall time per unit.
+
+    The plan's units are already in dependency order, so the scheduler counts each unit's
+    unfinished upstream units and submits it when its count reaches zero; a finished unit frees
+    the units that read from it. A unit whose upstream failed still runs and reports the
+    failure under its own names, and a unit whose key another unit of this run is rendering
+    waits on their shared lock, re-checks the store, and reports the published unit as found.
+    A unit that raises propagates here after the executor's in-flight jobs have finished, and
+    the units it left unsubmitted never ran, as a serial run's exception leaves them.
+    """
+    pending = [0] * len(run.plan.units)
+    dependents: dict[int, list[int]] = {}
+    unit_at = {id(unit): index for index, unit in enumerate(run.plan.units)}
+    for index, unit in enumerate(run.plan.units):
+        for name in unit.nodes:
+            for source in run.plan.upstream[name]:
+                upstream, _ = run.plan.place(source)
+                if upstream is unit:
+                    # A cycle group reads its own members' blocks, not their units' results.
+                    continue
+                pending[index] += 1
+                dependents.setdefault(unit_at[id(upstream)], []).append(index)
+    ready = deque(index for index, count in enumerate(pending) if count == 0)
+    timed: list[tuple[Unit, float]] = []
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        running: dict[Future[tuple[tuple[TrackResult, ...], float]], int] = {}
+        while ready or running:
+            while ready:
+                index = ready.popleft()
+                job = executor.submit(_timed_unit, run, run.plan.units[index])
+                running[job] = index
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            # Applied in plan order, so the run's own bookkeeping reads the same whichever job
+            # finished first; each unit's results name its own nodes only.
+            for future in sorted(done, key=lambda item: running[item]):
+                index = running.pop(future)
+                results, seconds = future.result()
+                timed.append((run.plan.units[index], seconds))
+                for result in results:
+                    run.results[result.track] = result
+                for follower in dependents.pop(index, ()):
+                    pending[follower] -= 1
+                    if pending[follower] == 0:
+                        ready.append(follower)
+    return timed
+
+
+def _timed_unit(run: _RenderRun, unit: Unit) -> tuple[tuple[TrackResult, ...], float]:
+    """One unit's job: its results, and the job's wall time. A sleeping retry of a late start
+    holds this unit's executor slot, as it holds one worker; the run goes on without it."""
+    began = perf_counter()
+    results = _render_unit(run, unit)
+    return results, perf_counter() - began
 
 
 def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
-    """Return one result per node of the unit, in the unit's node order."""
+    """Return one result per node of the unit, in the unit's node order.
+
+    Safe beside any other unit's job: a planned unit renders under its key's lock, so units
+    with identical inputs — the same key — render one after the other and only the first
+    renders; the rest find its unit published and report it as found, exactly as a serial
+    run's second identical unit does. The lock also keeps two same-key units from drafting one
+    `objects/<key>/` directory at once, which the store's immutability refusal would make loud
+    but wasteful.
+    """
     if (skipped := _upstream_skips(run, unit)) is not None:
         # An upstream left no stem, so this unit's inputs cannot be met this run.
         return skipped
     if isinstance(unit, Unplanned):
         failures = ((name, *unit.failure_of(name)) for name in unit.nodes)
         return tuple(NotRendered(name, status, detail) for name, status, detail in failures)
+    with run.locks.setdefault(  # `dict.setdefault` is atomic: concurrent first-comers share
+        unit.key,
+        threading.Lock(),  # one lock, and the lock outlives every waiter's need.
+    ):
+        return _render_input(run, unit)
+
+
+def _render_input(run: _RenderRun, unit: Planned) -> tuple[TrackResult, ...]:
+    """Render one planned unit whose upstream stems are ready, under its key's lock."""
     stored = _find(run, unit.key)
     current = not run.force or unit.key in run.published
     if current and stored is not None and len(stored.stems()) == len(unit.nodes):

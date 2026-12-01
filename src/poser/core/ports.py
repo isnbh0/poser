@@ -10,6 +10,7 @@ that check for them, so a plugin-free command can import the ports without loadi
 """
 
 import math
+import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -207,14 +208,24 @@ class Scratch(Protocol):
         ...
 
 
+def default_concurrency() -> int:
+    """The default `[render] concurrency`: the machine's CPU count, capped at four.
+
+    A unit render is a subprocess call, so more units at once than CPUs mostly adds waiting,
+    and a cap keeps a big machine from starting more plugins than its memory holds.
+    """
+    return min(os.cpu_count() or 1, 4)
+
+
 @dataclass(frozen=True)
 class AdapterContext:
     """What a factory may know about the workspace it builds an adapter for.
 
     A factory may keep `scratch` for the adapter's temporary directories; building the adapter
     still creates none. Commands build contexts through `poser.compose.adapter_context`, and a
-    `Composition` hands its factories the context with the workspace's `[render] patience` and
-    `[render] pool`.
+    `Composition` hands its factories the context with the workspace's `[render] patience`,
+    `[render] pool`, and `[render] concurrency`. A command passes `concurrency` on to the
+    render use case, which bounds its executor with it; a factory does not need it.
     """
 
     root: Path  # The directory holding poser.toml. Relative option paths resolve against it.
@@ -226,6 +237,8 @@ class AdapterContext:
     # Whether renders may serve through the run's pooled persistent workers; `[render] pool`.
     # A factory that keeps persistent workers reads it once, at build.
     pool: bool = True
+    # How many units the render use case may render at once; `[render] concurrency`.
+    concurrency: int = field(default_factory=default_concurrency)
 
     def __post_init__(self) -> None:
         for name in ("root", "sounds_dir", "renders_dir"):
@@ -244,6 +257,12 @@ class AdapterContext:
         object.__setattr__(self, "patience", float(patience))
         if not isinstance(self.pool, bool):
             raise ValueError(f"AdapterContext.pool must be a boolean, got {self.pool!r}")
+        concurrency = self.concurrency
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError(
+                f"AdapterContext.concurrency must be a whole number of at least one, "
+                f"got {concurrency!r}"
+            )
 
 
 @runtime_checkable

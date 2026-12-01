@@ -177,6 +177,17 @@ def test_the_guide_states_the_store_cleanup_liveness() -> None:
     assert "mix audio is embedded in the record" in analysis
 
 
+def test_concurrent_rendering_is_documented() -> None:
+    """`[render] concurrency`, the dependency order it keeps, and the identical-input dedup:
+    the three facts a parallel render changes for a studio's reading."""
+    rendering = " ".join(section("Rendering").split())
+    assert "`[render] concurrency`" in rendering
+    assert "`concurrency = 1` renders serially" in rendering
+    assert "once the stems it reads are published" in rendering
+    assert "identical render inputs render once" in rendering
+    assert "exactly as a serial run leaves it" in rendering
+
+
 def section(heading: str) -> str:
     """Return the text under a `##` heading, up to the next one."""
     start = LINES.index(f"## {heading}")

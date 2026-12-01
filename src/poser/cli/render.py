@@ -116,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
             audio_files,
             effects=effects,
             scratch=composition.context.scratch,
+            concurrency=composition.context.concurrency,
             force=args.force,
             notify=progress(PROG),
             # `--json` keeps stdout machine-readable, so it prints no summary line.

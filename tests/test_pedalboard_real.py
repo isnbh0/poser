@@ -4,11 +4,13 @@ import base64
 import dataclasses
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
+from typing import override
 
 import numpy as np
 import pytest
@@ -28,6 +30,7 @@ from helpers import (
     strongest_hz,
 )
 
+from poser.adapters.filestore import FileRenderStore
 from poser.adapters.filesystem import native
 from poser.adapters.isolation import WorkerPool
 from poser.adapters.pedalboard import instrument as instrument_module
@@ -48,7 +51,8 @@ from poser.adapters.pedalboard.instrument import (
 from poser.adapters.pedalboard.plugin_files import windows_binary
 from poser.adapters.pedalboard.state import component_state
 from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS, Audio, measure_peak_dbfs, read_raw_audio
-from poser.core.names import Identifier
+from poser.core.loading import LoadedSong
+from poser.core.names import Identifier, SongId, Suffix
 from poser.core.performance import (
     Control,
     NoteOff,
@@ -58,9 +62,10 @@ from poser.core.performance import (
     performance_to_data,
 )
 from poser.core.ports import EffectRenderRequest, RenderRequest, ResolvedEffect, ResolvedSound
-from poser.core.rendering import late_start_s
+from poser.core.rendering import late_start_s, render_song
 from poser.core.song import Note, Song, Track
 from poser.core.sounds import SoundRef
+from poser.core.statuses import StemStatus
 from poser.core.watching import Watcher
 from poser.reference_setups.surge.showcase import build as showcase
 
@@ -730,3 +735,121 @@ def test_a_warm_worker_serves_a_different_preset_byte_identically(tmp_path: Path
     _render_fresh(instrument, saw, performance, fresh / "saw.npy")
     assert (pooled / "sine.npy").read_bytes() == (fresh / "sine.npy").read_bytes()
     assert (pooled / "saw.npy").read_bytes() == (fresh / "saw.npy").read_bytes()
+
+
+FOUR_TRACK_SINE = "presets/Templates/Init Sine"
+SUMMARY_WALL = re.compile(r"rendered 4 units .* in (\d+\.\d)s ")
+
+
+def _counting_pool(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Route the renders through a counting WorkerPool, so the test proves its units went
+    through the run's pool and that the session closed it."""
+    seen = {"built": 0, "closed": 0}
+
+    class CountingPool(WorkerPool):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # ty: ignore[invalid-argument-type]
+            seen["built"] += 1
+
+        @override
+        def close(self) -> None:
+            seen["closed"] += 1
+            super().close()
+
+    monkeypatch.setattr(instrument_module, "PooledWorkers", CountingPool)
+    return seen
+
+
+def _four_track_song() -> Song:
+    """Four units over four plugin-set keys -- one bundle and three copies of it, each a
+    distinct pool key -- so a concurrent run serves one unit per worker; each track's pitch
+    makes its unit distinct."""
+    sine = FOUR_TRACK_SINE
+    voices = (("lead", 57), ("bass", 60), ("alto", 62), ("tenor", 64))
+    return Song(
+        120,
+        tuple(
+            Track(name, f"voice{index}:{sine}", (Note(0, pitch, 2, 100),))
+            for index, (name, pitch) in enumerate(voices)
+        ),
+    )
+
+
+def test_four_tracks_render_concurrently_byte_identically_and_faster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The headline claim: a four-track real-plugin song renders through the pool under
+    concurrency without deadlock or corruption, leaves stems byte-identical to a serial run's,
+    and finishes in well under the serial wall time for the same units.
+
+    The song's four units span four plugin-set keys -- the Surge bundle and three copies of
+    it -- so the run's pool serves four workers at once, one per key, and the executor
+    dispatches all four units together. The threshold is generous: parallelism quarters the
+    per-worker queue here, and 0.85x fails only when the run has gone serial.
+    """
+    composition = real_composition(tmp_path)
+    spec = require_instrument(composition, "surge")
+    config = from_options(spec.name, spec.spec.options, composition.context.root)
+    if not config.path.is_dir():
+        pytest.skip(f"the 'surge' instrument's path {config.path} is not a plugin bundle")
+    paths = [config.path]
+    for index in range(1, 4):
+        copy = tmp_path / f"surge-copy-{index}.vst3"
+        shutil.copytree(config.path, copy, symlinks=True)
+        paths.append(copy)
+    voices = {
+        Identifier(f"voice{index}"): PedalboardInstrument(
+            dataclasses.replace(config, path=path),
+            tmp_path / "sounds",
+            REAL_FORMATS,
+            native(),
+            PedalboardLimits(),
+            1.0,
+        )
+        for index, path in enumerate(paths)
+    }
+    keys = [instrument._pool_key() for instrument in voices.values()]
+    assert len(set(keys)) == 4  # Four keys: four workers can serve at once.
+    pool_seen = _counting_pool(monkeypatch)
+    song = _four_track_song()
+    song_id = SongId("songs/four.yaml")
+
+    def run(label: str, concurrency: int) -> tuple[float, Path]:
+        """Render the song once, and return the summary line's wall seconds and the song's
+        directory, so the two runs' stores can be compared."""
+        renders = FileRenderStore(tmp_path / label, Suffix(".wav"), native())
+        results = render_song(
+            LoadedSong(song),
+            renders,
+            song_id,
+            voices,
+            composition.audio_files(),
+            scratch=composition.context.scratch,
+            force=False,
+            concurrency=concurrency,
+        )
+        # The wall time is the phase-1 summary line's own field, not a second stopwatch.
+        found = SUMMARY_WALL.search(capsys.readouterr().out)
+        assert found is not None, f"{label}: no summary line"
+        assert all(result.status is StemStatus.RENDERED for result in results), (label, results)
+        return float(found.group(1)), renders.song(song_id)._directory
+
+    serial_wall, serial_dir = run("serial", 1)
+    parallel_wall, parallel_dir = run("parallel", 4)
+    print(
+        f"four tracks, serial {serial_wall:.1f}s, parallel {parallel_wall:.1f}s "
+        f"({parallel_wall / serial_wall:.2f}x serial)"
+    )
+
+    # Both runs rendered through the session's pool, and the session closed what it built.
+    assert pool_seen["built"] == 2
+    assert pool_seen["closed"] == 2
+    # Byte-identity: every unit's stem the serial run kept, the parallel run kept identically.
+    for key_directory in sorted((serial_dir / "objects").iterdir()):
+        stems = sorted(path.name for path in key_directory.iterdir() if path.name != "meta.json")
+        twin = parallel_dir / "objects" / key_directory.name
+        assert twin.is_dir(), key_directory.name
+        for stem in stems:
+            assert (key_directory / stem).read_bytes() == (twin / stem).read_bytes(), stem
+    # The headline: concurrent wall time is clearly under the serial wall time.
+    assert parallel_wall < 0.85 * serial_wall, (serial_wall, parallel_wall)
