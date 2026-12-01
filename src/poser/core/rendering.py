@@ -238,6 +238,9 @@ class _RenderRun:
     published: set[str] = field(default_factory=set[str])
     """Keys published by this run, which a unit with an identical input reuses even when
     forced."""
+    removed: set[str] = field(default_factory=set[str])
+    """Keys this run deleted, as a failed forced render does; the store changed, so its
+    cleanup walks are due however few publishes it made."""
     finds: dict[str, StoredUnit | None] = field(default_factory=dict[str, StoredUnit | None])
     """The store's answers to `find`, memoized for the run. A publish overwrites the entry with
     a fresh lookup, so a memoized miss never outlives the write that answers it."""
@@ -315,16 +318,28 @@ def _render(
     graph = loaded.graph
     planned = plan(graph, resolve_all(graph, instruments, effects))
     store.sweep()
-    # Results from older stems must not survive a render.
-    store.clear_latest()
     run = _RenderRun(planned, store, audio_files, force, notify, scratch)
+    # Restat: a run whose every planned unit the store already holds whole is a no-op — it
+    # publishes nothing and changes nothing, so the record `latest` names is still current and
+    # the cleanup walks wait for a run that changes the store. Any other run may supersede
+    # stems, so `latest` is cleared before any of them render.
+    all_current = all(
+        (stored := _find(run, unit.key)) is not None and len(stored.stems()) == len(unit.nodes)
+        for unit in planned.units
+        if not isinstance(unit, Unplanned)
+    )
+    if run.force or not all_current:
+        store.clear_latest()
     timed: list[tuple[Unit, float]] = []
     for unit in planned.units:
         unit_began = perf_counter()
         for result in _render_unit(run, unit):
             run.results[result.track] = result
         timed.append((unit, perf_counter() - unit_began))
-    store.keep_units(planned.keys())
+    if run.published or run.removed:
+        # The store's keys changed: collect every object neither a keyed record nor this plan
+        # names. The records pin the stems they analyzed; the plan pins the fresh ones.
+        store.sweep(planned.keys())
     wall_seconds = perf_counter() - began
     rendered = [
         unit for unit, _ in timed if not isinstance(unit, Unplanned) and unit.key in run.published
@@ -361,6 +376,7 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
         # again is removed, and a later run renders it again.
         if stored is not None:
             run.store.remove_unit(unit.key)
+            run.removed.add(unit.key)
         return tuple(NotRendered(name, rendered.status, rendered.detail) for name in unit.nodes)
     return _publish(
         run,

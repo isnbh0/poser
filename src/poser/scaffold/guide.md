@@ -117,8 +117,10 @@ note end or controller change, so longer releases may be cut off.
 
 `uv run render-song <song>` writes and prints a stem path per node, caching by inputs, so only
 changed nodes render. Inputs include tempo and total length, so lengthening the song re-renders
-every node; changing a track re-renders its chain; gain-only edits render nothing. `--force`
-re-renders all nodes, and `--json` prints a machine-readable report.
+every node; changing a track re-renders its chain; gain-only edits render nothing. A run that
+renders nothing also cleans nothing: it leaves the store as it finds it, so `latest` keeps
+naming the newest record. `--force` re-renders all nodes, and `--json` prints a
+machine-readable report.
 
 Every render prints one summary line, `rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`: the
 N units it rendered this run (a unit whose stem the store already held is not counted), how long
@@ -147,6 +149,15 @@ names and prints the stored report without measuring or drawing, as `analysis un
 draft, swept by the next analysis. `latest` in the song's render directory links to the current
 record, present only when the newest complete analysis is the song's. Numbered `history/` records
 of older poser versions are kept as they are.
+
+The store cleans only what a run changed. A render or an analysis that publishes nothing skips
+its cleanup walks; an analysis sweeps drafts only, never stems, so the fresh stems of a
+just-rendered edit survive until their record pins them. When a record publishes, every object
+no keyed record names and no current plan names is collected: a stem keeps as long as any record
+analyzed it, since poser never deletes records, while a stem only an abandoned edit used is
+reclaimed. A record whose report cannot be read pins every object until the record is repaired.
+A stem only a `history/` record used may be collected — its mix audio is embedded in the
+record, so nothing user-visible is lost.
 
 The report's `status` is `complete` when every node analyzed, and only then does it have a `mix`
 and images; otherwise it is `incomplete`, with no `mix` key. Every node has `name`, `kind`,

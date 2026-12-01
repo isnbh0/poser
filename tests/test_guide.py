@@ -162,6 +162,21 @@ def test_commands_are_project_scripts() -> None:
     assert set(commands) <= set(scripts)
 
 
+def test_the_guide_states_the_store_cleanup_liveness() -> None:
+    """The sweep's restat skip, the drafts-only analysis sweep, and what GC keeps: the records'
+    pins, the plan's, and the frozen `history/` gap."""
+    rendering = " ".join(section("Rendering").split())
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "renders nothing also cleans nothing" in rendering
+    assert "`.tmp-records-<key>" in analysis
+    assert "sweeps drafts only, never stems" in analysis
+    assert "publishes nothing skips its cleanup walks" in analysis
+    assert "no keyed record names and no current plan names" in analysis
+    assert "poser never deletes records" in analysis
+    assert "pins every object until the record is repaired" in analysis
+    assert "mix audio is embedded in the record" in analysis
+
+
 def section(heading: str) -> str:
     """Return the text under a `##` heading, up to the next one."""
     start = LINES.index(f"## {heading}")

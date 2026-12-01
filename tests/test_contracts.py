@@ -133,11 +133,11 @@ class LeakingSongStore(FakeSongStore):
 
 
 class HoardingSongStore(FakeSongStore):
-    """Keeps every unit."""
+    """Keeps every unit: its sweep ignores the plan keys it is given."""
 
     @override
-    def keep_units(self, keys: Collection[str]) -> None:
-        pass
+    def sweep(self, plan_keys: Collection[str] | None = None) -> None:
+        super().sweep()
 
 
 def broken_store(kind: type[FakeSongStore]) -> Callable[[Path], FakeRenderStore]:
@@ -204,7 +204,7 @@ def test_contracts_can_fail(tmp_path: Path) -> None:
         )
     cases = [
         (LeakingSongStore, "an exception left a unit"),
-        (HoardingSongStore, "kept a unit outside the keys"),
+        (HoardingSongStore, "kept a unit outside the records and the plan"),
     ]
     for index, (kind, message) in enumerate(cases):
         with pytest.raises(AssertionError, match=message):

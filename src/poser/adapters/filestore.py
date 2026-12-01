@@ -19,7 +19,11 @@ an analysis whose inputs are unchanged cannot corrupt its record. An incomplete 
 publishes nothing: its report is left in a `.tmp-records-<key>` draft, which the next analysis's
 `sweep` deletes along with the drafts an interrupted run left. `latest` is removed before a
 record is published and linked to it afterward, so whenever it exists it leads to a complete
-record. Node names never appear in a path. Locking, syncing, links, writing files, and renaming
+record. With a run's plan keys, `sweep` also collects `objects/<key>/` directories that no keyed
+record's report names and no plan key names: liveness is the keyed records' unit keys together
+with the plan's keys, so a stem keeps as long as any record names it, and `history/`, which
+holds no keyed records, is never read or pruned for, so its stems may dangle. Node names never
+appear in a path. Locking, syncing, links, writing files, and renaming
 and removing entries go through the `FileSystem` facility the store is built with, and every
 walk of the store enters no link.
 
@@ -91,13 +95,21 @@ Each song's results are under `renders/<song path>/`, such as `renders/songs/dem
   `report.json` and the mix audio are compared, the images are not — the renderer is
   deterministic, and the key covers their inputs. An analysis that cannot complete leaves its
   report in a `.tmp-records-<key>` draft, which the next analysis sweeps; a key address holds
-  exactly one complete record.
+  exactly one complete record. A record pins the stems it analyzed: they keep as long as the
+  record does, and poser never deletes records.
 - `history/<n>/`: records of poser versions before records were addressed by content. poser
   keeps them as they are: it never writes there again, and never prunes them.
 - `objects/`: rendered stems, one directory per render unit, named by a digest of everything
   the unit's render reads. A later render reuses a unit whose digest is unchanged, and refuses
   different bytes under an existing one. poser owns this directory: it does not notice a stem
-  edited in place, and `render-song --force` renders every unit again.
+  edited in place, and `render-song --force` renders every unit again. A run that changes the
+  store also collects every object that no keyed record's report names and no current plan's
+  keys name: the live set is the records' unit keys together with the plan's keys, never the
+  plan alone, so the stems a fresh render published survive until their analysis pins them. A
+  stem that was ever analyzed keeps until its record is deleted, and poser has no way to
+  delete a record. A record whose report cannot be read pins every object until the record is
+  repaired. The frozen `history/` records are never consulted: a stem only a legacy record
+  used may be collected while the record keeps its own mix audio, which is embedded in it.
 """
 
 
@@ -387,7 +399,17 @@ class FileSongStore:
             raise ValueError(_holding_another_song(self._song_id))
         self._nesting_ok = True
 
-    def sweep(self) -> None:
+    def sweep(self, plan_keys: Collection[str] | None = None) -> None:
+        """Delete the drafts an interrupted run left; with the caller's plan keys, also collect
+        every published object outside GC's live set.
+
+        The caller holds the lock. The plan keys are what keeps a render's or analysis's fresh
+        stems alive before a record pins them: liveness is the keyed records' unit keys together
+        with the plan's keys, never the plan alone. `history/` is frozen: GC never reads it or
+        prunes for it, so a stem only a legacy record used may dangle — the record keeps its own
+        mix audio. A record whose report cannot be read pins every object, because what it names
+        is unknowable.
+        """
         for parent in (
             self._directory / OBJECTS_DIR,
             self._directory / HISTORY_DIR,
@@ -402,6 +424,54 @@ class FileSongStore:
             for entry in self._directory.glob(f"{LATEST_NAME}{DRAFT_PREFIX}*"):
                 if is_link(entry):
                     self._fs.remove_link(entry)
+        if plan_keys is not None:
+            self._collect(plan_keys)
+
+    def _collect(self, plan_keys: Collection[str]) -> None:
+        """Delete every `objects/<key>/` directory that is no plan key and no keyed record's
+        unit key, leaving drafts and anything else the store does not own alone. An interrupted
+        deletion leaves a draft for the next sweep, as any removal here does."""
+        objects = self._directory / OBJECTS_DIR
+        if not objects.is_dir():
+            return
+        recorded = self._recorded_unit_keys()
+        if recorded is None:
+            return
+        live = recorded | set(plan_keys)
+        for entry in objects.iterdir():
+            if entry.name in live or not _KEY.fullmatch(entry.name):
+                continue
+            if is_link(entry) or not entry.is_dir():
+                continue
+            _remove_tree(self._fs, entry)
+
+    def _recorded_unit_keys(self) -> set[str] | None:
+        """Every unit key a keyed record's report names: the `node_key` of each of its nodes.
+
+        None when a record's report cannot be read, so the caller collects nothing rather than
+        risk deleting a stem a record names. Record drafts hold no published report and name
+        nothing.
+        """
+        records = self._directory / RECORDS_DIR
+        if not records.is_dir():
+            return set()
+        keys: set[str] = set()
+        for entry in sorted(records.iterdir()):
+            if (
+                entry.name.startswith(DRAFT_PREFIX)
+                or not _KEY.fullmatch(entry.name)
+                or not entry.is_dir()
+            ):
+                continue
+            try:
+                report = json.loads((entry / REPORT_FILE).read_text(encoding="utf-8"))
+                nodes = report["nodes"]
+                keys |= {
+                    node["node_key"] for node in nodes if isinstance(node.get("node_key"), str)
+                }
+            except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError):
+                return None
+        return keys
 
     def find(self, key: str) -> FileStoredUnit | None:
         _check_key(key)
@@ -464,15 +534,6 @@ class FileSongStore:
         finally:
             _discard(self._fs, old)
             self._fs.sync(target.parent)
-
-    def keep_units(self, keys: Collection[str]) -> None:
-        objects = self._directory / OBJECTS_DIR
-        if not objects.is_dir():
-            return
-        kept = set(keys)
-        for entry in objects.iterdir():
-            if not entry.name.startswith(DRAFT_PREFIX) and entry.name not in kept:
-                _remove_tree(self._fs, entry)
 
     def remove_unit(self, key: str) -> None:
         _check_key(key)

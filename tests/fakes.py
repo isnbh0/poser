@@ -518,13 +518,42 @@ class FakeSongStore:
         drafts.mkdir(parents=True, exist_ok=True)
         return Path(tempfile.mkdtemp(dir=drafts))
 
-    def sweep(self) -> None:
+    def sweep(self, plan_keys: Collection[str] | None = None) -> None:
         shutil.rmtree(self.directory / "drafts", ignore_errors=True)
         records = self.records()
         if records.is_dir():
             for entry in records.iterdir():
                 if entry.name.startswith(".tmp-"):
                     shutil.rmtree(entry, ignore_errors=True)
+        if plan_keys is not None:
+            self._collect(plan_keys)
+
+    def _recorded_unit_keys(self) -> set[str] | None:
+        """Every unit key a published record's report names, or None when a report cannot be
+        read, as the file store reads records: the caller then collects nothing."""
+        records = self.records()
+        if not records.is_dir():
+            return set()
+        keys: set[str] = set()
+        for entry in sorted(records.iterdir()):
+            if entry.name.startswith(".tmp-"):
+                continue
+            try:
+                report = json.loads((entry / "report.json").read_text(encoding="utf-8"))
+                keys |= {node["node_key"] for node in report["nodes"] if "node_key" in node}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return None
+        return keys
+
+    def _collect(self, plan_keys: Collection[str]) -> None:
+        """Delete every published unit outside the keyed records' and the plan's keys."""
+        recorded = self._recorded_unit_keys()
+        if recorded is None:
+            return
+        live = recorded | set(plan_keys)
+        for key in [key for key in self.state.units if key not in live]:
+            del self.state.units[key]
+            shutil.rmtree(self.directory / "units" / key, ignore_errors=True)
 
     def find(self, key: str) -> FakeStoredUnit | None:
         stems = self.state.units.get(key)
@@ -568,11 +597,6 @@ class FakeSongStore:
             ):
                 return name
         return None
-
-    def keep_units(self, keys: Collection[str]) -> None:
-        for key in [key for key in self.state.units if key not in keys]:
-            del self.state.units[key]
-            shutil.rmtree(self.directory / "units" / key, ignore_errors=True)
 
     def remove_unit(self, key: str) -> None:
         self.state.units.pop(key, None)

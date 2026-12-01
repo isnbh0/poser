@@ -2,18 +2,29 @@
 
 import json
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 
 import pytest
 from contracts import check_render_store_contract
+from fakes import (
+    FakeInstrument,
+    FakeMeasurer,
+    FakeMixer,
+    FakeRecordWriter,
+    FakeSound,
+    FakeVisualizer,
+    NpyAudioFiles,
+    TempScratch,
+)
 from interpreter import start_python
 from links import LINK_KINDS, make_link
 
 from poser.adapters.filestore import (
     DEEPEST_DIRECTORY,
+    DRAFT_PREFIX,
     LOCK_NAME,
     RECORD_DRAFT_PREFIX,
     SONGS_LOCK_NAME,
@@ -21,16 +32,25 @@ from poser.adapters.filestore import (
     FileSongStore,
     FileUnitDraft,
 )
-from poser.adapters.filesystem import native
+from poser.adapters.filesystem import FileSystem, native
 from poser.cli.workspace import Workspace
+from poser.core.analysis import AnalysisTools, analyze_song
+from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, SongId, Suffix
 from poser.core.paths import PathLimit, PathUnit, is_link
-from poser.core.ports import SongBusyError, StemMeta
+from poser.core.planning import Unplanned, plan, resolve_all
+from poser.core.ports import Instrument, SongBusyError, StemMeta
+from poser.core.rendering import Rendered, TrackResult, render_song
+from poser.core.report import CompleteReport, Report
+from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
 
-WAV, PNG, YAML = Suffix(".wav"), Suffix(".png"), Suffix(".yaml")
+WAV, PNG, NPY, YAML = Suffix(".wav"), Suffix(".png"), Suffix(".npy"), Suffix(".yaml")
 KEY_A, KEY_B, KEY_C = "a" * 64, "b" * 64, "c" * 64
 RECORD_A, RECORD_B, RECORD_C = "d" * 64, "e" * 64, "f" * 64
+SONG_ID = SongId("songs/demo.yaml")
+BAR = (Note(beat=0, pitch=60, length=4, velocity=100),)
+LONG_BAR = (Note(beat=0, pitch=60, length=8, velocity=100),)
 
 
 class WriteInterruptedError(Exception):
@@ -414,13 +434,273 @@ def test_a_record_key_refuses_bytes_that_are_not_a_digest(tmp_path: Path) -> Non
         song.point_latest("nope")
 
 
-def test_keep_units_deletes_exactly_the_units_not_given(tmp_path: Path) -> None:
+def report_naming(*keys: str) -> str:
+    """A record report's JSON text naming `keys` as its nodes' unit keys."""
+    nodes = [
+        {"name": f"node-{index}", "status": "analyzed", "node_key": key}
+        for index, key in enumerate(keys)
+    ]
+    return json.dumps({"status": "complete", "nodes": nodes}) + "\n"
+
+
+class CountedSongStore(FileSongStore):
+    """A file song store that counts the cleanup walks a restat run must skip."""
+
+    def __init__(
+        self, renders_dir: Path, song_id: SongId, stem_suffix: Suffix, fs: FileSystem
+    ) -> None:
+        super().__init__(renders_dir, song_id, stem_suffix, fs)
+        self.cleared_latest = 0
+        self.pruned = 0
+
+    @override
+    def clear_latest(self) -> None:
+        self.cleared_latest += 1
+        super().clear_latest()
+
+    @override
+    def sweep(self, plan_keys: Collection[str] | None = None) -> None:
+        if plan_keys is not None:
+            self.pruned += 1
+        super().sweep(plan_keys)
+
+
+def counting_stores(monkeypatch: pytest.MonkeyPatch) -> Callable[[], tuple[int, int]]:
+    """Patch in song stores that count their cleanup walks, and return how to read the totals."""
+    made: list[CountedSongStore] = []
+
+    def make(renders_dir: Path, song_id: SongId, stem_suffix: Suffix, fs: FileSystem) -> object:
+        store = CountedSongStore(renders_dir, song_id, stem_suffix, fs)
+        made.append(store)
+        return store
+
+    monkeypatch.setattr("poser.adapters.filestore.FileSongStore", make)
+
+    def totals() -> tuple[int, int]:
+        return (
+            sum(store.cleared_latest for store in made),
+            sum(store.pruned for store in made),
+        )
+
+    return totals
+
+
+class SongRunner:
+    """Renders and analyzes one song id on the file store, on fakes."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.instrument = FakeInstrument(
+            "fake", {None: FakeSound(amplitude=0.5), "pad": FakeSound("a pad", "pad", 0.2)}
+        )
+        self.renders = FileRenderStore(tmp_path / "renders", NPY, native())
+        self.audio_files = NpyAudioFiles()
+        self.tools = AnalysisTools(FakeMixer(), FakeMeasurer(), FakeVisualizer())
+        self.song_dir = tmp_path / "renders" / "songs" / "demo.yaml"
+
+    @property
+    def instruments(self) -> dict[Identifier, Instrument]:
+        return {self.instrument.name: self.instrument}
+
+    def render(self, song: Song, *, force: bool = False) -> list[TrackResult]:
+        return render_song(
+            LoadedSong(song),
+            self.renders,
+            SONG_ID,
+            self.instruments,
+            self.audio_files,
+            scratch=TempScratch(),
+            force=force,
+        )
+
+    def analyze(self, song: Song) -> Report:
+        return analyze_song(
+            LoadedSong(song),
+            "demo",
+            self.renders,
+            SONG_ID,
+            self.instruments,
+            self.audio_files,
+            FakeRecordWriter(),
+            self.tools,
+        )
+
+    def key(self, song: Song, name: str) -> str:
+        """The key of the named node's unit in the song's plan."""
+        graph = LoadedSong(song).graph
+        unit, _ = plan(graph, resolve_all(graph, self.instruments, {})).place(name)
+        assert not isinstance(unit, Unplanned)
+        return unit.key
+
+    def object_names(self) -> set[str]:
+        return {path.name for path in (self.song_dir / "objects").iterdir()}
+
+
+def two_track_song(pitch: int = 60, bass_bar: tuple[Note, ...] | None = None) -> Song:
+    """A lead and a pad bass; `bass_bar` replaces the bass's notes, as a different length."""
+    bar = bass_bar if bass_bar is not None else (Note(beat=0, pitch=pitch, length=4, velocity=100),)
+    return Song(bpm=120, tracks=(Track("lead", "fake", BAR), Track("bass", "fake:pad", bar)))
+
+
+def one_track_song() -> Song:
+    return Song(bpm=120, tracks=(Track("lead", "fake", BAR),))
+
+
+def test_a_no_change_render_skips_the_cleanup_walks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restat: a run whose every planned unit the store holds whole publishes nothing and
+    cleans nothing — no `clear_latest`, no prune sweep, and no object touched."""
+    totals = counting_stores(monkeypatch)
+    runner = SongRunner(tmp_path)
+    song = two_track_song()
+
+    first = runner.render(song)
+    cleared, pruned = totals()
+    assert all(isinstance(result, Rendered) and not result.cached for result in first)
+    assert (cleared, pruned) == (1, 1)
+
+    objects = runner.song_dir / "objects"
+    mtimes = {path.name: path.stat().st_mtime_ns for path in objects.iterdir()}
+
+    second = runner.render(song)
+
+    assert all(isinstance(result, Rendered) and result.cached for result in second)
+    assert len(runner.instrument.renders) == 2
+    assert totals() == (cleared, pruned)
+    assert {path.name: path.stat().st_mtime_ns for path in objects.iterdir()} == mtimes
+
+
+def test_a_no_change_render_still_sweeps_stray_drafts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A publish-free run's sweep is the drafts check, and it still deletes drafts: a stray
+    `.tmp-` directory in `objects/` or `records/` never survives a run."""
+    totals = counting_stores(monkeypatch)
+    runner = SongRunner(tmp_path)
+    song = two_track_song()
+    runner.render(song)
+    (runner.song_dir / "objects" / ".tmp-junk").mkdir()
+    (runner.song_dir / "objects" / ".tmp-junk" / "0.npy").write_bytes(b"junk")
+    (runner.song_dir / "records" / ".tmp-junk").mkdir(parents=True)
+    (runner.song_dir / "records" / ".tmp-junk" / "report.json").write_text(
+        "junk", encoding="utf-8", newline="\n"
+    )
+    before = totals()
+
+    results = runner.render(song)
+
+    assert all(isinstance(result, Rendered) and result.cached for result in results)
+    assert not (runner.song_dir / "objects" / ".tmp-junk").exists()
+    assert not (runner.song_dir / "records" / ".tmp-junk").exists()
+    assert totals() == before
+
+
+def test_gc_keeps_every_stem_a_record_names_and_collects_the_rest(tmp_path: Path) -> None:
+    """The dangling-free proof: after GC, every unit key a keyed record names resolves, and
+    only the keys neither the records nor the plan name are gone."""
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
-    for key in (KEY_A, KEY_B, KEY_C):
-        publish(song, key, key.encode())
-    song.keep_units([KEY_B])
-    assert [song.find(key) is not None for key in (KEY_A, KEY_B, KEY_C)] == [False, True, False]
-    assert sorted(p.name for p in (tmp_path / "renders/songs/a.yaml/objects").iterdir()) == [KEY_B]
+    publish(song, KEY_A, b"kept")
+    publish(song, KEY_B, b"collected")
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text(report_naming(KEY_A), encoding="utf-8", newline="\n")
+
+    song.sweep()  # Drafts only: without plan keys, nothing published is collected.
+    assert song.find(KEY_B) is not None
+
+    song.sweep(set())
+
+    assert song.find(KEY_A) is not None
+    assert song.find(KEY_B) is None
+    song_dir = tmp_path / "renders" / "songs" / "a.yaml"
+    for path in sorted((song_dir / "records").iterdir()):
+        if not path.name.startswith(DRAFT_PREFIX) and (path / "report.json").is_file():
+            report = json.loads((path / "report.json").read_text(encoding="utf-8"))
+            for node in report["nodes"]:
+                assert (song_dir / "objects" / node["node_key"] / "meta.json").is_file()
+
+
+def test_a_record_whose_report_cannot_be_read_pins_every_object(tmp_path: Path) -> None:
+    """What an unreadable record names is unknowable, so a sweep with plan keys collects
+    nothing rather than risk deleting a stem a record names."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"kept")
+    publish(song, KEY_B, b"pinned by the broken record")
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text("not json", encoding="utf-8", newline="\n")
+
+    song.sweep(set())
+
+    assert song.find(KEY_A) is not None
+    assert song.find(KEY_B) is not None
+
+
+def test_gc_collects_a_removed_tracks_key_on_the_next_publishing_render(tmp_path: Path) -> None:
+    """GC liveness is the records together with the plan: the removed track's key, which no
+    record names and no plan holds, goes in the run that publishes. The bass is the song's
+    longest track, so removing it changes the remaining keys, and that run publishes."""
+    runner = SongRunner(tmp_path)
+    full = two_track_song(bass_bar=LONG_BAR)
+    runner.render(full)
+    removed_key = runner.key(full, "bass")
+
+    results = runner.render(one_track_song())
+
+    assert all(isinstance(result, Rendered) and not result.cached for result in results)
+    names = runner.object_names()
+    assert removed_key not in names
+    assert runner.key(one_track_song(), "lead") in names
+
+
+def test_analysis_after_an_edit_keeps_the_fresh_stems_and_publishes_the_record(
+    tmp_path: Path,
+) -> None:
+    """The edit→render→analyze loop: analysis's drafts-only sweep never deletes the fresh
+    stems, and the GC after the record publishes leaves everything the records name."""
+    runner = SongRunner(tmp_path)
+    runner.render(two_track_song())
+    second = two_track_song(pitch=62)
+    fresh = runner.key(second, "bass")
+    runner.render(second)
+    assert fresh in runner.object_names()
+
+    report = runner.analyze(second)
+
+    assert isinstance(report, CompleteReport), report
+    assert fresh in runner.object_names()
+    assert runner.renders.song(SONG_ID).record_path(report.record_key).is_dir()
+    named: set[str] = set()
+    for path in (runner.song_dir / "records").iterdir():
+        report_file = path / "report.json"
+        if report_file.is_file():
+            stored = json.loads(report_file.read_text(encoding="utf-8"))
+            named |= {node["node_key"] for node in stored["nodes"]}
+    assert named <= runner.object_names()
+
+
+def test_gc_is_scoped_to_its_song_and_never_touches_history(tmp_path: Path) -> None:
+    """Sweeping one song collects only its own objects, and the frozen `history/` records are
+    never consulted: a stem only a legacy record used is collected while the record keeps its
+    own mix audio — the named legacy gap."""
+    store = renders(tmp_path)
+    a = store.song(SongId("songs/a.yaml"))
+    b = store.song(SongId("songs/b.yaml"))
+    publish(a, KEY_A, b"a's stem")
+    publish(a, KEY_B, b"only a's history used this")
+    publish(b, KEY_B, b"b's stem")
+    history = tmp_path / "renders" / "songs" / "a.yaml" / "history" / "7"
+    history.mkdir(parents=True)
+    (history / "mix.wav").write_bytes(b"the mix audio a legacy record keeps inside itself")
+    with a.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text(report_naming(KEY_A), encoding="utf-8", newline="\n")
+    before = files_under(tmp_path / "renders" / "songs" / "b.yaml")
+
+    a.sweep(set())
+
+    assert a.find(KEY_A) is not None
+    assert a.find(KEY_B) is None  # The legacy record's stem may dangle; its audio is inside it.
+    assert b.find(KEY_B) is not None
+    assert files_under(tmp_path / "renders" / "songs" / "b.yaml") == before
+    assert (history / "mix.wav").is_file()
 
 
 def test_latest_follows_the_newest_complete_record(tmp_path: Path) -> None:
@@ -815,16 +1095,19 @@ def test_sibling_songs_keep_their_files(tmp_path: Path) -> None:
     for song in (a, b):
         with song.lock():
             publish(song, KEY_A, b"stem")
-            with song.write_record("song", YAML, record_key=RECORD_A, latest=True):
-                pass
+            with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+                record.path("report.json").write_text(
+                    report_naming("0" * 64), encoding="utf-8", newline="\n"
+                )
     before = files_under(tmp_path / "renders" / "songs" / "b.yaml")
     a.clear_latest()
-    a.keep_units([])
+    a.sweep(set())
     assert files_under(tmp_path / "renders" / "songs" / "b.yaml") == before
     assert b.find(KEY_A) is not None
     assert files_under(tmp_path / "renders" / "songs" / "a.yaml") == {
         ".lock",
         f"records/{RECORD_A}/song.yaml",
+        f"records/{RECORD_A}/report.json",
     }
 
 
@@ -832,7 +1115,7 @@ def test_finding_a_unit_creates_nothing(tmp_path: Path) -> None:
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
     assert song.find(KEY_A) is None
     song.sweep()
-    song.keep_units([])
+    song.sweep(set())
     song.clear_latest()
     assert not (tmp_path / "renders").exists()
 

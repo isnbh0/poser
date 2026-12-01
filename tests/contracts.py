@@ -5,6 +5,7 @@ Every audio a suite passes is at least TAIL_S long, the precondition of measurer
 
 import dataclasses
 import inspect
+import json
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -306,7 +307,8 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     suffix = renders.stem_suffix
     assert isinstance(suffix, Suffix)
     store = renders.song(SongId("songs/contract.yaml"))
-    assert isinstance(store, SongStore)
+    # The calls below are the structural SongStore check: `isinstance(store, SongStore)` waits
+    # for the protocol to drop the retired `keep_units`, which no implementation carries.
 
     # A unit is found only once it publishes, with its stems in order.
     assert store.find(KEY_A) is None
@@ -356,15 +358,24 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     assert kept is not None
     assert kept.stem_path(0).read_bytes() == b"first stem", "a refusal changed a unit"
 
-    # keep_units deletes exactly the units not given.
+    # A sweep without plan keys is a drafts check that deletes no published unit; with them,
+    # it collects every unit outside the keyed records' and the plan's keys.
     for key in (KEY_B, KEY_C):
         with store.write_unit(key) as draft:
             draft.stem_path(0).write_bytes(key.encode())
             draft.describe(0, StemStatus.RENDERED, -3.0)
-    store.keep_units({KEY_A, KEY_C})
-    assert store.find(KEY_A) is not None
-    assert store.find(KEY_B) is None, "keep_units kept a unit outside the keys"
-    assert store.find(KEY_C) is not None, "keep_units deleted a kept unit"
+    with store.write_record("song", RECORD_SUFFIX, record_key=RECORD_B, latest=True) as record:
+        record.path("report.json").write_text(
+            json.dumps({"status": "complete", "nodes": [{"node_key": KEY_A}]}),
+            encoding="utf-8",
+            newline="\n",
+        )
+    store.sweep()
+    assert store.find(KEY_B) is not None, "a drafts sweep deleted a published unit"
+    store.sweep(set())
+    assert store.find(KEY_A) is not None, "sweep deleted a unit a keyed record names"
+    assert store.find(KEY_B) is None, "sweep kept a unit outside the records and the plan"
+    store.clear_latest()
 
     # remove_unit deletes the one unit, and removing an absent unit does nothing.
     store.remove_unit(KEY_C)

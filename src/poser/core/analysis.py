@@ -165,7 +165,9 @@ def _analyze(
     spans = level_spans(graph)
     resolutions = resolve_all(graph, instruments, effects)
     planned = plan(graph, resolutions)
-    # Before the reuse check, so a crash's drafts never linger behind an early return.
+    # Before the reuse check, so a crash's drafts never linger behind an early return. Drafts
+    # only: analysis must not collect the stems a just-finished render published and has not
+    # recorded yet, so the fresh stems of the edit→render→analyze loop survive to be measured.
     store.sweep()
     song_text = record_writer.dump(loaded.source)
     song_sha256 = hashlib.sha256(song_text.encode("utf-8")).hexdigest()
@@ -307,6 +309,12 @@ def _analyze(
                 song_name, analysis_key, song_sha256, spans, tuple(incomplete)
             )
         record.path(REPORT_NAME).write_text(report_json(report), encoding="utf-8", newline="\n")
+    if complete:
+        # The record published and its stems are pinned by it, so liveness is now the keyed
+        # records' unit keys together with this plan's: collect the objects neither names. A
+        # reused record took the early return above, and an incomplete one published nothing;
+        # neither run changed the store, so neither collects.
+        store.sweep(planned.keys())
     return report
 
 

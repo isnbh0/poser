@@ -469,6 +469,13 @@ def test_unresolved_sound_drops_the_earlier_object(tmp_path: Path) -> None:
     assert bass.detail == "no sound named 'gone'"
     assert not setup.has_stem(BASS)
     assert not setup.has_stem(BASS)
+    # The orphan is unplanned and no record names it: the next run that publishes collects it.
+    orphan = setup.key(make_song(), BASS)
+    assert orphan in setup.store.state.units
+    setup.instrument = make_instrument(deep=FakeSound("a deep pad", "deep", 0.3))
+    setup.render(make_song(bass="fake:deep"))
+    assert orphan not in setup.store.state.units
+    assert setup.has_stem(BASS)
 
 
 @pytest.mark.parametrize("bad", ["wrong_length", "nan", "no_file"])
