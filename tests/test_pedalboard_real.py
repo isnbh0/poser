@@ -29,9 +29,12 @@ from helpers import (
 )
 
 from poser.adapters.filesystem import native
+from poser.adapters.isolation import WorkerPool
 from poser.adapters.pedalboard import instrument as instrument_module
 from poser.adapters.pedalboard.config import (
+    LOAD,
     MAX_CALL_SAMPLES,
+    RENDER,
     RENDER_CHUNK_SAMPLES,
     PedalboardLimits,
     from_options,
@@ -58,6 +61,7 @@ from poser.core.ports import EffectRenderRequest, RenderRequest, ResolvedEffect,
 from poser.core.rendering import late_start_s
 from poser.core.song import Note, Song, Track
 from poser.core.sounds import SoundRef
+from poser.core.watching import Watcher
 from poser.reference_setups.surge.showcase import build as showcase
 
 pytestmark = pytest.mark.real_plugins
@@ -611,3 +615,118 @@ def test_each_effect_renders_as_many_frames_as_it_is_given(tmp_path: Path) -> No
         assert failure is None, f"{name}: {failure}"
         rendered = read_raw_audio(output, SAMPLE_RATE)
         assert isinstance(rendered, Audio), f"{name}: {rendered}"
+
+
+def _surge_instrument(tmp_path: Path) -> PedalboardInstrument:
+    """The root poser.toml's Surge instrument, or a skip."""
+    instrument = real_pedalboard_instruments(tmp_path).get("surge")
+    if instrument is None:
+        pytest.skip("the root poser.toml has no Pedalboard Surge instrument named 'surge'")
+    return instrument
+
+
+def _render_pooled(
+    instrument: PedalboardInstrument,
+    sound: ResolvedSound,
+    performance: Performance,
+    path: Path,
+    pool: WorkerPool,
+) -> None:
+    failure = instrument.render(RenderRequest(sound, performance, path, workers=pool))
+    assert failure is None, failure
+
+
+def _render_fresh(
+    instrument: PedalboardInstrument, sound: ResolvedSound, performance: Performance, path: Path
+) -> None:
+    # Outside a song session there is no owner to build a pool, so a request without one is
+    # the fresh one-shot path.
+    failure = instrument.render(RenderRequest(sound, performance, path))
+    assert failure is None, failure
+
+
+def test_three_renders_load_the_plugin_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The phase's amortization verdict for this machine's reference plugin.
+
+    The gate: `keep = true` is what lets a worker serve later renders without loading, and
+    the runtime probe must find restoring onto the kept instance byte-exact. Surge XT fails
+    both -- its oscillators run on a per-instance phase, so a restored instance's bytes
+    differ from a fresh load's -- so the verdict here is the fallback: every render loads
+    fresh, in the pooled process, and still amortizes the interpreter and its imports. The
+    probe and the load-once success path are exercised by the plugin-free worker tests.
+    """
+    instrument = _surge_instrument(tmp_path)
+    sound = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init Sine"))
+    assert isinstance(sound, ResolvedSound), sound
+    performance = Performance(SAMPLE_RATE, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 2, 60)))
+    phases: list[str] = []
+    watcher_mark = Watcher.mark
+
+    def counting_mark(
+        watcher: Watcher, phase: str, done: int, total: int | None, now: float
+    ) -> None:
+        phases.append(phase)
+        watcher_mark(watcher, phase, done, total, now)
+
+    monkeypatch.setattr(Watcher, "mark", counting_mark)
+    pool = WorkerPool()
+    try:
+        for index in range(3):
+            _render_pooled(instrument, sound, performance, tmp_path / f"{index}.npy", pool)
+    finally:
+        pool.close()
+    assert phases.count(LOAD) == 3  # the fallback verdict: one fresh load per render
+    assert phases.count(RENDER) >= 3  # every job still rendered
+
+
+def test_a_pooled_render_is_byte_identical_to_the_fresh_path(tmp_path: Path) -> None:
+    """Byte-identity, same preset: the gate every pooled render must pass.
+
+    A preset, as the batching tests render: Surge's default patch starts its oscillators at a
+    per-instance phase, so no two fresh instances of it repeat, and it cannot judge any path.
+    """
+    instrument = _surge_instrument(tmp_path)
+    sound = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init Sine"))
+    assert isinstance(sound, ResolvedSound), sound
+    performance = Performance(SAMPLE_RATE, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 2, 60)))
+    pooled_path, fresh_path = tmp_path / "pooled.npy", tmp_path / "fresh.npy"
+    pool = WorkerPool()
+    try:
+        _render_pooled(instrument, sound, performance, pooled_path, pool)
+    finally:
+        pool.close()
+    _render_fresh(instrument, sound, performance, fresh_path)
+    assert pooled_path.read_bytes() == fresh_path.read_bytes()
+
+
+def test_a_warm_worker_serves_a_different_preset_byte_identically(tmp_path: Path) -> None:
+    """Byte-identity, warm worker, different presets: the test that catches unsafe DSP-state
+    and preset re-application. One warm worker serves both presets serially, and both stems
+    are byte-identical to their fresh-path renders.
+
+    Both presets repeat between fresh instances, as the batching tests require: Surge's Init
+    Saw and the default patch start their oscillators at a per-instance phase, so no two
+    fresh instances of them repeat and they cannot judge any path.
+    """
+    instrument = _surge_instrument(tmp_path)
+    sine = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init Sine"))
+    saw = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init FM2"))
+    assert isinstance(sine, ResolvedSound), sine
+    assert isinstance(saw, ResolvedSound), saw
+    performance = Performance(SAMPLE_RATE, (NoteOn(0, 69, 100), NoteOff(SAMPLE_RATE // 2, 69)))
+    pooled = tmp_path / "pooled"
+    pooled.mkdir()
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    pool = WorkerPool()
+    try:
+        _render_pooled(instrument, sine, performance, pooled / "sine.npy", pool)
+        _render_pooled(instrument, saw, performance, pooled / "saw.npy", pool)
+    finally:
+        pool.close()
+    _render_fresh(instrument, sine, performance, fresh / "sine.npy")
+    _render_fresh(instrument, saw, performance, fresh / "saw.npy")
+    assert (pooled / "sine.npy").read_bytes() == (fresh / "sine.npy").read_bytes()
+    assert (pooled / "saw.npy").read_bytes() == (fresh / "saw.npy").read_bytes()

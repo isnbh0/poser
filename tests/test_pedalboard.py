@@ -988,7 +988,9 @@ def test_the_jobs_refuse_a_plugin_that_is_not_an_instrument(
         "state": None,
         "performance": performance_to_data(PERFORMANCE),
     }
-    assert render_job(job | {"audio_path": str(tmp_path / "a.npy"), "settle_s": 0.0}, ignore) == {
+    assert render_job(
+        job | {"audio_path": str(tmp_path / "a.npy"), "settle_s": 0.0, "keep": False}, ignore
+    ) == {
         "status": "load_failed",
         "detail": "/Effect.vst3 is not an instrument",
     }
@@ -2105,6 +2107,7 @@ def fake_job(output: str, path: Path, state: bytes | None = None) -> dict[str, J
     }
     if output == "audio_path":
         job["settle_s"] = 0.0
+        job["keep"] = False
     return job
 
 

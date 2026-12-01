@@ -34,7 +34,7 @@ LOAD_SETTLE_S = (0.0, 1.0, 4.0)
 # The source of the sounds `save-sound` keeps, in `<sounds dir>/<instrument>/`.
 SAVED_SOURCE = "saved"
 DEFAULT_FORMATS = ("fxp", "saved")
-OPTION_KEYS = frozenset({"path", "plugin_name", "sources", "formats"})
+OPTION_KEYS = frozenset({"path", "plugin_name", "sources", "formats", "keep"})
 EFFECT_OPTION_KEYS = frozenset({"path", "builtin", "parameters"})
 
 
@@ -119,6 +119,10 @@ class PedalboardConfig:
     plugin_name: str | None
     sources: Mapping[Identifier, Path]  # Absolute; never SAVED_SOURCE; read-only.
     formats: tuple[str, ...]  # Non-empty; names in PRESET_FORMATS or import paths.
+    # Whether a pooled worker may keep this plugin loaded between renders. Off by default:
+    # many plugins carry per-instance history a state restore cannot reach, and kept-instance
+    # bytes then differ from the fresh path's. See the adapter guide for the vetting.
+    keep: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, Identifier):
@@ -151,6 +155,8 @@ class PedalboardConfig:
             raise ConfigError(f"{owner}: formats must name at least one preset format")
         if len(set(self.formats)) != len(self.formats):
             raise ConfigError(f"{owner}: formats has a duplicate in {list(self.formats)}")
+        if not isinstance(self.keep, bool):
+            raise ConfigError(f"{owner}: keep must be a boolean, got {self.keep!r}")
         _check_plugin_platform(owner, self.path)
 
 
@@ -194,6 +200,10 @@ def from_options(name: str, options: Mapping[str, JsonValue], base: Path) -> Ped
             raise ConfigError(f"{owner}: source {source!r} must be a non-empty path")
         sources[Identifier(source)] = base / text
 
+    raw_keep = options.get("keep", False)
+    if not isinstance(raw_keep, bool):
+        raise ConfigError(f"{owner}: keep must be a boolean, got {raw_keep!r}")
+
     raw_formats = options.get("formats", list(DEFAULT_FORMATS))
     if not isinstance(raw_formats, list) or not all(
         isinstance(fmt, str) and fmt for fmt in raw_formats
@@ -209,6 +219,7 @@ def from_options(name: str, options: Mapping[str, JsonValue], base: Path) -> Ped
         plugin_name=plugin_name if isinstance(plugin_name, str) else None,
         sources=sources,
         formats=formats,
+        keep=raw_keep,
     )
 
 

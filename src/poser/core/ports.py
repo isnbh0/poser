@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from poser.core.evidence import PitchTally
 from poser.core.graph import Graph, Wire
-from poser.core.jsonvalue import Json
+from poser.core.jsonvalue import Json, JsonValue
 from poser.core.names import Identifier, NodeName, SongId, Suffix
 from poser.core.piano_roll import PianoRoll
 from poser.core.reading import (
@@ -38,6 +38,7 @@ from poser.core.statuses import (
     SoundFailureStatus,
     StemStatus,
 )
+from poser.core.watching import Watch
 
 if TYPE_CHECKING:
     from poser.core.audio import Audio
@@ -212,7 +213,8 @@ class AdapterContext:
 
     A factory may keep `scratch` for the adapter's temporary directories; building the adapter
     still creates none. Commands build contexts through `poser.compose.adapter_context`, and a
-    `Composition` hands its factories the context with the workspace's `[render] patience`.
+    `Composition` hands its factories the context with the workspace's `[render] patience` and
+    `[render] pool`.
     """
 
     root: Path  # The directory holding poser.toml. Relative option paths resolve against it.
@@ -221,6 +223,9 @@ class AdapterContext:
     scratch: Scratch = field(compare=False, repr=False)  # A service, not part of the workspace.
     # Multiplies every time limit an adapter sets on its renders; above 1 on a slow machine.
     patience: float = 1.0
+    # Whether renders may serve through the run's pooled persistent workers; `[render] pool`.
+    # A factory that keeps persistent workers reads it once, at build.
+    pool: bool = True
 
     def __post_init__(self) -> None:
         for name in ("root", "sounds_dir", "renders_dir"):
@@ -237,6 +242,54 @@ class AdapterContext:
                 f"AdapterContext.patience must be a finite number above zero, got {patience!r}"
             )
         object.__setattr__(self, "patience", float(patience))
+        if not isinstance(self.pool, bool):
+            raise ValueError(f"AdapterContext.pool must be a boolean, got {self.pool!r}")
+
+
+@runtime_checkable
+class WorkerReport(Protocol):
+    """Reports a worker's progress: the phase it is in, and how much of that phase is done."""
+
+    def __call__(self, phase: str, done: int = 0, total: int | None = None) -> None: ...
+
+
+type WorkerTarget = Callable[[JsonValue, WorkerReport], JsonValue]
+"""A function a child process runs for one job: the job's data in, its JSON result out.
+
+The function must live at a module's top level, so a child can import it by name; it reports
+its progress through the report it is given, which the watching policy applies.
+"""
+
+
+@runtime_checkable
+class WorkerPool(Protocol):
+    """A run's persistent plugin workers, owned by the song session that renders.
+
+    A render submits its job through the pool instead of a fresh process, so interpreter
+    startup, imports, and a plugin's load are paid once per worker instead of once per job.
+    The pool serves one plugin-set key through workers whose count its width names, and a job
+    it cannot serve at once waits for one. It holds the fresh one-shot path's contract: the
+    job's watch bounds every wait, a worker that stops progressing is stopped, and a worker
+    that dies mid-job is replaced while its job re-runs once through the fresh path. The pool
+    is the song session's to close, and nothing it starts outlives the session. A None pool
+    renders through the fresh one-shot path, as does an adapter that keeps no persistent
+    workers, such as one whose engine already amortizes its own process.
+    """
+
+    def run(self, target: WorkerTarget, key: str, job: JsonValue, watch: Watch | None) -> JsonValue:
+        """Run one job on a worker serving `key`, and return its JSON result.
+
+        `target` is importable by a child process and `watch` is the job's watching policy,
+        exactly as the fresh path's `run_isolated` takes them; `key` names the plugin set the
+        job renders for, without the preset state, so one worker serves every preset of one
+        plugin.
+        """
+        ...
+
+    def close(self) -> None:
+        """Terminate every worker the pool started. Idempotent; the song session's exit calls
+        it."""
+        ...
 
 
 @runtime_checkable
@@ -323,6 +376,8 @@ class RenderRequest:
     performance: "Performance"
     audio_path: Path  # Where to write the result with write_raw_audio.
     attempt: int = 1  # Which render of this performance in one run, counting from 1.
+    # The run's pooled workers, passed per render call; None renders through the fresh path.
+    workers: WorkerPool | None = None
 
     def __post_init__(self) -> None:
         from poser.core.performance import Performance
@@ -332,6 +387,8 @@ class RenderRequest:
         _require("RenderRequest", "audio_path", self.audio_path, Path)
         if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 1:
             raise ValueError(f"RenderRequest.attempt must be a positive int, got {self.attempt!r}")
+        if self.workers is not None:
+            _require("RenderRequest", "workers", self.workers, WorkerPool)
 
 
 @dataclass(frozen=True)
@@ -451,6 +508,8 @@ class EffectRenderRequest:
     recipe: ResolvedEffect  # From this adapter's own `resolve`.
     audio_path: Path  # Where to write the result with write_raw_audio.
     control: "Audio | None" = None  # The control wire's stem; frames match `audio` or it is None.
+    # The run's pooled workers, passed per render call; None renders through the fresh path.
+    workers: WorkerPool | None = None
 
     def __post_init__(self) -> None:
         from poser.core.audio import Audio
@@ -465,6 +524,8 @@ class EffectRenderRequest:
                     f"EffectRenderRequest.control must hold the audio's {self.audio.frames} "
                     f"frames, got {self.control.frames}"
                 )
+        if self.workers is not None:
+            _require("EffectRenderRequest", "workers", self.workers, WorkerPool)
 
 
 @runtime_checkable
@@ -581,6 +642,8 @@ class GroupRenderRequest:
     members: tuple[EffectMember | DelayMember, ...]
     wires: tuple[Wire, ...]  # Wires whose ends are both members; nothing else.
     outputs: tuple[tuple[NodeName, Path], ...]  # One output path per member.
+    # The run's pooled workers, passed per render call; None renders through the fresh path.
+    workers: WorkerPool | None = None
 
     def __post_init__(self) -> None:
         if not (is_int(self.frames) and self.frames >= 1):
@@ -629,6 +692,8 @@ class GroupRenderRequest:
         if {name for name, _ in outputs} != set(names):
             raise ValueError("GroupRenderRequest.outputs must hold exactly one path per member")
         object.__setattr__(self, "outputs", outputs)
+        if self.workers is not None:
+            _require("GroupRenderRequest", "workers", self.workers, WorkerPool)
 
 
 @runtime_checkable

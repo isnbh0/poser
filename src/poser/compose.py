@@ -225,6 +225,8 @@ class WorkspaceConfig:
     vocabulary_preset: str | None = None
     # `[render] patience`: multiplies every time limit an adapter sets on its renders.
     patience: float = 1.0
+    # `[render] pool`: whether renders may serve through the run's pooled workers.
+    pool: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adapters", MappingProxyType(dict(self.adapters)))
@@ -382,14 +384,16 @@ def _guidance(path: Path, value: object) -> GuidanceConfig:
     return GuidanceConfig(advice)
 
 
-def _patience(path: Path, value: object) -> float:
-    """Read the optional `[render]` table, whose one key is `patience`."""
+def _render_options(path: Path, value: object) -> tuple[float, bool]:
+    """Read the optional `[render]` table: `patience`, and whether pooling is on."""
     table = _table(value)
     if table is None:
         raise ConfigError(f"{path}: render: must be a table holding render.patience")
     for key in table:
-        if key != "patience":
-            raise ConfigError(f"{path}: render.{key}: unknown key; use render.patience")
+        if key not in ("patience", "pool"):
+            raise ConfigError(
+                f"{path}: render.{key}: unknown key; use render.patience and render.pool"
+            )
     patience = table.get("patience", 1.0)
     if (
         isinstance(patience, bool)
@@ -400,7 +404,10 @@ def _patience(path: Path, value: object) -> float:
         raise ConfigError(
             f"{path}: render.patience: must be a finite number above zero, got {patience!r}"
         )
-    return float(patience)
+    pool = table.get("pool", True)
+    if not isinstance(pool, bool):
+        raise ConfigError(f"{path}: render.pool: must be a boolean, got {pool!r}")
+    return float(patience), pool
 
 
 def read_config(path: Path) -> WorkspaceConfig:
@@ -432,6 +439,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
     instruments = _instruments(path, data["instruments"])
     effects = _effects(path, data.get("effects", {}))
     adapters, presets = _adapters(path, data.get("adapters", {}))
+    patience, pool = _render_options(path, data.get("render", {}))
     return WorkspaceConfig(
         path,
         instruments,
@@ -440,7 +448,8 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         _guidance(path, data.get("guidance", {})),
         preset=presets[FRAMEWORKS],
         vocabulary_preset=presets[VOCABULARIES],
-        patience=_patience(path, data.get("render", {})),
+        patience=patience,
+        pool=pool,
     )
 
 
@@ -450,13 +459,13 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
 class Composition:
     """A workspace's adapters, each built on first use and kept.
 
-    Every factory receives the given context with its `patience` replaced by the config's, so a
-    command that builds its own context still honours `[render] patience`.
+    Every factory receives the given context with its `patience` and `pool` replaced by the
+    config's, so a command that builds its own context still honours `[render]`.
     """
 
     def __init__(self, config: WorkspaceConfig, context: AdapterContext) -> None:
         self._config = config
-        self._context = replace(context, patience=config.patience)
+        self._context = replace(context, patience=config.patience, pool=config.pool)
         self._built: dict[str, object] = {}
 
     @property

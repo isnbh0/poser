@@ -22,6 +22,7 @@ from poser.adapters.isolation import (
     check_platform,
     run_isolated,
 )
+from poser.adapters.isolation import WorkerPool as PooledWorkers
 from poser.adapters.loading import load_object
 from poser.adapters.pedalboard.config import (
     LOAD,
@@ -86,7 +87,9 @@ from poser.core.ports import (
     Scratch,
     SoundFailure,
     SoundListing,
+    WorkerPool,
 )
+from poser.core.session import offer_workers
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
 from poser.core.watching import START, timed_out_detail
@@ -190,6 +193,8 @@ class PedalboardInstrument:
         fs: FileSystem,
         limits: PedalboardLimits,
         patience: float,
+        *,
+        pooling: bool = True,
     ) -> None:
         if not formats:
             raise ValueError(f"instrument {config.name!r} needs at least one preset format")
@@ -202,6 +207,7 @@ class PedalboardInstrument:
         self._fs = fs
         self._limits = limits
         self._patience = patience
+        self._pooling = pooling
         self._lock = threading.Lock()
         self._configured: SourceScan | None = None
         self._saved: SourceScan | None = None
@@ -287,6 +293,8 @@ class PedalboardInstrument:
             except PresetError as error:
                 return SoundFailure(SoundFailureStatus.LOAD_FAILED, f"{kind} {ref}: {error}")
         text = encode_state(state) if state else None
+        # `keep` is in the identity: a plugin that keeps and one that loads fresh per render
+        # are different render inputs, so flipping it re-keys the stems.
         identity = digest(
             {
                 "path": str(self._config.path),
@@ -294,6 +302,7 @@ class PedalboardInstrument:
                 "plugin_version": self._version(),
                 "pedalboard": metadata.version("pedalboard"),
                 "state": text,
+                "keep": self._config.keep,
             }
         )
         return ResolvedSound(ref, identity, Json.of({"state": text}))
@@ -303,7 +312,31 @@ class PedalboardInstrument:
             "path": str(self._config.path),
             "plugin_name": self._config.plugin_name,
             "state": state,
+            "keep": self._config.keep,
         }
+
+    def _pool_key(self) -> str:
+        """The identity the plugin's worker serves: path, plugin name, and version, without the
+        preset state. One worker serves every preset of the plugin; the preset is part of a
+        sound's identity, not a worker's, and each job re-applies its own preset on the kept
+        plugin. The adapter version is in every stem key already and changes no worker's
+        behavior, so it is not here."""
+        version = self._version()
+        return "\x00".join((str(self._config.path), self._config.plugin_name or "", version or ""))
+
+    def _workers(self, request: RenderRequest) -> WorkerPool | None:
+        """The run's worker pool this render serves through, or None for the fresh path.
+
+        The request's own pool wins, so the render use case can pass the session's registry
+        per call. Otherwise the run's session is offered a pool this adapter builds: outside a
+        session there is no owner to close it, so the offer is None and the render is fresh.
+        `[render] pool = false` keeps every render of this instrument on the fresh path.
+        """
+        if not self._pooling:
+            return None
+        if request.workers is not None:
+            return request.workers
+        return offer_workers(PooledWorkers)
 
     def render(self, request: RenderRequest) -> RenderFailure | None:
         job = self._job(payload_state(request.sound.payload))
@@ -312,8 +345,12 @@ class PedalboardInstrument:
         job["settle_s"] = LOAD_SETTLE_S[min(request.attempt, len(LOAD_SETTLE_S)) - 1]
         audio_s = request.performance.samples / SAMPLE_RATE
         watch = job_watch(self._limits, "instrument", audio_s, 1).scaled(self._patience)
+        workers = self._workers(request)
         try:
-            result = run_isolated(render_job, job, watch)
+            if workers is None or watch is None:
+                result = run_isolated(render_job, job, watch)
+            else:
+                result = workers.run(render_job, self._pool_key(), job, watch)
         except WorkerTimedOutError as error:
             return _timed_out(error, self._patience)
         except WorkerCrashedError as error:
@@ -402,12 +439,19 @@ class PedalboardEffect:
     """
 
     def __init__(
-        self, config: EffectConfig, scratch: Scratch, limits: PedalboardLimits, patience: float
+        self,
+        config: EffectConfig,
+        scratch: Scratch,
+        limits: PedalboardLimits,
+        patience: float,
+        *,
+        pooling: bool = True,
     ) -> None:
         self._config = config
         self._scratch = scratch
         self._limits = limits
         self._patience = patience
+        self._pooling = pooling
         self._plugin_version: tuple[str | None] | None = None
 
     @property
@@ -452,6 +496,27 @@ class PedalboardEffect:
         )
         return ResolvedEffect(recipe, identity, payload)
 
+    def _workers(self) -> WorkerPool | None:
+        """The run's worker pool this render serves through, or None for the fresh path.
+
+        Effects keep no plugin between jobs -- a recipe's parameters are load-time, and a
+        plugin's DSP carries between calls -- so a pooled effect worker amortizes the
+        interpreter and its imports, not the plugin's load. `[render] pool = false` keeps
+        every render of this effect on the fresh path.
+        """
+        if not self._pooling:
+            return None
+        return offer_workers(PooledWorkers)
+
+    def _pool_key(self) -> str:
+        """The identity the effect's worker serves: the recipe's own, which covers its plugin,
+        version, and parameters, and no per-job input."""
+        resolved = self.resolve(self._config.name)
+        if not isinstance(resolved, ResolvedEffect):
+            # A configured recipe never fails to resolve; anything else is a poser bug.
+            raise RuntimeError(f"the configured recipe failed to resolve: {resolved.detail}")  # noqa: TRY004
+        return resolved.identity
+
     def render(self, request: EffectRenderRequest) -> RenderFailure | None:
         fields = json_object(request.recipe.payload.value())
         if fields is None or set(fields) != {"path", "builtin", "parameters"}:
@@ -476,6 +541,7 @@ class PedalboardEffect:
         }
         audio_s = request.audio.frames / SAMPLE_RATE
         watch = job_watch(self._limits, "effect", audio_s, 1).scaled(self._patience)
+        workers = self._workers()
         try:
             # The input crosses as a file, so plugin-sized audio never crosses as JSON.
             with self._scratch.directory() as directory:
@@ -486,7 +552,10 @@ class PedalboardEffect:
                     control_path = Path(directory) / "control.npy"
                     write_raw_audio(control_path, request.control.samples)
                     job["control_path"] = str(control_path)
-                result = run_isolated(render_effect, job, watch)
+                if workers is None or watch is None:
+                    result = run_isolated(render_effect, job, watch)
+                else:
+                    result = workers.run(render_effect, self._pool_key(), job, watch)
         except WorkerTimedOutError as error:
             return _timed_out(error, self._patience)
         except WorkerCrashedError as error:
@@ -545,8 +614,10 @@ class PedalboardEffect:
         # The worker reports one load per member, whether or not the member loads a plugin.
         audio_s = request.frames / SAMPLE_RATE
         watch = job_watch(self._limits, "group", audio_s, len(members)).scaled(self._patience)
+        workers = self._workers()
         try:
-            # Every member's input crosses as a file, so plugin-sized audio never crosses as JSON.
+            # Every member's input crosses as a file, so plugin-sized audio never crosses as
+            # JSON. One pooled worker serves every group's job, loading its recipes per job.
             with self._scratch.directory() as directory:
                 for index, member in enumerate(request.members):
                     input_path = Path(directory) / f"{member.name}.input.npy"
@@ -558,7 +629,10 @@ class PedalboardEffect:
                         control_path = Path(directory) / f"{member.name}.control.npy"
                         write_raw_audio(control_path, member.control.samples)
                         slot["control_path"] = str(control_path)
-                result = run_isolated(render_group_job, job, watch)
+                if workers is None or watch is None:
+                    result = run_isolated(render_group_job, job, watch)
+                else:
+                    result = workers.run(render_group_job, "cycle-group", job, watch)
         except WorkerTimedOutError as error:
             return _timed_out(error, self._patience)
         except WorkerCrashedError as error:
@@ -611,7 +685,13 @@ def create(
             raise ConfigError(f"{owner}: two preset formats read {fmt.suffix!r} files")
         formats[fmt.suffix] = fmt
     return PedalboardInstrument(
-        config, context.sounds_dir, formats, fs, PedalboardLimits(), context.patience
+        config,
+        context.sounds_dir,
+        formats,
+        fs,
+        PedalboardLimits(),
+        context.patience,
+        pooling=context.pool,
     )
 
 
@@ -624,4 +704,6 @@ def create_effect(
     """
     check_platform()
     config = effect_from_options(name, options, context.root)
-    return PedalboardEffect(config, context.scratch, PedalboardLimits(), context.patience)
+    return PedalboardEffect(
+        config, context.scratch, PedalboardLimits(), context.patience, pooling=context.pool
+    )

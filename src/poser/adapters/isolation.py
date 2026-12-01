@@ -10,16 +10,28 @@ A worker is timed out when it stops making progress, or runs past a loose cap
 (`poser.core.watching`). The target reports progress through the `report` it is given, after each
 unit of its own work; every call appends one line to a progress file that the parent reads while
 it waits. No side thread reports, because one would keep reporting while the work is stuck.
+
+A one-shot worker is the reference: one process per job, spawned fresh and thrown away. A
+`WorkerPool` keeps serve-mode workers alive between jobs of one run, so interpreter startup,
+imports, and a plugin's load are paid once per worker instead of once per job; its workers
+speak the same per-job protocol (job, result, and progress files, watched by the same policy)
+and are replaced through the fresh path when they die. The pool is a session's, closed by the
+session that owns it, and every worker spawns on the thread that builds its pool.
 """
 
 import contextlib
 import importlib
+import io
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
+import threading
 import time
+import traceback
+from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol, TypeGuard
@@ -39,6 +51,27 @@ CHILD_CODE = (
 CREATE_SUSPENDED = 0x00000004
 WAIT_SLICE_S = 0.1
 PROGRESS_KEYS = {"phase", "done", "total"}
+
+# Marks the serve mode of `CHILD_CODE`, whose child reads job specs on stdin instead of taking
+# one job from its argv, and stays alive between them.
+SERVE_FLAG = "--serve"
+# One serve job spec: the three files the job uses, exactly as a one-shot worker's argv names
+# them.
+SERVE_KEYS = {"job_path", "result_path", "progress_path"}
+
+
+class WorkerLifetime(Protocol):
+    """What holds a serve worker's processes for its whole life: a Windows Job Object
+    (`isolation_windows.WorkerJob`), typed here so the pool's parent-side code names no
+    Windows module. A worker on macOS or Linux has none; its group is killed directly."""
+
+    def kill(self) -> None:
+        """Terminate every process the lifetime holds."""
+        ...
+
+    def close(self) -> None:
+        """Release the lifetime, killing whatever it still holds."""
+        ...
 
 
 class Report(Protocol):
@@ -103,6 +136,13 @@ class WorkerCrashedError(Exception):
     """The worker exited nonzero, reported malformed progress, or wrote no readable result."""
 
 
+class _WorkerDiedError(WorkerCrashedError):
+    """A pooled worker ended, or its marker stream or result broke, before the job's result
+    appeared. Its pool replaces it and gives the job one run through the fresh path; it never
+    escapes the pool's `run`.
+    """
+
+
 def run_isolated(target: Target, job: JsonValue, watch: Watch | None) -> JsonValue:
     """Call `target(job, report)` in a child process and return its JSON result.
 
@@ -153,14 +193,7 @@ def run_isolated(target: Target, job: JsonValue, watch: Watch | None) -> JsonVal
     worker poser runs from a longer directory starts in the directory that holds its job and
     result files.
     """
-    module = getattr(target, "__module__", None)
-    qualname = getattr(target, "__qualname__", None)
-    if not (isinstance(module, str) and isinstance(qualname, str)):
-        raise ValueError(f"a child process cannot import {target!r}")  # noqa: TRY004
-    if module == "__main__":
-        raise ValueError(f"a child process cannot import {qualname} from __main__")
-    if "." in qualname or "<" in qualname:
-        raise ValueError(f"a child process cannot import {module}.{qualname}")
+    module, qualname = _target_address(target)
 
     # A helper the worker left running may still hold stderr.txt, so cleanup makes one attempt
     # instead of waiting for it; a held directory is left and reported.
@@ -203,6 +236,20 @@ def run_isolated(target: Target, job: JsonValue, watch: Watch | None) -> JsonVal
         if not is_json_value(result):
             raise WorkerCrashedError("worker wrote no readable result")
         return result
+
+
+def _target_address(target: Target) -> tuple[str, str]:
+    """Return the module and qualified name a child imports `target` by, raising ValueError for
+    a target a child cannot import."""
+    module = getattr(target, "__module__", None)
+    qualname = getattr(target, "__qualname__", None)
+    if not (isinstance(module, str) and isinstance(qualname, str)):
+        raise ValueError(f"a child process cannot import {target!r}")  # noqa: TRY004
+    if module == "__main__":
+        raise ValueError(f"a child process cannot import {qualname} from __main__")
+    if "." in qualname or "<" in qualname:
+        raise ValueError(f"a child process cannot import {module}.{qualname}")
+    return module, qualname
 
 
 def _malformed(what: str) -> WorkerCrashedError:
@@ -386,6 +433,447 @@ def _end_worker(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
+def _one_worker(_key: str) -> int:
+    """The width of every plugin-set key in this phase: one warm worker per key, serving its
+    jobs one at a time, exactly as the spawn path does."""
+    return 1
+
+
+class PooledWorker:
+    """One serve-mode worker: its child process, its marker reader, and its files.
+
+    Spawned warm, before any job: the child imports poser, the target's module, and whatever
+    the target loads once, and keeps the target's state between jobs, as the pedalboard
+    worker keeps one plugin per identity there. A job crosses as its three files and one JSON
+    line on the child's stdin, the same fields a one-shot worker's argv names, and its result
+    and progress land in files of their own, watched by the same policy. The child's markers
+    come back on a pipe of their own, kept apart from the plugin's stdout, which the child
+    joins to its stderr, so what a plugin prints cannot corrupt a marker.
+
+    One job runs at a time: its set lends the worker to one caller, whose `run` reads the
+    marker before it returns. Spawning and killing happen on the thread that built the
+    worker's set, never on a job's thread.
+    """
+
+    def __init__(self, target: Target) -> None:
+        self._killed = False
+        self._owner: _WorkerSet | None = None  # The set that lends this worker; set at spawn.
+        self._module, self._qualname = _target_address(target)
+        self._files = FileScratch(native(), patient=False).directory()
+        directory = self._files.__enter__()
+        self._stderr_path = directory / "stderr.txt"
+        self._lifeline: int | None = None
+        self._job: WorkerLifetime | None = None
+        try:
+            self._stderr = self._stderr_path.open("wb")
+            self._process = self._spawn(directory)
+        except BaseException:
+            self._teardown()
+            raise
+        assert self._process.stdout is not None  # noqa: S101 - stdout is a pipe by construction.
+        self._markers: queue.Queue[str | None] = queue.Queue()
+        self._reader = threading.Thread(
+            target=self._read_markers, name=f"poser-worker-{self._process.pid}", daemon=True
+        )
+        self._reader.start()
+
+    def _spawn(self, directory: Path) -> subprocess.Popen[bytes]:
+        """Start the serve child, leaving nothing held if it cannot be started."""
+        if sys.platform == "win32":
+            return self._spawn_in_job(directory)
+        return self._spawn_in_group(directory)
+
+    def _spawn_in_group(self, directory: Path) -> subprocess.Popen[bytes]:
+        """Start the worker as the leader of a new session, passing it the lifeline's read
+        end, whose watcher kills the group if poser ends."""
+        assert sys.platform != "win32"  # noqa: S101 - narrows the platform for type checkers.
+        read_fd, write_fd = os.pipe()
+        try:
+            try:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-P",
+                        "-c",
+                        CHILD_CODE,
+                        SERVE_FLAG,
+                        self._module,
+                        self._qualname,
+                        str(read_fd),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=self._stderr,
+                    cwd=child_cwd(directory),
+                    start_new_session=True,
+                    pass_fds=(read_fd,),
+                )
+            except BaseException:
+                os.close(write_fd)
+                raise
+        finally:
+            os.close(read_fd)
+        self._lifeline = write_fd
+        return process
+
+    def _spawn_in_job(self, directory: Path) -> subprocess.Popen[bytes]:
+        """Start the worker suspended, assign it to a Job Object before it runs, and hold the
+        job for the worker's whole life, so its processes end when the pool closes or poser
+        ends. Helpers a plugin leaves running do not outlive the worker, as a serve worker has
+        no clean exit to release them on."""
+        assert sys.platform == "win32"  # noqa: S101 - narrows the platform for type checkers.
+        from poser.adapters.isolation_windows import WorkerJob
+
+        job = WorkerJob()
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-P",
+                    "-c",
+                    CHILD_CODE,
+                    SERVE_FLAG,
+                    self._module,
+                    self._qualname,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr,
+                cwd=child_cwd(directory),
+                creationflags=CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            job.start(process.pid)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                process.kill()
+                process.wait()
+            job.close()
+            raise
+        self._job = job
+        return process
+
+    def _teardown(self) -> None:
+        """Release what a worker whose spawn failed halfway holds. Whatever of the job and the
+        lifeline exists is killed and closed; the rest was never opened."""
+        self._killed = True
+        if self._job is not None:
+            with contextlib.suppress(OSError):
+                self._job.kill()
+            self._job.close()
+        if self._lifeline is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._lifeline)
+        stderr = getattr(self, "_stderr", None)
+        if stderr is not None:
+            with contextlib.suppress(OSError):
+                stderr.close()
+        self._files.__exit__(None, None, None)
+
+    def _read_markers(self) -> None:
+        """Read the child's marker lines until its pipe closes, which is the child ending, and
+        put each on the queue, then the None that ends every wait."""
+        try:
+            stdout = self._process.stdout
+            assert stdout is not None  # noqa: S101
+            text = io.TextIOWrapper(stdout, encoding="utf-8", errors="replace")
+            try:
+                for line in text:
+                    marker = line.strip()
+                    if marker:
+                        self._markers.put(marker)
+            finally:
+                with contextlib.suppress(OSError):
+                    text.close()
+        except OSError:
+            pass
+        finally:
+            self._markers.put(None)
+
+    def run(self, job: JsonValue, watch: Watch | None) -> JsonValue:
+        """Serve one job and return its result, or raise for a job the target failed.
+
+        Raises WorkerTimedOutError when the job passes its watch, killing this worker, and
+        WorkerCrashedError when the target raised, wording the failure from the worker's last
+        stderr line, as the fresh path words a nonzero exit. Every other failure -- the child
+        ending before the marker, a marker that is not `done` or `error`, progress the watch
+        refuses, a result that cannot be read -- raises `_WorkerDiedError`, because a worker
+        whose stream or result broke cannot be trusted with another job.
+        """
+        with FileScratch(native(), patient=False).directory() as directory:
+            job_path = Path(directory) / "job.json"
+            result_path = Path(directory) / "result.json"
+            progress_path = Path(directory) / "progress.jsonl"
+            job_path.write_text(json.dumps(job, allow_nan=False), encoding="utf-8", newline="\n")
+            progress_path.write_bytes(b"")
+            spec = json.dumps(
+                {
+                    "job_path": str(job_path),
+                    "result_path": str(result_path),
+                    "progress_path": str(progress_path),
+                },
+                allow_nan=False,
+            )
+            stdin = self._process.stdin
+            assert stdin is not None  # noqa: S101 - stdin is a pipe by construction.
+            stdin.write(spec.encode("utf-8") + b"\n")
+            stdin.flush()
+            progress = None if watch is None else _Progress(progress_path, watch)
+            try:
+                marker = self._await_marker(progress)
+            except WorkerTimedOutError:
+                # The watch stopped this worker, as the fresh path stops one that passes its
+                # watch; its set replaces it.
+                self.kill()
+                raise
+            except WorkerCrashedError as error:
+                raise _WorkerDiedError(str(error)) from error
+            if marker == "error":
+                raise WorkerCrashedError(self._crash_message("worker job failed"))
+            result: object = self._read_result(result_path)
+        return result
+
+    def _await_marker(self, progress: _Progress | None) -> str:
+        """Wait for the job's marker, observing its progress, and return its word.
+
+        Raises WorkerTimedOutError when the job passes its watch, and `_WorkerDiedError` when
+        the worker ends or its stream breaks before the marker, or reports one that is not
+        `done` or `error`.
+        """
+        while True:
+            try:
+                marker = self._markers.get(timeout=WAIT_SLICE_S)
+            except queue.Empty:
+                if progress is not None:
+                    progress.observe()
+                continue
+            if marker is None:
+                raise _WorkerDiedError(self._crash_message())
+            if marker not in ("done", "error"):
+                raise _WorkerDiedError(f"worker reported a malformed marker: {marker!r}")
+            if progress is not None:
+                progress.finish()
+            return marker
+
+    def _read_result(self, result_path: Path) -> JsonValue:
+        try:
+            result: object = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise _WorkerDiedError("worker wrote no readable result") from error
+        if not is_json_value(result):
+            raise _WorkerDiedError("worker wrote no readable result")
+        return result
+
+    def _crash_message(self, lead: str | None = None) -> str:
+        """Word a failure from the worker's exit and the last stderr line it wrote, as the
+        fresh path words a nonzero exit."""
+        code = self._process.poll()
+        try:
+            stderr = self._stderr_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            stderr = ""
+        lines = stderr.strip().splitlines()
+        tail = lines[-1] if lines else "no error output"
+        if lead is not None:
+            return f"{lead}: {tail}"
+        return f"exit code {code}: {tail}"
+
+    def kill(self) -> None:
+        """Kill the worker, its watcher, and the descendants in its group, and release its
+        files. Idempotent."""
+        if self._killed:
+            return
+        self._killed = True
+        stdin = getattr(self._process, "stdin", None)
+        if stdin is not None:
+            with contextlib.suppress(OSError):
+                stdin.close()
+        if sys.platform == "win32":
+            if self._job is not None:
+                with contextlib.suppress(OSError):
+                    self._job.kill()
+            with contextlib.suppress(OSError):
+                self._process.kill()
+                self._process.wait()
+            if self._job is not None:
+                self._job.close()
+        else:
+            _end_worker(self._process)
+            if self._lifeline is not None:
+                with contextlib.suppress(OSError):
+                    os.close(self._lifeline)
+        for stream in (self._process.stdout, self._process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        with contextlib.suppress(OSError):
+            self._stderr.close()
+        self._files.__exit__(None, None, None)
+
+
+class _WorkerSet:
+    """One target and plugin-set key's workers: pre-warmed to the key's width at creation,
+    lent one at a time, and replaced through a crash or a timeout.
+
+    Every worker spawns here, in the constructor, on the thread that builds the set -- the
+    session's main thread -- so no watcher is ever forked from a job's thread. A later phase
+    submits jobs from concurrent threads; it must keep spawning here, and only acquire and
+    release from its own.
+    """
+
+    def __init__(self, target: Target, key: str, width: int) -> None:
+        self._target = target
+        self._key = key
+        module, qualname = _target_address(target)
+        self._serves = f"{module}.{qualname}"
+        self._changed = threading.Condition()
+        self._idle: deque[PooledWorker] = deque()
+        self._live: set[PooledWorker] = set()
+        for _ in range(width):
+            self._prewarm()
+
+    def _prewarm(self) -> PooledWorker:
+        worker = PooledWorker(self._target)
+        worker._owner = self
+        with self._changed:
+            self._live.add(worker)
+            self._idle.append(worker)
+            self._changed.notify()
+        return worker
+
+    def acquire(self) -> PooledWorker:
+        """Take a warm idle worker, waiting for one while every worker of the key is busy."""
+        with self._changed:
+            while not self._idle:
+                self._changed.wait()
+            return self._idle.popleft()
+
+    def release(self, worker: PooledWorker) -> None:
+        """Return a lent worker, for the next job of the key."""
+        with self._changed:
+            self._idle.append(worker)
+            self._changed.notify()
+
+    def retire(self, worker: PooledWorker) -> None:
+        """Kill a worker that failed a job, and pre-warm its replacement."""
+        worker.kill()
+        with self._changed:
+            self._live.discard(worker)
+        # Spawned here, on this phase's calling thread, as every spawn of the set is.
+        self._prewarm()
+
+    def close(self) -> None:
+        """Kill every live worker, whether lent or idle."""
+        with self._changed:
+            live = list(self._live)
+            self._live.clear()
+            self._idle.clear()
+        for worker in live:
+            worker.kill()
+
+
+class WorkerPool:
+    """A run's pool of serve-mode workers, keyed by plugin-set key.
+
+    An adapter builds the pool inside a song session, and the session's exit closes it: no
+    worker outlives the run that owns it. Its width for a key is the run's `[render]
+    concurrency`, one worker per key in this phase; the width names how many workers a key
+    keeps warm, and amortization is per worker. Every worker of a key spawns at that key's
+    first `acquire`, on the calling thread, before any job of the key runs -- the session's
+    renders run on the main thread, so that is where sets are built, and a later phase that
+    submits jobs from worker threads must establish each key on the main thread first and
+    only acquire and release from its own. A worker lost to a crash or a timeout is replaced
+    on the thread that saw the loss. Job submission may come from any thread; a job that
+    cannot be served at once waits for a worker of its key. One key names one plugin set and
+    one target, whose workers are spawned bound to it; a second target under the same key is
+    refused as the bug it is.
+    """
+
+    def __init__(self, width: Callable[[str], int] | None = None) -> None:
+        self._width_for = width if width is not None else _one_worker
+        self._pools: dict[str, _WorkerSet] = {}
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def acquire(self, target: Target, key: str) -> PooledWorker:
+        """Return a worker serving `key`, pre-warming its set on the calling thread.
+
+        The first acquire of a key builds the target's whole warm set before it returns, so
+        no job waits for a spawn and no spawn happens inside a job. Raises ValueError for a
+        target a child cannot import, for a key another target already serves -- one key is
+        one plugin set and one target -- and WorkerCrashedError after `close`.
+        """
+        module, qualname = _target_address(target)
+        set_key = f"{module}.{qualname}"
+        with self._lock:
+            if self._closed:
+                raise WorkerCrashedError("the worker pool is closed")
+            found = self._pools.get(key)
+            if found is None:
+                found = _WorkerSet(target, key, self._width(key))
+                self._pools[key] = found
+            elif found._serves != set_key:
+                raise ValueError(
+                    f"the key {key!r} is served by {found._serves}, not {set_key}; a pool key "
+                    "names one plugin set and one target"
+                )
+        return found.acquire()
+
+    def release(self, worker: PooledWorker) -> None:
+        """Return a worker `acquire` lent."""
+        owner = worker._owner
+        if owner is not None:
+            owner.release(worker)
+
+    def run(self, target: Target, key: str, job: JsonValue, watch: Watch | None) -> JsonValue:
+        """Run one job on a worker serving `key`, and return its result.
+
+        Holds the fresh path's contract, whatever happens behind it: the watch bounds every
+        wait, and a worker that dies mid-job is replaced while its job re-runs once through
+        the fresh one-shot path, whose result decides the job. A failure there is the render's
+        own error, as a second failure must be. A job that passes its watch is not re-run --
+        the watch is the diagnosis that the work itself is stuck -- but its worker is replaced.
+        """
+        worker = self.acquire(target, key)
+        retired = False
+        try:
+            try:
+                return worker.run(job, watch)
+            except _WorkerDiedError:
+                found = worker._owner
+                if found is not None:
+                    found.retire(worker)
+                retired = True
+                return run_isolated(target, job, watch)
+            except WorkerTimedOutError:
+                found = worker._owner
+                if found is not None:
+                    found.retire(worker)
+                retired = True
+                raise
+        finally:
+            if not retired:
+                self.release(worker)
+
+    def _width(self, key: str) -> int:
+        width = self._width_for(key)
+        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+            raise ValueError(
+                f"the width of key {key!r} must be an int of at least 1, got {width!r}"
+            )
+        return width
+
+    def close(self) -> None:
+        """Terminate every worker the pool started, whether lent or idle. Idempotent."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            sets = list(self._pools.values())
+            self._pools.clear()
+        for found in sets:
+            found.close()
+
+
 def _start_watcher(lifeline: int) -> int:
     """Fork a process that kills this process group once the lifeline reaches EOF, which means
     poser has ended or closed it, and return its PID. Call only while single-threaded."""
@@ -393,6 +881,11 @@ def _start_watcher(lifeline: int) -> int:
     pid = os.fork()
     if pid == 0:
         try:
+            # The watcher keeps the lifeline alone: a stdout it inherited would be a serve
+            # worker's marker pipe, whose write end would outlive the worker's death and keep
+            # the parent waiting for an EOF that never comes.
+            with contextlib.suppress(OSError):
+                os.close(1)
             os.read(lifeline, 1)
             os.killpg(0, signal.SIGKILL)
         finally:
@@ -408,7 +901,8 @@ def _end_watcher(watcher: int) -> None:
 
 
 def child_main() -> None:
-    """Run in the child: call the target named on the command line and write its result.
+    """Run in the child: serve jobs on stdin, or call the target named on the command line and
+    write its result.
 
     An exception propagates, so the child exits nonzero with the error as its last stderr line.
     The target's `report` appends one line per call to the progress file, in a single unbuffered
@@ -420,7 +914,13 @@ def child_main() -> None:
     helpers running. Any other exit leaves the watcher, which kills the group when `run_isolated`
     closes the lifeline. On Windows, the job `run_isolated` holds does this work, and there is no
     lifeline.
+
+    With `--serve`, the child serves jobs until stdin closes instead of taking one: see
+    `_serve`, which the pool's `PooledWorker` talks to.
     """
+    if sys.argv[1] == SERVE_FLAG:
+        _serve(sys.argv[2:])
+        return
     if sys.platform == "win32":
         module_name, qualname, job_path, result_path, progress_path = sys.argv[1:]
         watcher = None
@@ -440,3 +940,85 @@ def child_main() -> None:
     )
     if watcher is not None:
         _end_watcher(watcher)
+
+
+def _serve(argv: list[str]) -> None:
+    """Run in the serve child: read one job spec per line from stdin until it closes.
+
+    The arguments name the target, and on macOS and Linux the lifeline, whose watcher forks
+    before the target imports, while the child is still single-threaded. Each line is a JSON
+    object with exactly `job_path`, `result_path`, and `progress_path`, the files of one job,
+    as a one-shot worker's argv names them; `_serve_one` runs it and writes its result. For
+    each job the child answers with one marker line on a channel of its own: `done` once the
+    result file is complete, `error` when the target raised, whose traceback goes to the
+    worker's stderr, where the parent words the failure from its last line, as it words a
+    one-shot worker's. Stdout itself is not the channel: the child moves it to stderr before
+    the first job, so what a plugin prints, and any helper it starts holding stdout, cannot
+    corrupt a marker. A failed job does not end the worker; the loop serves the next line.
+    When stdin closes the child ends its watcher and exits, leaving helpers the last plugin
+    started running, as a one-shot worker's clean exit does; the pool normally kills the
+    worker instead of waiting for this, and the watcher kills the group if poser ends first.
+    On Windows, the pool's Job Object holds the child for its whole life, and there is no
+    lifeline.
+    """
+    if sys.platform == "win32":
+        module_name, qualname = argv
+        watcher = None
+    else:
+        module_name, qualname, lifeline = argv
+        watcher = _start_watcher(int(lifeline))
+    target = getattr(importlib.import_module(module_name), qualname)
+    sys.stdout.flush()
+    markers = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1, newline="")
+    os.dup2(2, 1)  # Plugin stdout joins stderr; the duplicate keeps the markers' own channel.
+    try:
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            markers.write("done\n" if _serve_one(target, line) else "error\n")
+            markers.flush()
+    finally:
+        markers.close()
+        if watcher is not None:
+            _end_watcher(watcher)
+
+
+def _serve_one(target: Target, line: str) -> bool:
+    """Read one job spec line, run the job, and write its result; return whether it wrote one.
+
+    Every failure of the spec, the job's files, or the target prints like an escaped
+    exception, so the parent's message is the last stderr line, as a one-shot worker's is.
+    """
+    try:
+        return _serve_one_job(target, line)
+    except Exception:  # noqa: BLE001 - every failure of the job is the marker's `error`.
+        traceback.print_exc()
+        sys.stderr.flush()
+        return False
+
+
+def _serve_one_job(target: Target, line: str) -> bool:
+    fields = job_fields(json.loads(line), SERVE_KEYS, "serve job spec")
+    job_path, result_path, progress_path = (
+        fields["job_path"],
+        fields["result_path"],
+        fields["progress_path"],
+    )
+    if not (
+        isinstance(job_path, str)
+        and isinstance(result_path, str)
+        and isinstance(progress_path, str)
+    ):
+        raise MalformedJobError("serve job spec", line)
+    with Path(progress_path).open("ab", buffering=0) as progress:
+
+        def report(phase: str, done: int = 0, total: int | None = None) -> None:
+            marker = {"phase": phase, "done": done, "total": total}
+            progress.write(json.dumps(marker).encode("utf-8") + b"\n")
+
+        job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+        result = target(job, report)
+    Path(result_path).write_text(
+        json.dumps(result, allow_nan=False), encoding="utf-8", newline="\n"
+    )
+    return True

@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 # where the feedback regime's one-block bound on in-cycle delays is enforced next to it.
 SETTLE_S = 0.1
 
-RENDER_KEYS = {"path", "plugin_name", "state", "performance", "audio_path", "settle_s"}
+RENDER_KEYS = {"path", "plugin_name", "state", "performance", "audio_path", "settle_s", "keep"}
 CAPTURE_KEYS = {"path", "plugin_name", "state", "performance", "preview_path"}
 EFFECT_KEYS = {
     "path",
@@ -754,6 +754,10 @@ def render_fresh(
     audio one call would return. Reports `load` first, `render` before the first call, so a
     hang in it is a hang while rendering, and `render` after each call.
 
+    This is the fresh path's correctness reference: every performance renders on a plugin it
+    has just loaded. A pooled worker renders instead through `render_kept`, which keeps one
+    plugin between jobs and must produce exactly these bytes.
+
     Returns the audio as `(NUM_CHANNELS, samples)` float32, its values unchecked. A call of
     another shape raises ValueError. An exception raised while processing escapes.
     """
@@ -766,6 +770,25 @@ def render_fresh(
         return NotLoaded(load_problem(error))
     if not plugin.is_instrument:
         return NotLoaded(f"{path} is not an instrument")
+    return _render_instance(plugin, state, performance, report, settle_s, batched=batched)
+
+
+def _render_instance(
+    plugin: "VST3Plugin | AudioUnitPlugin",
+    state: bytes | None,
+    performance: Performance,
+    report: Report,
+    settle_s: float,
+    *,
+    batched: bool = True,
+) -> np.ndarray:
+    """Prepare `plugin` for the performance and render it, exactly as `render_fresh` does after
+    its load: the no-MIDI block when a state was restored, discarding only that output, the
+    settle wait, and then the performance's calls, each with `reset=False`.
+
+    An exception raised while processing escapes. Returns the audio as
+    `(NUM_CHANNELS, samples)` float32, its values unchecked.
+    """
     if state is not None:
         # Some plugins lose the first note without processing after state restoration. Prepare them
         # without MIDI before authored events; discard only this separate output.
@@ -807,6 +830,171 @@ def render_fresh(
     return audio
 
 
+@dataclass(frozen=True)
+class _Kept:
+    """The plugin a serve worker keeps between jobs of one identity."""
+
+    path: str
+    plugin_name: str | None
+    plugin: "VST3Plugin | AudioUnitPlugin"
+
+
+class _KeptPlugin:
+    """The plugin this worker process keeps between jobs, one at a time, and what the first
+    reuse learned about restoring onto it.
+
+    A serve worker serves one job at a time and holds no other thread's jobs, so the slot
+    needs no lock; a one-shot process renders one job and exits, and its slot dies with it.
+    `restorable` is None until the identity's first reuse, True when restoring the probe's
+    state onto the kept plugin reproduced a fresh load's bytes exactly, and False when it
+    diverged or could not be tried. The verdict covers the identity, not each preset: a
+    plugin that restores one preset's bytes may still keep history under another, which the
+    byte-identity tests vet per plugin family and the guide names. `default_state` is the
+    state a fresh load of the plugin starts from, learned by the probe; None until then.
+    """
+
+    def __init__(self) -> None:
+        self.kept: _Kept | None = None
+        self.restorable: bool | None = None
+        self.default_state: bytes | None = None
+
+
+_SLOT = _KeptPlugin()
+
+# The probe's performance: half a second of silence, enough to compare a restore against a
+# fresh load without paying a real render's worth of time to learn the verdict.
+PROBE_SAMPLES = SAMPLE_RATE // 2
+_PROBE_PERFORMANCE = Performance(PROBE_SAMPLES, ())
+
+
+def _silent(phase: str, done: int = 0, total: int | None = None) -> None:
+    """Drop a probe's progress. The parent's watch covers the probe as the job's own start."""
+
+
+def render_kept(
+    path: str,
+    plugin_name: str | None,
+    state: bytes | None,
+    performance: Performance,
+    report: Report,
+    settle_s: float = 0.0,
+    *,
+    keep: bool = False,
+) -> np.ndarray | NotLoaded:
+    """Render the performance on the plugin this worker keeps, or on one it loads now.
+
+    With `keep`, the instrument declares its plugin keeps safely: the first job of an identity
+    loads the plugin as `render_fresh` does and the worker keeps it, and the next job of the
+    same identity restores its full preset state onto the kept plugin first -- the default
+    patch's own state when the job carries none -- so the instance begins each job as a
+    freshly loaded one would, then prepares and renders exactly as `render_fresh` does.
+    Pedalboard's own `reset` is never called: its rebuild both loses the preparation and plays
+    an unrequested note, which the state restore replaces as the reset mechanism. A restore
+    the plugin rejects is the job's `load_failed`, as a fresh load's would be; the kept plugin
+    survives for the next job.
+
+    Restoring onto a kept instance is not automatically the same as a fresh load: an
+    instrument declares `keep` only after its plugin has passed the byte-identity vetting
+    (see the adapter guide), and the first reuse probes it anyway: one short no-notes
+    performance renders on a fresh in-process load and on the restored kept plugin, and equal
+    bytes let the kept plugin serve later jobs, paying no load and reporting no load phase.
+    Diverging bytes mean the plugin keeps history a restore cannot reach, and every later job
+    loads fresh, here in the pooled process: the interpreter and its imports stay paid once
+    per worker, and the plugin's load is per job, reporting its phase. Without `keep`, every
+    job takes that fresh-load path, which is the default: bytes are the fresh path's by
+    construction, and a one-shot process renders one job, so the kept slot never warms there.
+    """
+    kept = _SLOT.kept
+    if kept is not None and (kept.path, kept.plugin_name) != (path, plugin_name):
+        kept = None  # A serve worker serves one identity; this is only a safety net.
+        _SLOT.restorable = None
+    if kept is None:
+        report(LOAD)
+        # Any exception from loading third-party plugin code, or from it rejecting a saved
+        # state, is the result being reported. `load` is what applies the state, as the fresh
+        # path does it; the default patch's own state is learned later, by the probe.
+        try:
+            plugin = load(path, plugin_name, state)
+        except Exception as error:  # noqa: BLE001
+            return NotLoaded(load_problem(error))
+        if not plugin.is_instrument:
+            return NotLoaded(f"{path} is not an instrument")
+        _SLOT.kept = _Kept(path, plugin_name, plugin)
+        return _render_instance(plugin, state, performance, report, settle_s)
+    if not keep:
+        # The undeclared default: the plugin's history is not promised restorable, so every
+        # job loads fresh, in this pooled process. The interpreter and its imports stay paid
+        # once per worker; the plugin's load is per job, and reports its phase, as any load
+        # does. Bytes are the fresh path's by construction.
+        report(LOAD)
+        try:
+            plugin = load(path, plugin_name, state)
+        except Exception as error:  # noqa: BLE001
+            return NotLoaded(load_problem(error))
+        return _render_instance(plugin, state, performance, report, settle_s)
+    if _SLOT.restorable is None:
+        _probe(path, plugin_name, state)
+    if _SLOT.restorable:
+        restored = state if state is not None else _SLOT.default_state
+        if restored is None:
+            # The plugin offers no state to restore, so a kept instance cannot be made
+            # pristine again: load fresh for this job, exactly as the fresh path does.
+            return render_fresh(path, plugin_name, state, performance, report, settle_s)
+        try:
+            kept.plugin.raw_state = restored
+        except Exception as error:  # noqa: BLE001
+            return NotLoaded(load_problem(error))
+        return _render_instance(kept.plugin, state, performance, report, settle_s)
+    # The restore diverged from a fresh load, so every job of this identity loads fresh, here
+    # in the pooled process: the interpreter and its imports stay paid once per worker; the
+    # plugin's load is per job, and reports its phase, as any load does.
+    report(LOAD)
+    try:
+        plugin = load(path, plugin_name, state)
+    except Exception as error:  # noqa: BLE001
+        return NotLoaded(load_problem(error))
+    return _render_instance(plugin, state, performance, report, settle_s)
+
+
+def _probe(path: str, plugin_name: str | None, state: bytes | None) -> None:
+    """Learn, once per identity, whether restoring onto the kept plugin reproduces a fresh
+    load's bytes, and store the verdict.
+
+    One short no-notes performance renders twice, silently: on a fresh in-process load with
+    the state restored, and on the kept plugin with the state restored onto it. Equal bytes
+    make the restore the reset mechanism, and the kept plugin serves later jobs, paying no
+    load and reporting no load phase; diverging bytes, or a probe that cannot be tried, mean
+    the plugin keeps history a restore cannot reach, and every later job loads fresh. A job
+    with no preset probes the default patch, whose state a fresh load gives; that state is
+    kept for later jobs with no preset. The probe's re-load runs inside the job's start
+    allowance, which a slow machine scales.
+    """
+    kept = _SLOT.kept
+    assert kept is not None  # noqa: S101 - the caller keeps it.
+    fresh_probe: np.ndarray | None = None
+    restore_probe: np.ndarray | None = None
+    try:
+        fresh = load(path, plugin_name, state)
+        raw_default = fresh.raw_state
+        default_state = None if raw_default is None else bytes(raw_default)
+        _SLOT.default_state = default_state
+        probe_state = state if state is not None else default_state
+        if probe_state is not None:
+            fresh_probe = _render_instance(fresh, probe_state, _PROBE_PERFORMANCE, _silent, 0.0)
+            kept.plugin.raw_state = probe_state
+            restore_probe = _render_instance(
+                kept.plugin, probe_state, _PROBE_PERFORMANCE, _silent, 0.0
+            )
+    except Exception:  # noqa: BLE001 - an untried probe is the fallback verdict.
+        fresh_probe = None
+        restore_probe = None
+    _SLOT.restorable = (
+        fresh_probe is not None
+        and restore_probe is not None
+        and bool(np.array_equal(fresh_probe, restore_probe))
+    )
+
+
 def render_job(job: JsonValue, report: Report) -> JsonValue:
     """Render a performance on a sound and write it to `audio_path` with write_raw_audio.
 
@@ -817,9 +1005,10 @@ def render_job(job: JsonValue, report: Report) -> JsonValue:
     )
     path = cast("str", fields["path"])  # `_parse` checked it.
     settle_s = fields["settle_s"]
-    if not is_number(settle_s) or settle_s < 0:
+    keep = fields["keep"]
+    if not is_number(settle_s) or settle_s < 0 or not isinstance(keep, bool):
         raise MalformedJobError("render job", job)
-    result = render_fresh(path, plugin_name, state, performance, report, float(settle_s))
+    result = render_kept(path, plugin_name, state, performance, report, float(settle_s), keep=keep)
     if isinstance(result, NotLoaded):
         return {"status": "load_failed", "detail": result.detail}
     report(WRITE)
