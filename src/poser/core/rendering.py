@@ -20,6 +20,7 @@ stepped through fixed blocks with previous-block feedback buffers that live in t
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -42,6 +43,7 @@ from poser.core.planning import (
     EffectUnit,
     GroupUnit,
     Plan,
+    Planned,
     ResolvedEffectNode,
     TrackUnit,
     Unit,
@@ -81,6 +83,36 @@ type Notify = Callable[[str], None]
 
 def ignore_progress(_: str) -> None:
     """Drop a progress line."""
+
+
+@dataclass(frozen=True)
+class RenderTiming:
+    """What one render measured of itself: the units it rendered, how long their audio lasts
+    together, and its own wall time."""
+
+    published: int
+    audio_seconds: float
+    wall_seconds: float
+
+
+def render_summary(timing: RenderTiming) -> str:
+    """The one line a render prints about its timing: `rendered N units (X.Xs audio) in Y.Ys
+    (Z.Zx realtime)`."""
+    ratio = timing.audio_seconds / timing.wall_seconds if timing.wall_seconds > 0.0 else 0.0
+    return (
+        f"rendered {timing.published} units ({timing.audio_seconds:.1f}s audio) "
+        f"in {timing.wall_seconds:.1f}s ({ratio:.1f}x realtime)"
+    )
+
+
+def unit_seconds(unit: Planned) -> float:
+    """How long one of the unit's renders lasts, in seconds: every output of a unit is as long
+    as the unit's input."""
+    match unit:
+        case TrackUnit():
+            return unit.input.performance.samples / SAMPLE_RATE
+        case _:
+            return unit.input.frames / SAMPLE_RATE
 
 
 def late_start_s(samples: np.ndarray, performance: Performance) -> float | None:
@@ -219,6 +251,7 @@ def render_song(
     scratch: Scratch,
     force: bool,
     notify: Notify = ignore_progress,
+    print_summary: bool = True,
 ) -> list[TrackResult]:
     """Render each unit whose key the store does not hold, or every unit if forced.
 
@@ -228,14 +261,17 @@ def render_song(
     under its adapter's time limits for the whole job. Every adapter sets its own limits. A node
     whose upstream did not produce a stem is not rendered, and a group none of whose external
     inputs are met fails whole. Each rendering of a track again after a
-    late start is reported to `notify` as one line. Raises SongError for a track or node naming
+    late start is reported to `notify` as one line. Unless `print_summary` is false, one summary
+    line, `rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`, is printed for the units this
+    run rendered; `render-song --json` passes false, so its stdout stays machine-readable.
+    Raises SongError for a track or node naming
     an unknown effect recipe, SongBusyError when another run holds the song's lock, and
     ValueError when the store's stem suffix differs from the audio files' or a node's inputs do
     not sum to finite audio.
     """
     require_stem_format(renders, audio_files)
     with song_session(renders, song_id) as store:
-        return _render(
+        results, timing = _render(
             loaded,
             store,
             instruments,
@@ -245,6 +281,9 @@ def render_song(
             force=force,
             notify=notify,
         )
+    if print_summary:
+        print(render_summary(timing))
+    return results
 
 
 def _render(
@@ -257,8 +296,11 @@ def _render(
     scratch: Scratch,
     force: bool,
     notify: Notify,
-) -> list[TrackResult]:
-    """Render inside a caller-owned song session; never acquire a second lock."""
+) -> tuple[list[TrackResult], RenderTiming]:
+    """Render inside a caller-owned song session; never acquire a second lock. Returns the
+    results with the run's timing: the units it published, their audio's total length, and the
+    run's wall time."""
+    began = perf_counter()
     loaded.check_effects([*effects])
     graph = loaded.graph
     planned = plan(graph, resolve_all(graph, instruments, effects))
@@ -266,11 +308,19 @@ def _render(
     # Results from older stems must not survive a render.
     store.clear_latest()
     run = _RenderRun(planned, store, audio_files, force, notify, scratch)
+    timed: list[tuple[Unit, float]] = []
     for unit in planned.units:
+        unit_began = perf_counter()
         for result in _render_unit(run, unit):
             run.results[result.track] = result
+        timed.append((unit, perf_counter() - unit_began))
     store.keep_units(planned.keys())
-    return list(run.results.values())
+    wall_seconds = perf_counter() - began
+    rendered = [
+        unit for unit, _ in timed if not isinstance(unit, Unplanned) and unit.key in run.published
+    ]
+    timing = RenderTiming(len(rendered), sum(unit_seconds(unit) for unit in rendered), wall_seconds)
+    return list(run.results.values()), timing
 
 
 def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
@@ -285,6 +335,7 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
     current = not run.force or unit.key in run.published
     if current and stored is not None and len(stored.stems()) == len(unit.nodes):
         return _cached(unit.nodes, stored)
+    began = perf_counter()
     rendered: tuple[Audio, ...] | _Failed
     match unit:
         case GroupUnit():
@@ -301,7 +352,14 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
         if stored is not None:
             run.store.remove_unit(unit.key)
         return tuple(NotRendered(name, rendered.status, rendered.detail) for name in unit.nodes)
-    return _publish(run, unit.key, unit.nodes, rendered, replace=stored is not None)
+    return _publish(
+        run,
+        unit.key,
+        unit.nodes,
+        rendered,
+        replace=stored is not None,
+        seconds=perf_counter() - began,
+    )
 
 
 @dataclass(frozen=True)
@@ -323,13 +381,16 @@ def _publish(
     outputs: tuple[Audio, ...],
     *,
     replace: bool,
+    seconds: float,
 ) -> tuple[TrackResult, ...]:
     """Write a unit's finished renders as its stems, publish them under its key, and report them.
 
     `replace` swaps out a unit the store already holds under the key, which a forced render or an
-    incomplete stored unit needs.
+    incomplete stored unit needs. `seconds` is the unit's render wall time, kept with its audio's
+    duration in the published unit's metadata.
     """
     with run.store.write_unit(key, replace=replace) as draft:
+        draft.time(seconds, outputs[0].frames / SAMPLE_RATE)
         for index, audio in enumerate(outputs):
             run.audio_files.write(draft.stem_path(index), audio)
             peak = measure_peak_dbfs(audio.samples)

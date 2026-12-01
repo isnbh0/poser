@@ -1,9 +1,11 @@
 """Tests for the render store on the filesystem."""
 
+import json
 import sys
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from typing import cast
 
 import pytest
 from contracts import check_render_store_contract
@@ -186,6 +188,88 @@ def test_a_damaged_unit_is_not_found(tmp_path: Path, damage: str) -> None:
     found = song.find(KEY_A)
     assert found is not None
     assert found.stem_path(0).read_bytes() == b"fresh"
+
+
+def test_a_unit_that_records_its_timing_publishes_it(tmp_path: Path) -> None:
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    with song.write_unit(KEY_A) as draft:
+        draft.stem_path(0).write_bytes(b"stem")
+        draft.describe(0, StemStatus.RENDERED, -6.0)
+        draft.time(0.25, 2.5)
+    unit = song.find(KEY_A)
+    assert unit is not None
+    published = tmp_path / "renders" / "songs" / "a.yaml" / "objects" / KEY_A / "meta.json"
+    meta = json.loads(published.read_text(encoding="utf-8"))
+    assert meta == {
+        "stems": [{"status": "rendered", "peak_dbfs": -6.0}],
+        "timing": {"seconds": 0.25, "audio_seconds": 2.5},
+    }
+
+
+def test_a_meta_carrying_the_timing_object_is_still_found(tmp_path: Path) -> None:
+    """The regression: `_parse_meta` once refused anything but bare `stems`, so a timing-bearing
+    unit was never found and rendered again forever."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"stem")
+    meta = tmp_path / "renders" / "songs" / "a.yaml" / "objects" / KEY_A / "meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "stems": [{"status": "rendered", "peak_dbfs": -6.0}],
+                "timing": {"seconds": 0.5, "audio_seconds": 2.5},
+            },
+            allow_nan=False,
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert song.find(KEY_A) is not None
+
+
+@pytest.mark.parametrize(
+    "timing",
+    [
+        '{"seconds": 0.5}',
+        '{"audio_seconds": 2.5}',
+        '{"seconds": 0.5, "audio_seconds": 2.5, "frames": 120000}',
+        '{"seconds": "0.5", "audio_seconds": 2.5}',
+        '{"seconds": 0.5, "audio_seconds": null}',
+        "0.5",
+    ],
+    ids=str,
+)
+def test_a_meta_with_a_broken_timing_object_is_not_found(tmp_path: Path, timing: str) -> None:
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"stem")
+    meta = tmp_path / "renders" / "songs" / "a.yaml" / "objects" / KEY_A / "meta.json"
+    meta.write_text(
+        json.dumps({"stems": [{"status": "rendered", "peak_dbfs": -6.0}]})[:-1]
+        + f', "timing": {timing}}}'
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert song.find(KEY_A) is None
+
+
+def time_with(song: FileSongStore, audio_seconds: object) -> None:
+    """Publish a unit whose timing records `audio_seconds` as its audio's duration."""
+    with song.write_unit(KEY_A) as draft:
+        draft.stem_path(0).write_bytes(b"stem")
+        draft.describe(0, StemStatus.RENDERED, -6.0)
+        draft.time(0.25, cast("float", audio_seconds))
+
+
+@pytest.mark.parametrize("audio_seconds", [-2.5, float("nan"), float("inf"), "2.5"])
+def test_a_unit_timing_refuses_a_value_that_is_not_finite_seconds(
+    tmp_path: Path, audio_seconds: object
+) -> None:
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    with pytest.raises(ValueError, match="finite number of seconds"):
+        time_with(song, audio_seconds)
+    assert song.find(KEY_A) is None
+    assert not drafts(tmp_path)
 
 
 def test_find_refuses_a_key_that_is_not_a_digest(tmp_path: Path) -> None:

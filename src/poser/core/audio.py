@@ -25,6 +25,10 @@ def to_dbfs(peak: float) -> float:
 
 
 def measure_peak_dbfs(samples: np.ndarray) -> float:
+    """Return the samples' peak level in dBFS. A non-finite sample is ignored, so an array of
+    nothing but them measures as digital silence."""
+    if np.isfinite(samples).all():
+        return to_dbfs(float(np.abs(samples).max(initial=0.0)))
     return to_dbfs(float(np.abs(samples[np.isfinite(samples)]).max(initial=0.0)))
 
 

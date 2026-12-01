@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -68,7 +69,11 @@ def test_render_prints_the_table(
         ("bass", "rendered", "-", "-6.0", str(stem(workspace, "bass"))),
         ("lead", "rendered", "-", "-6.0", str(stem(workspace, "lead"))),
     ]
-    assert out(capsys) == "\n".join(align_rows(rows)) + "\n"
+    lines = out(capsys).splitlines()
+    assert re.fullmatch(
+        r"rendered 2 units \(5\.0s audio\) in \d+\.\ds \(\d+\.\dx realtime\)", lines[0]
+    )
+    assert lines[1 : 1 + len(rows)] == align_rows(rows)
     assert stem(workspace, "lead").is_file()
 
 
@@ -130,7 +135,7 @@ def test_render_caches_then_force_renders_again(
     capsys.readouterr()
 
     assert render.main([SONG]) == EXIT_ALL_PASS
-    assert out(capsys).splitlines()[1].split()[:3] == ["lead", "rendered", "yes"]
+    assert out(capsys).splitlines()[2].split()[:3] == ["lead", "rendered", "yes"]
     render.main([SONG, "--json"])
     assert [result["cached"] for result in json.loads(out(capsys))] == [True]
     render.main([SONG, "--json", "--force"])
@@ -158,8 +163,8 @@ def test_render_failure_exits_one_with_its_detail(
     assert render.main([SONG]) == EXIT_SOME_FAILED
 
     lines = out(capsys).splitlines()
-    assert lines[1].split() == ["lead", "crashed", "-", "-", "-"]
-    assert lines[2] == "lead: it crashed"
+    assert lines[2].split() == ["lead", "crashed", "-", "-", "-"]
+    assert lines[3] == "lead: it crashed"
 
 
 def test_render_prints_a_line_for_each_retry_of_a_late_start(

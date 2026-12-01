@@ -2,20 +2,24 @@
 
 from collections.abc import Mapping
 from pathlib import Path
-
-from matplotlib import colormaps
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
-from matplotlib.patches import Rectangle
+from typing import TYPE_CHECKING
 
 from poser.adapters.loading import refuse_options
 from poser.core.jsonvalue import JsonValue
 from poser.core.piano_roll import PianoRoll
 from poser.core.ports import AdapterContext
 
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
 
-def build_figure(roll: PianoRoll) -> Figure:
+
+def build_figure(roll: PianoRoll) -> "Figure":
     """Return a live caller-owned figure; the caller must clear it when finished."""
+    from matplotlib import colormaps
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+
     figure = Figure(figsize=(10, 2.8 * max(1, len(roll.panels)) + 0.8))
     try:
         FigureCanvasAgg(figure)

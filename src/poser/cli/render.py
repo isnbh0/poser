@@ -118,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
             scratch=composition.context.scratch,
             force=args.force,
             notify=progress(PROG),
+            # `--json` keeps stdout machine-readable, so it prints no summary line.
+            print_summary=not args.json,
         )
     except SongError as error:
         fail(PROG, error)

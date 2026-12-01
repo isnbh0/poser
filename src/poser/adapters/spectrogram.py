@@ -5,11 +5,9 @@ It relies on the port's precondition that audio is at least `TAIL_S` long.
 
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from matplotlib import mlab
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
 
 from poser.adapters.loading import refuse_options
 from poser.core.audio import SAMPLE_RATE, Audio
@@ -17,8 +15,11 @@ from poser.core.jsonvalue import JsonValue
 from poser.core.names import Suffix
 from poser.core.ports import AdapterContext
 
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+
 SPECGRAM_NFFT = 2048
-SPECGRAM_NOVERLAP = 1536
+SPECGRAM_NOVERLAP = 512
 POWER_FLOOR = 1e-12  # -120 dB, which keeps the spectrogram's logarithm finite for silence.
 SPECTROGRAM_MIN_HZ, SPECTROGRAM_MAX_HZ = 20.0, 20000.0
 
@@ -31,8 +32,12 @@ color shows power in dB, brighter for louder.
 """
 
 
-def spectrogram_figure(audio: np.ndarray, title: str) -> Figure:
+def spectrogram_figure(audio: np.ndarray, title: str) -> "Figure":
     """Draw a spectrogram on a logarithmic frequency axis from 20 Hz to 20 kHz, with a dB scale."""
+    from matplotlib import mlab
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     figure = Figure(figsize=(10, 4))
     FigureCanvasAgg(figure)
     axes = figure.add_subplot()

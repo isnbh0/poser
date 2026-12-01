@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from poser.core.audio import Audio, measure_peak_dbfs, stem_samples
+from poser.core.audio import Audio, stem_samples, to_dbfs
 from poser.core.graph import Graph, GraphNode
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, NodeName, SongId
@@ -70,14 +70,16 @@ def measure(
     audio: Audio, graph: Graph, measurer: Measurer, spans: Sequence[LevelSpan]
 ) -> Measurements:
     """Measure audio: its peak, clipping, and the level of each span here, and its loudness and
-    bands through the measurer. `spans` are the graph's `level_spans`."""
+    bands through the measurer. `spans` are the graph's `level_spans`. The one `np.abs` pass
+    feeds both the peak and the clipping count."""
     samples = audio.samples
     levels = measurer.measure(audio)
     bounds = [(graph.seconds(span.beat), graph.seconds(span.end)) for span in spans]
+    magnitudes = np.abs(samples)
     return Measurements(
-        peak_dbfs=measure_peak_dbfs(samples),
+        peak_dbfs=to_dbfs(float(magnitudes.max(initial=0.0))),
         integrated_lufs=levels.integrated_lufs,
-        clipped_samples=int(np.count_nonzero(np.abs(samples) > 1.0)),
+        clipped_samples=int(np.count_nonzero(magnitudes > 1.0)),
         bands_db=levels.bands_db,
         span_dbfs=tuple(span_dbfs(samples, bounds)),
     )

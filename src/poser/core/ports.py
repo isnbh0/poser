@@ -4,6 +4,9 @@ Every request and result type here is a frozen dataclass that checks its rules i
 so a value that crosses a port is checked once, when it is built. Audio crosses as `Audio`,
 adapter-owned payloads as `Json`, names as name types, and failure statuses as exact enums, and
 every collection is a tuple, so nothing a receiver does to a value can change what another sees.
+
+`Audio`, `Performance`, and `Levels` are imported under `TYPE_CHECKING` and in the constructors
+that check for them, so a plugin-free command can import the ports without loading numpy.
 """
 
 import math
@@ -11,14 +14,12 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
-from poser.core.audio import Audio
 from poser.core.evidence import PitchTally
 from poser.core.graph import Graph, Wire
 from poser.core.jsonvalue import Json
 from poser.core.names import Identifier, NodeName, SongId, Suffix
-from poser.core.performance import Performance, PitchSupport
 from poser.core.piano_roll import PianoRoll
 from poser.core.reading import (
     Agrees,
@@ -29,7 +30,6 @@ from poser.core.reading import (
     ScoreRequest,
     Unchecked,
 )
-from poser.core.report import Levels
 from poser.core.song import Song, is_int, is_number
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import (
@@ -38,6 +38,11 @@ from poser.core.statuses import (
     SoundFailureStatus,
     StemStatus,
 )
+
+if TYPE_CHECKING:
+    from poser.core.audio import Audio
+    from poser.core.performance import Performance, PitchSupport
+    from poser.core.report import Levels
 
 
 def _require(
@@ -142,7 +147,7 @@ class AudioFiles(Protocol):
         """Stems are named `<track><suffix>`."""
         ...
 
-    def read(self, path: Path, frames: int) -> Audio:
+    def read(self, path: Path, frames: int) -> "Audio":
         """Read stem-format audio of `frames` frames.
 
         Raises AudioFileError when the file is missing, unreadable, at another sample rate or
@@ -150,7 +155,7 @@ class AudioFiles(Protocol):
         """
         ...
 
-    def write(self, path: Path, audio: Audio) -> None:
+    def write(self, path: Path, audio: "Audio") -> None:
         """Write audio in the stem format.
 
         Writes through a temporary file with a unique name in the same directory, then replaces
@@ -315,11 +320,13 @@ class RenderRequest:
     """One render: a sound, what to play on it, and where to write the result."""
 
     sound: ResolvedSound  # From this instrument's own `resolve`.
-    performance: Performance
+    performance: "Performance"
     audio_path: Path  # Where to write the result with write_raw_audio.
     attempt: int = 1  # Which render of this performance in one run, counting from 1.
 
     def __post_init__(self) -> None:
+        from poser.core.performance import Performance
+
         _require("RenderRequest", "sound", self.sound, ResolvedSound)
         _require("RenderRequest", "performance", self.performance, Performance)
         _require("RenderRequest", "audio_path", self.audio_path, Path)
@@ -379,7 +386,7 @@ class Instrument(Protocol):
         ...
 
     @property
-    def pitches(self) -> PitchSupport:
+    def pitches(self) -> "PitchSupport":
         """Which pitches the instrument plays. Declaring it reads nothing and starts nothing."""
         ...
 
@@ -440,12 +447,14 @@ class EffectRenderRequest:
     """One effect render: the summed upstream audio, the one control wire's stem when the node is
     fed one, the resolved recipe, and where to write."""
 
-    audio: Audio
+    audio: "Audio"
     recipe: ResolvedEffect  # From this adapter's own `resolve`.
     audio_path: Path  # Where to write the result with write_raw_audio.
-    control: Audio | None = None  # The control wire's stem; frames match `audio` or it is None.
+    control: "Audio | None" = None  # The control wire's stem; frames match `audio` or it is None.
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("EffectRenderRequest", "audio", self.audio, Audio)
         _require("EffectRenderRequest", "recipe", self.recipe, ResolvedEffect)
         _require("EffectRenderRequest", "audio_path", self.audio_path, Path)
@@ -523,10 +532,12 @@ class EffectMember:
 
     name: NodeName
     recipe: ResolvedEffect
-    audio: Audio  # The member's summed external audio, whole horizon; silence when it has none.
-    control: Audio | None = None  # The member's one external control stem, or None.
+    audio: "Audio"  # The member's summed external audio, whole horizon; silence when it has none.
+    control: "Audio | None" = None  # The member's one external control stem, or None.
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("EffectMember", "name", self.name, NodeName)
         _require("EffectMember", "recipe", self.recipe, ResolvedEffect)
         _require("EffectMember", "audio", self.audio, Audio)
@@ -541,10 +552,12 @@ class DelayMember:
 
     name: NodeName
     delay_samples: int
-    audio: Audio  # The member's summed external audio, whole horizon; silence when it has none.
-    control: Audio | None = None  # The member's one external control stem, or None.
+    audio: "Audio"  # The member's summed external audio, whole horizon; silence when it has none.
+    control: "Audio | None" = None  # The member's one external control stem, or None.
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("DelayMember", "name", self.name, NodeName)
         if not (is_int(self.delay_samples) and self.delay_samples > 0):
             raise ValueError(
@@ -659,10 +672,12 @@ class CaptureRequest:
 
     name: Identifier  # The new sound's name, already accepted by check_name.
     start: ResolvedSound | None  # The sound to open on, from this instrument; None for default.
-    preview: Performance  # Played on the captured sound to make the preview.
+    preview: "Performance"  # Played on the captured sound to make the preview.
     preview_path: Path  # Where to write the preview with write_raw_audio.
 
     def __post_init__(self) -> None:
+        from poser.core.performance import Performance
+
         _require("CaptureRequest", "name", self.name, Identifier)
         if self.start is not None:
             _require("CaptureRequest", "start", self.start, ResolvedSound)
@@ -731,10 +746,12 @@ class MixInput:
     """One stem going into the mix, and the gain to apply to it."""
 
     track: NodeName  # The stem's node; a leaf, so its name may hold dots.
-    audio: Audio
+    audio: "Audio"
     gain_db: float  # Finite.
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("MixInput", "track", self.track, NodeName)
         _require("MixInput", "audio", self.audio, Audio)
         if not is_number(self.gain_db):
@@ -745,7 +762,7 @@ class MixInput:
 class Mixer(Protocol):
     """Mixes stems into one audio."""
 
-    def mix(self, stems: Sequence[MixInput], frames: int) -> Audio:
+    def mix(self, stems: Sequence[MixInput], frames: int) -> "Audio":
         """Return the mix of the stems.
 
         Every stem has `frames` frames, and so does the result. A mix that overflows to a
@@ -758,7 +775,7 @@ class Mixer(Protocol):
 class Measurer(Protocol):
     """Measures loudness and band levels."""
 
-    def measure(self, audio: Audio) -> Levels:
+    def measure(self, audio: "Audio") -> "Levels":
         """Return the audio's levels. Precondition: `audio` is at least TAIL_S long, as every
         stem and mix is."""
         ...
@@ -773,7 +790,7 @@ class Visualizer(Protocol):
         """The image file's suffix, such as `.png`."""
         ...
 
-    def draw(self, audio: Audio, path: Path, title: str) -> None:
+    def draw(self, audio: "Audio", path: Path, title: str) -> None:
         """Write an image of the audio to `path`, whose parent exists. Precondition: `audio` is
         at least TAIL_S long, as every stem and mix is."""
         ...
@@ -940,6 +957,12 @@ class UnitDraft(Protocol):
 
     def describe(self, index: int, status: StemStatus, peak_dbfs: float) -> None:
         """Record what the render measured of the stem at `index`."""
+        ...
+
+    def time(self, seconds: float, audio_seconds: float) -> None:
+        """Record how long the unit's render took and how long its audio lasts, kept in the
+        published unit's metadata. Raises ValueError when either is not a finite number of
+        seconds."""
         ...
 
 

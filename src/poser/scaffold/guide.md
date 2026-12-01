@@ -120,6 +120,14 @@ changed nodes render. Inputs include tempo and total length, so lengthening the 
 every node; changing a track re-renders its chain; gain-only edits render nothing. `--force`
 re-renders all nodes, and `--json` prints a machine-readable report.
 
+Every render prints one summary line, `rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`: the
+N units it rendered this run (a unit whose stem the store already held is not counted), how long
+their audio lasts together, the render's wall time, and audio seconds per wall second. `--json`
+prints no summary line, so its stdout stays machine-readable. Each rendered unit also keeps its
+timing in its `meta.json` under `objects/`, as an optional `"timing"` object holding the unit's
+render `seconds` and its `audio_seconds`; `meta.json` written before this timing existed has no
+`timing` key.
+
 Exit codes, for both `render-song` and `analyze-song`:
 - 0: everything passed.
 - 1: from `render-song`, a track did not end `rendered`; from `analyze-song`, a node or the mix

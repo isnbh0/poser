@@ -137,13 +137,26 @@ def _holding_another_song(song_id: SongId) -> str:
     return f"song {song_id!r} would hold other songs' directories"
 
 
+def _is_unit_timing(value: object) -> bool:
+    """Return whether the value is the optional `timing` object of a unit's `meta.json`: finite
+    `seconds` and `audio_seconds`, and nothing else."""
+    timing = json_object(value)
+    if timing is None or set(timing) != {"seconds", "audio_seconds"}:
+        return False
+    return is_number(timing["seconds"]) and is_number(timing["audio_seconds"])
+
+
 def _parse_meta(text: str) -> tuple[StemMeta, ...] | None:
     """Return the stems a unit's `meta.json` lists, or None if it is not a unit's metadata."""
     try:
         fields = json_object(json.loads(text))
     except ValueError:
         return None
-    if fields is None or set(fields) != {"stems"} or not isinstance(fields["stems"], list):
+    if fields is None or "stems" not in fields or not isinstance(fields["stems"], list):
+        return None
+    if not set(fields) <= {"stems", "timing"}:
+        return None
+    if "timing" in fields and not _is_unit_timing(fields["timing"]):
         return None
     stems: list[StemMeta] = []
     for entry in fields["stems"]:
@@ -185,6 +198,7 @@ class FileUnitDraft:
         self._published = published
         self._limit = limit
         self.described: dict[int, StemMeta] = {}
+        self.timing: tuple[float, float] | None = None
 
     def stem_path(self, index: int) -> Path:
         """The draft path of stem `index`. Raises ValueError when the stem's path, in the draft or
@@ -199,6 +213,14 @@ class FileUnitDraft:
 
     def describe(self, index: int, status: StemStatus, peak_dbfs: float) -> None:
         self.described[index] = StemMeta(status, peak_dbfs)
+
+    def time(self, seconds: float, audio_seconds: float) -> None:
+        for owner, value in (("seconds", seconds), ("audio_seconds", audio_seconds)):
+            if not is_number(value) or value < 0.0:
+                raise ValueError(
+                    f"a unit timing's {owner} must be a finite number of seconds, got {value!r}"
+                )
+        self.timing = (float(seconds), float(audio_seconds))
 
     def meta_text(self) -> str:
         """Return `meta.json`'s text. Raises ValueError unless every index from 0 up has been
@@ -215,7 +237,12 @@ class FileUnitDraft:
             {"status": str(meta.status), "peak_dbfs": meta.peak_dbfs}
             for _, meta in sorted(self.described.items())
         ]
-        return json.dumps({"stems": stems}, allow_nan=False) + "\n"
+        if self.timing is not None:
+            seconds, audio_seconds = self.timing
+            meta = {"stems": stems, "timing": {"seconds": seconds, "audio_seconds": audio_seconds}}
+        else:
+            meta = {"stems": stems}
+        return json.dumps(meta, allow_nan=False) + "\n"
 
 
 class FileRecordDraft:

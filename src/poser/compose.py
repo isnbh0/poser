@@ -34,10 +34,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol, cast, get_protocol_members
+from typing import TYPE_CHECKING, Protocol, cast, get_protocol_members
 
 from poser.adapters.loading import load_object
-from poser.core.analysis import AnalysisTools
 from poser.core.guide import FrameworkListing, GuideBlock, InstrumentNote
 from poser.core.jsonvalue import JsonValue, is_json_value
 from poser.core.marks import LAYER_PATTERN
@@ -67,6 +66,9 @@ from poser.core.ports import (
     WorkspaceInitializer,
 )
 from poser.core.text import AUTHORED_ENCODING
+
+if TYPE_CHECKING:
+    from poser.core.analysis import AnalysisTools
 
 
 def _poser_part[T](target: str, port: type[T], *args: object) -> T:
@@ -681,7 +683,10 @@ class Composition:
             vocabulary_default=vocabulary_preset == DEFAULT_PRESET,
         )
 
-    def analysis_tools(self) -> AnalysisTools:
+    def analysis_tools(self) -> "AnalysisTools":
+        # Imported here, not at the top, so plugin-free commands load no numpy.
+        from poser.core.analysis import AnalysisTools
+
         return self._cached(
             "analysis_tools",
             lambda: AnalysisTools(self.mixer(), self.measurer(), self.visualizer()),

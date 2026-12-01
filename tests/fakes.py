@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -87,6 +88,8 @@ class FakeSound:
     late_attempts: int = 0
     # Every render is silent for this many frames from the start, as a sound that starts quietly.
     quiet_frames: int = 0
+    # Every render sleeps this long first, as a plugin's load or a slow render does.
+    delay_s: float = 0.0
 
 
 class SavedSounds:
@@ -182,6 +185,8 @@ class FakeInstrument:
         assert sound is not None
         if sound.render_failure is not None:
             return sound.render_failure
+        if sound.delay_s > 0.0:
+            time.sleep(sound.delay_s)
         count = self._render_counts.get(name, 0)
         self._render_counts[name] = count + 1
         amplitude = sound.amplitude + count * sound.drift
@@ -447,12 +452,16 @@ class FakeUnitDraft:
         self.directory = directory
         self._stem_suffix = stem_suffix
         self.described: dict[int, StemMeta] = {}
+        self.timing: tuple[float, float] | None = None
 
     def stem_path(self, index: int) -> Path:
         return self.directory / f"stem-{index}{self._stem_suffix}"
 
     def describe(self, index: int, status: StemStatus, peak_dbfs: float) -> None:
         self.described[index] = StemMeta(status, peak_dbfs)
+
+    def time(self, seconds: float, audio_seconds: float) -> None:
+        self.timing = (seconds, audio_seconds)
 
 
 class FakeRecordDraft:

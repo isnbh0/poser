@@ -387,7 +387,7 @@ def export_song(
             if changed := inputs.changed():
                 return InputsChanged(f"inputs changed: {', '.join(map(str, changed))}")
             loaded = load_song(inputs.song.path, formats)
-            results = _render(
+            results, _ = _render(
                 loaded,
                 store,
                 instruments,
