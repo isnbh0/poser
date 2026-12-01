@@ -1,12 +1,19 @@
 """Parallel rendering: units whose inputs are ready render concurrently, identical inputs render
-once, and the store a run leaves is the same however many units ran at once."""
+once, and the store a run leaves is the same however many units ran at once, except each unit's
+own render timing, which is wall time by design."""
 
+import importlib
 import json
+import sys
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from time import perf_counter
+from types import ModuleType
+from typing import cast, override
 
 import numpy as np
+import pytest
 from fakes import (
     FakeEffect,
     FakeInstrument,
@@ -14,18 +21,34 @@ from fakes import (
     FakeSound,
     NpyAudioFiles,
     TempScratch,
+    write_constant,
 )
 
 from poser.adapters.filestore import FileRenderStore, FileSongStore
 from poser.adapters.filesystem import native
+from poser.adapters.isolation import (
+    WorkerCrashedError,
+    WorkerPool,
+    WorkerTimedOutError,
+    run_isolated,
+)
 from poser.core.audio import measure_peak_dbfs, write_raw_audio
+from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, SongId, Suffix
 from poser.core.performance import perform
 from poser.core.planning import TrackUnit, plan, resolve_all
+from poser.core.ports import (
+    RenderFailure,
+    RenderFailureStatus,
+    RenderRequest,
+    WorkerTarget,
+)
 from poser.core.rendering import Rendered, TrackResult, render_song
+from poser.core.session import offer_workers
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
+from poser.core.watching import Watch
 
 SONG_ID = SongId("songs/demo.yaml")
 NOTE = (Note(beat=0, pitch=60, length=1, velocity=100),)
@@ -50,6 +73,83 @@ def delayed_instrument(delay_s: float) -> FakeInstrument:
         "fake",
         {sound: FakeSound(f"sound {sound}", identity=sound, delay_s=delay_s) for sound in SOUNDS},
     )
+
+
+STUB_WORKERS = """
+import time
+
+
+def job(job, report):
+    time.sleep(job["delay_s"])
+    return {"status": "ok"}
+"""
+
+
+@pytest.fixture
+def stub_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """A worker-target module on the test's and a worker child's path, as test_worker_pool's
+    fixture is: the child imports it by name, so a sound's delay runs where a plugin's cost
+    runs -- inside the worker, holding it for the whole delay."""
+    folder = tmp_path / "workers"
+    folder.mkdir()
+    (folder / "pool_stubs.py").write_text(STUB_WORKERS, encoding="utf-8", newline="\n")
+    monkeypatch.syspath_prepend(str(folder))
+    monkeypatch.setenv("PYTHONPATH", str(folder))
+    monkeypatch.delitem(sys.modules, "pool_stubs", raising=False)
+    return importlib.import_module("pool_stubs")
+
+
+class PooledFakeInstrument(FakeInstrument):
+    """A fake instrument whose renders serve through the run's pooled workers, as the pedalboard
+    instrument's do: every sound of this instrument is one plugin-set key, and the pool the
+    session is offered keeps `concurrency` warm workers per key -- the wiring the pedalboard
+    factory builds from the workspace's `[render] concurrency`.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        sounds: Mapping[str | None, FakeSound],
+        *,
+        target: WorkerTarget,
+        concurrency: int,
+        pool_key: str = "one plugin set",
+    ) -> None:
+        super().__init__(name, sounds)
+        self._target = target
+        self._concurrency = concurrency
+        self._pool_key = pool_key
+
+    @override
+    def render(self, request: RenderRequest) -> RenderFailure | None:
+        self.renders.append(request)
+        data = json_object(request.sound.payload.value())
+        assert data is not None
+        name = data["sound"]
+        assert name is None or isinstance(name, str)
+        sound = self._sound(name)
+        assert sound is not None
+        if sound.render_failure is not None:
+            return sound.render_failure
+        job: dict[str, JsonValue] = {"delay_s": sound.delay_s}
+        watch = Watch(start_s=30, phases=(("work", 30),), total_s=120)
+        workers = request.workers
+        if workers is None:
+            workers = offer_workers(lambda: WorkerPool(width=lambda _key: self._concurrency))
+        try:
+            # One key for every sound of the instrument, so every unit queues on one set.
+            if workers is None:
+                result = run_isolated(self._target, job, watch)
+            else:
+                result = workers.run(self._target, self._pool_key, job, watch)
+        except WorkerTimedOutError as error:
+            return RenderFailure(RenderFailureStatus.TIMED_OUT, str(error))
+        except WorkerCrashedError as error:
+            return RenderFailure(RenderFailureStatus.CRASHED, str(error))
+        if result != {"status": "ok"}:
+            return RenderFailure(RenderFailureStatus.CRASHED, f"the stub worker returned {result}")
+        write_constant(request.audio_path, request.performance.samples, sound.amplitude)
+        return None
 
 
 def render(
@@ -112,19 +212,29 @@ def without_unit_timing(files: dict[str, bytes]) -> dict[str, object]:
     return judged
 
 
-def test_four_units_take_about_one_unit_not_the_sum_of_four(tmp_path: Path) -> None:
-    """The wall-clock proof: four units of 0.4 s render in well under two units' time on the
-    default concurrency, so a silent regression to serial rendering fails the threshold."""
-    instrument = delayed_instrument(0.4)
+def test_four_units_of_one_plugin_key_take_about_one_unit_not_the_sum_of_four(
+    tmp_path: Path, stub_workers: ModuleType
+) -> None:
+    """The wall-clock proof on the production pooled path: four units that share one plugin-set
+    key render through the run's workers in well under two units' time, so a regression to one
+    warm worker per key -- which queued same-key units one at a time -- fails the threshold.
+    The instrument mirrors the pedalboard factory's wiring, building its offered pool with the
+    concurrency the render runs at."""
+    instrument = PooledFakeInstrument(
+        "fake",
+        {sound: FakeSound(f"sound {sound}", identity=sound, delay_s=0.4) for sound in SOUNDS},
+        target=cast("WorkerTarget", stub_workers.job),
+        concurrency=4,
+    )
     store = FakeRenderStore(tmp_path / "renders")
     began = perf_counter()
-    results = render(store, four_track_song(), instrument)
+    results = render(store, four_track_song(), instrument, concurrency=4)
     wall = perf_counter() - began
 
     assert all_rendered(results)
     assert len(instrument.renders) == 4
-    # Serially these units take at least 1.6 s; concurrent rendering, whatever the machine's
-    # CPU count above one, takes clearly less.
+    # Serially -- one warm worker for the shared key -- these units take at least 1.6 s;
+    # four warm workers of the one key serve them side by side in clearly less.
     assert wall < 1.2
 
 

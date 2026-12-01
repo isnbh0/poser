@@ -178,14 +178,16 @@ def test_the_guide_states_the_store_cleanup_liveness() -> None:
 
 
 def test_concurrent_rendering_is_documented() -> None:
-    """`[render] concurrency`, the dependency order it keeps, and the identical-input dedup:
-    the three facts a parallel render changes for a studio's reading."""
+    """`[render] concurrency`, the dependency order it keeps, the identical-input dedup, and
+    the determinism carve-out: what a parallel render changes for a studio's reading."""
     rendering = " ".join(section("Rendering").split())
     assert "`[render] concurrency`" in rendering
     assert "`concurrency = 1` renders serially" in rendering
     assert "once the stems it reads are published" in rendering
     assert "identical render inputs render once" in rendering
     assert "exactly as a serial run leaves it" in rendering
+    assert "unit's own `timing` in its `meta.json`" in rendering
+    assert "wall time by design" in rendering
 
 
 def section(heading: str) -> str:

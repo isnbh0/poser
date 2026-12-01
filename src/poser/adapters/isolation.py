@@ -434,8 +434,8 @@ def _end_worker(process: subprocess.Popen[bytes]) -> None:
 
 
 def _one_worker(_key: str) -> int:
-    """The width of every plugin-set key in this phase: one warm worker per key, serving its
-    jobs one at a time, exactly as the spawn path does."""
+    """The width of a pool built without a width callable: one warm worker per key, serving
+    its jobs one at a time."""
     return 1
 
 
@@ -714,10 +714,12 @@ class _WorkerSet:
     """One target and plugin-set key's workers: pre-warmed to the key's width at creation,
     lent one at a time, and replaced through a crash or a timeout.
 
-    Every worker spawns here, in the constructor, on the thread that builds the set -- the
-    session's main thread -- so no watcher is ever forked from a job's thread. A later phase
-    submits jobs from concurrent threads; it must keep spawning here, and only acquire and
-    release from its own.
+    Every worker spawns in the constructor, on the thread that builds the set -- whichever
+    thread first acquires the key, an executor thread now that units render concurrently.
+    That is safe as built: the parent's part of a spawn is a `Popen`, which is thread-safe,
+    and the one fork, the watcher's, happens in the single-threaded child, so no spawn ever
+    forks a busy process. Spawns and replacements stay on the thread that caused them;
+    acquire and release may come from any thread.
     """
 
     def __init__(self, target: Target, key: str, width: int) -> None:
@@ -758,7 +760,7 @@ class _WorkerSet:
         worker.kill()
         with self._changed:
             self._live.discard(worker)
-        # Spawned here, on this phase's calling thread, as every spawn of the set is.
+        # Spawned on this thread, the one that saw the loss, as every spawn of the set is.
         self._prewarm()
 
     def close(self) -> None:
@@ -775,17 +777,18 @@ class WorkerPool:
     """A run's pool of serve-mode workers, keyed by plugin-set key.
 
     An adapter builds the pool inside a song session, and the session's exit closes it: no
-    worker outlives the run that owns it. Its width for a key is the run's `[render]
-    concurrency`, one worker per key in this phase; the width names how many workers a key
-    keeps warm, and amortization is per worker. Every worker of a key spawns at that key's
-    first `acquire`, on the calling thread, before any job of the key runs -- the session's
-    renders run on the main thread, so that is where sets are built, and a later phase that
-    submits jobs from worker threads must establish each key on the main thread first and
-    only acquire and release from its own. A worker lost to a crash or a timeout is replaced
-    on the thread that saw the loss. Job submission may come from any thread; a job that
-    cannot be served at once waits for a worker of its key. One key names one plugin set and
-    one target, whose workers are spawned bound to it; a second target under the same key is
-    refused as the bug it is.
+    worker outlives the run that owns it. The width callable names how many workers a key
+    keeps warm, and amortization is per worker; the adapter that offers the run's pool wires
+    the run's `[render] concurrency` as the width, so units that share one key queue on that
+    many warm workers, and a pool built without a width keeps one worker per key. Every
+    worker of a key spawns at that key's first `acquire`, on the calling thread, before any
+    job of the key runs; since units render concurrently, that thread can be any executor
+    thread, which is safe as built -- the parent's part of a spawn is a `Popen`, and the only
+    fork, the watcher's, happens in the single-threaded child. A worker lost to a crash or a
+    timeout is replaced on the thread that saw the loss. Job submission may come from any
+    thread; a job that cannot be served at once waits for a worker of its key. One key names
+    one plugin set and one target, whose workers are spawned bound to it; a second target
+    under the same key is refused as the bug it is.
     """
 
     def __init__(self, width: Callable[[str], int] | None = None) -> None:

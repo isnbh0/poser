@@ -9,7 +9,7 @@ Serum's default patch does not repeat between renders, and its stems are still c
 import plistlib
 import threading
 import xml.parsers.expat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from importlib import metadata, resources
 from pathlib import Path
 from types import MappingProxyType
@@ -88,6 +88,7 @@ from poser.core.ports import (
     SoundFailure,
     SoundListing,
     WorkerPool,
+    default_concurrency,
 )
 from poser.core.session import offer_workers
 from poser.core.sounds import SoundEntry, SoundRef
@@ -131,6 +132,17 @@ def _effect_result(result: JsonValue) -> RenderFailure | None:
             return RenderFailure(RenderFailureStatus.LOAD_FAILED, detail)
         case _:
             return RenderFailure(RenderFailureStatus.CRASHED, MALFORMED_RESULT)
+
+
+def pooled(concurrency: int) -> Callable[[], WorkerPool]:
+    """The pool factory `[render] concurrency` wires: on the song session's first offer it
+    builds a worker pool whose width for every plugin-set key is `concurrency`, so units that
+    share one key serve through that many warm workers instead of queueing on one.
+
+    Building the factory builds no pool: `offer_workers` calls it at most once, inside the
+    session that owns whatever it starts.
+    """
+    return lambda: PooledWorkers(width=lambda _key: concurrency)
 
 
 def plugin_version(path: Path) -> str | None:
@@ -195,6 +207,7 @@ class PedalboardInstrument:
         patience: float,
         *,
         pooling: bool = True,
+        concurrency: int = default_concurrency(),
     ) -> None:
         if not formats:
             raise ValueError(f"instrument {config.name!r} needs at least one preset format")
@@ -208,6 +221,7 @@ class PedalboardInstrument:
         self._limits = limits
         self._patience = patience
         self._pooling = pooling
+        self._concurrency = concurrency
         self._lock = threading.Lock()
         self._configured: SourceScan | None = None
         self._saved: SourceScan | None = None
@@ -328,15 +342,17 @@ class PedalboardInstrument:
         """The run's worker pool this render serves through, or None for the fresh path.
 
         The request's own pool wins, so the render use case can pass the session's registry
-        per call. Otherwise the run's session is offered a pool this adapter builds: outside a
-        session there is no owner to close it, so the offer is None and the render is fresh.
-        `[render] pool = false` keeps every render of this instrument on the fresh path.
+        per call. Otherwise the run's session is offered a pool this adapter builds, of the
+        workspace's `[render] concurrency` warm workers per plugin-set key, so units that
+        share one key serve side by side: outside a session there is no owner to close it, so
+        the offer is None and the render is fresh. `[render] pool = false` keeps every render
+        of this instrument on the fresh path.
         """
         if not self._pooling:
             return None
         if request.workers is not None:
             return request.workers
-        return offer_workers(PooledWorkers)
+        return offer_workers(pooled(self._concurrency))
 
     def render(self, request: RenderRequest) -> RenderFailure | None:
         job = self._job(payload_state(request.sound.payload))
@@ -446,12 +462,14 @@ class PedalboardEffect:
         patience: float,
         *,
         pooling: bool = True,
+        concurrency: int = default_concurrency(),
     ) -> None:
         self._config = config
         self._scratch = scratch
         self._limits = limits
         self._patience = patience
         self._pooling = pooling
+        self._concurrency = concurrency
         self._plugin_version: tuple[str | None] | None = None
 
     @property
@@ -501,12 +519,13 @@ class PedalboardEffect:
 
         Effects keep no plugin between jobs -- a recipe's parameters are load-time, and a
         plugin's DSP carries between calls -- so a pooled effect worker amortizes the
-        interpreter and its imports, not the plugin's load. `[render] pool = false` keeps
-        every render of this effect on the fresh path.
+        interpreter and its imports, not the plugin's load. The pool's width for its key is
+        the workspace's `[render] concurrency`, as the instrument's is. `[render] pool =
+        false` keeps every render of this effect on the fresh path.
         """
         if not self._pooling:
             return None
-        return offer_workers(PooledWorkers)
+        return offer_workers(pooled(self._concurrency))
 
     def _pool_key(self) -> str:
         """The identity the effect's worker serves: the recipe's own, which covers its plugin,
@@ -692,6 +711,7 @@ def create(
         PedalboardLimits(),
         context.patience,
         pooling=context.pool,
+        concurrency=context.concurrency,
     )
 
 
@@ -705,5 +725,10 @@ def create_effect(
     check_platform()
     config = effect_from_options(name, options, context.root)
     return PedalboardEffect(
-        config, context.scratch, PedalboardLimits(), context.patience, pooling=context.pool
+        config,
+        context.scratch,
+        PedalboardLimits(),
+        context.patience,
+        pooling=context.pool,
+        concurrency=context.concurrency,
     )

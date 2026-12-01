@@ -108,8 +108,10 @@ Each song's results are under `renders/<song path>/`, such as `renders/songs/dem
   plan alone, so the stems a fresh render published survive until their analysis pins them. A
   stem that was ever analyzed keeps until its record is deleted, and poser has no way to
   delete a record. A record whose report cannot be read pins every object until the record is
-  repaired. The frozen `history/` records are never consulted: a stem only a legacy record
-  used may be collected while the record keeps its own mix audio, which is embedded in it.
+  repaired, and a forced render that fails deletes only units no keyed record pins, so a
+  record's stems never dangle. The frozen `history/` records are never consulted: a stem only
+  a legacy record used may be collected while the record keeps its own mix audio, which is
+  embedded in it.
 """
 
 
@@ -540,6 +542,12 @@ class FileSongStore:
         finally:
             _discard(self._fs, old)
             self._fs.sync(target.parent)
+
+    def pinned_keys(self) -> set[str] | None:
+        """Every unit key a keyed record pins, or None when a record's report cannot be read
+        and so every object must be treated as pinned: the one liveness `sweep`'s collection
+        walks, and what a failed forced render refuses to delete."""
+        return self._recorded_unit_keys()
 
     def remove_unit(self, key: str) -> None:
         _check_key(key)

@@ -30,11 +30,12 @@ adapter waits 1 s, then 4 s, after restoring the sound before it plays. A `save-
 renders once with no wait, so a preview of such a sound can start late while the saved sound is
 whole.
 
-A run's renders are served by persistent worker processes, one per plugin: the first render of
-a plugin starts a worker, which serves that run's later renders of the same plugin in the
-process it already loaded, so interpreter startup and poser's imports are paid once per run
-instead of once per stem. Effect and cycle-group renders share the same kind of worker
-process. A worker that dies mid-render, or stops making progress within its limits, is
+A run's renders are served by persistent worker processes, up to the workspace's `[render]
+concurrency` per plugin: the first render of a plugin starts that many workers, which serve the
+run's later renders of the same plugin in processes that already loaded it, so interpreter
+startup and poser's imports are paid once per worker instead of once per stem, and several
+renders of one plugin run side by side. Effect and cycle-group renders share the same kind of
+worker process. A worker that dies mid-render, or stops making progress within its limits, is
 replaced, and the interrupted render is retried once through a fresh process, exactly as a
 render that fails there is reported. `save-sound` never pools: it opens the plugin's window in
 a process of its own. `[render] pool = false` in `poser.toml` turns pooling off, so every

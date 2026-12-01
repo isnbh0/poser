@@ -424,6 +424,32 @@ def test_a_failed_forced_render_leaves_no_object_and_the_next_render_renders_aga
     assert [ok(again[LEAD]).cached, ok(again[BASS]).cached] == [True, False]
 
 
+def test_a_failed_forced_render_keeps_the_stems_a_record_pins(tmp_path: Path) -> None:
+    """The dangling-free law's forced-render edge: a keyed record pins its stems, so a forced
+    render that fails on a pinned unit leaves the stems, and the next analysis still reads
+    them -- while an unpinned unit's failure still deletes its stale object."""
+    setup = Setup(tmp_path)
+    song = make_song()
+    setup.render(song)
+    report = setup.analyze(song)
+    assert isinstance(report, CompleteReport)
+    record_key = report.record_key
+    failure = RenderFailure(RenderFailureStatus.CRASHED, "the worker died")
+    setup.instrument = make_instrument(pad=FakeSound("a pad", "pad", 0.2, render_failure=failure))
+
+    forced = by_name(setup.render(song, force=True))
+
+    assert failed(forced[BASS]).status is RenderFailureStatus.CRASHED
+    assert setup.has_stem(BASS), "the forced render deleted a stem the record pins"
+    assert setup.store.record_path(record_key).is_dir()
+
+    setup.instrument = make_instrument()
+    again = setup.analyze(song)
+
+    assert isinstance(again, CompleteReport)
+    assert again.record_key == record_key  # The pinned stems still answer the same analysis.
+
+
 def test_a_forced_render_renders_identical_nodes_once(tmp_path: Path) -> None:
     setup = Setup(tmp_path)
     song = Song(bpm=120, tracks=(Track("a", "fake", NOTE), Track("b", "fake", NOTE)))

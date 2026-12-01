@@ -135,7 +135,8 @@ Units whose upstream stems are ready render concurrently, up to `[render] concur
 serially). A unit starts only once the stems it reads are published, so a chain still renders in
 order, and nodes with identical render inputs render once and share their stems, so two tracks
 with the same sound and notes never race one store directory. A run leaves the store exactly as a
-serial run leaves it, and the summary line counts the same units either way.
+serial run leaves it — the one exception is each rendered unit's own `timing` in its `meta.json`,
+that run's wall time by design — and the summary line counts the same units either way.
 
 Exit codes, for both `render-song` and `analyze-song`:
 - 0: everything passed.

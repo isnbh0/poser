@@ -465,11 +465,16 @@ def _render_input(run: _RenderRun, unit: Planned) -> tuple[TrackResult, ...]:
         case DelayUnit():
             rendered = _one(_render_delay_node(run, unit))
     if isinstance(rendered, _Failed):
-        # A failed unit leaves nothing under its key, so a unit a forced render meant to measure
-        # again is removed, and a later run renders it again.
+        # A failed unit leaves nothing under its key, so a unit a forced render meant to
+        # measure again is removed, and a later run renders it again -- unless a keyed record
+        # pins the key: the record's stems must not dangle, so the unit keeps them and the
+        # next analysis reads them from the store. An unreadable report pins every key, as
+        # the sweep's liveness does.
         if stored is not None:
-            run.store.remove_unit(unit.key)
-            run.removed.add(unit.key)
+            pinned = run.store.pinned_keys()
+            if pinned is not None and unit.key not in pinned:
+                run.store.remove_unit(unit.key)
+                run.removed.add(unit.key)
         return tuple(NotRendered(name, rendered.status, rendered.detail) for name in unit.nodes)
     return _publish(
         run,

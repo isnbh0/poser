@@ -1085,6 +1085,12 @@ class SongStore(Protocol):
         record nor `plan_keys` reference. The caller holds the lock."""
         ...
 
+    def pinned_keys(self) -> set[str] | None:
+        """The unit keys the keyed records pin: the one liveness `sweep` collects by. None
+        when a keyed record's report cannot be read, so every published unit must count as
+        pinned, as it does for the sweep. The caller holds the lock."""
+        ...
+
     def find(self, key: str) -> StoredUnit | None:
         """The published unit with this key, or None."""
         ...

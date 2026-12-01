@@ -555,6 +555,11 @@ class FakeSongStore:
             del self.state.units[key]
             shutil.rmtree(self.directory / "units" / key, ignore_errors=True)
 
+    def pinned_keys(self) -> set[str] | None:
+        """Every unit key a published record's report names, or None when a report cannot be
+        read, as the file store answers: the one liveness `sweep` collects by."""
+        return self._recorded_unit_keys()
+
     def find(self, key: str) -> FakeStoredUnit | None:
         stems = self.state.units.get(key)
         if stems is None:
