@@ -16,7 +16,9 @@ A one-shot worker is the reference: one process per job, spawned fresh and throw
 imports, and a plugin's load are paid once per worker instead of once per job; its workers
 speak the same per-job protocol (job, result, and progress files, watched by the same policy)
 and are replaced through the fresh path when they die. The pool is a session's, closed by the
-session that owns it, and every worker spawns on the thread that builds its pool.
+session that owns it, and a key's workers spawn on the threads that need them: the key's
+first acquire, and, when its jobs would wait, the contenders that reserve the key's spare
+capacity -- up to the pool's width.
 """
 
 import contextlib
@@ -82,7 +84,7 @@ def create_pool(
     no options.
     """
     refuse_options(options)
-    return lambda: WorkerPool(width=lambda _key: context.concurrency)
+    return lambda: WorkerPool(width=context.concurrency)
 
 
 class WorkerLifetime(Protocol):
@@ -458,12 +460,6 @@ def _end_worker(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
-def _one_worker(_key: str) -> int:
-    """The width of a pool built without a width callable: one warm worker per key, serving
-    its jobs one at a time."""
-    return 1
-
-
 class PooledWorker:
     """One serve-mode worker: its child process, its marker reader, and its files.
 
@@ -476,8 +472,10 @@ class PooledWorker:
     joins to its stderr, so what a plugin prints cannot corrupt a marker.
 
     One job runs at a time: its set lends the worker to one caller, whose `run` reads the
-    marker before it returns. Spawning and killing happen on the thread that built the
-    worker's set, never on a job's thread.
+    marker before it returns. A worker spawns on the thread that caused it -- the key's
+    establishing thread, a contender's that reserved the width's spare capacity, or a job's
+    thread retiring a lost worker -- and is killed on the thread that saw the loss or runs
+    the close.
     """
 
     def __init__(self, target: Target) -> None:
@@ -747,30 +745,45 @@ class PooledWorker:
 
 
 class _WorkerSet:
-    """One target and plugin-set key's workers: pre-warmed to the key's width at creation,
-    lent one at a time, and replaced through a crash or a timeout.
+    """One target and plugin-set key's workers: one worker at the key's establishment, grown
+    on contention up to the key's width, lent one at a time, and replaced through a crash, a
+    timeout, or a failed job.
 
-    Every worker spawns in the constructor, on the thread that builds the set -- whichever
-    thread first acquires the key, an executor thread now that units render concurrently.
-    That is safe as built: the parent's part of a spawn is a `Popen`, which is thread-safe,
-    and the one fork, the watcher's, happens in the single-threaded child, so no spawn ever
-    forks a busy process. Spawns and replacements stay on the thread that caused them;
-    acquire and release may come from any thread.
+    A contender that finds no idle worker reserves spawn capacity under the set's condition's
+    lock -- a spawned-or-spawning counter against the width -- and spawns only while holding
+    a reservation, so N contending threads cannot all see the set under its width and
+    overshoot it. The key's first worker spawns on the thread that establishes the key, the
+    first acquire's; each grown worker spawns on the thread that reserved for it, and each
+    replacement on the thread that saw the loss. Growth from any contender's thread is safe
+    as built: the parent's part of a spawn is a `Popen`, which is thread-safe (`preexec_fn`,
+    the documented thread-unsafe member, is not used; `start_new_session` and `pass_fds`
+    are), and the one fork, the watcher's, happens in the freshly-exec'd, single-threaded
+    child -- an invariant to preserve, since `os.fork` in a multi-threaded process is
+    deprecated (3.12+). Acquire and release may come from any thread.
     """
 
     def __init__(self, target: Target, key: str, width: int) -> None:
         self._target = target
         self._key = key
+        self._width = width
         module, qualname = _target_address(target)
         self._serves = f"{module}.{qualname}"
         self._changed = threading.Condition()
         self._closed = False
+        self._reserved = 0  # Spawns started or starting, held against the width, under the lock.
         self._idle: deque[PooledWorker] = deque()
         self._live: set[PooledWorker] = set()
-        for _ in range(width):
-            self._prewarm()
+        # The key's first worker, on the establishing thread, before any job of the key runs;
+        # it goes idle for that first acquire to take.
+        self._spawn(lent=False)
 
-    def _prewarm(self) -> PooledWorker:
+    def _spawn(self, *, lent: bool) -> PooledWorker:
+        """Spawn one worker on the calling thread and return it, lent to the caller or left
+        idle for the next acquire.
+
+        Raises WorkerCrashedError once the set is closed -- killing a child that started
+        under a close, which the close's walk missed -- and waking whatever waits, so closing
+        a set never strands an acquire on workers that will never come back."""
         with self._changed:
             if self._closed:
                 raise WorkerCrashedError(f"the worker set for {self._key!r} is closed")
@@ -778,21 +791,42 @@ class _WorkerSet:
         worker._owner = self
         with self._changed:
             self._live.add(worker)
-            self._idle.append(worker)
+            closed = self._closed
+            if not closed and not lent:
+                self._idle.append(worker)
             self._changed.notify()
+        if closed:
+            with self._changed:
+                self._live.discard(worker)
+            worker.kill()
+            raise WorkerCrashedError(f"the worker set for {self._key!r} is closed")
         return worker
 
     def acquire(self) -> PooledWorker:
-        """Take a warm idle worker, waiting for one while every worker of the key is busy.
+        """Take an idle worker, waiting for one while every worker of the key is busy.
 
-        Raises WorkerCrashedError once the set is closed, waking whatever waits, so closing a
-        set never strands an acquire on workers that will never come back."""
+        A waiter that finds no idle worker reserves the width's spare capacity under the lock
+        and grows the set on its own thread, so no job waits for a spawn it could have
+        started; with the width reserved or reached, it waits for a release, a replacement,
+        or the close that wakes it. Raises WorkerCrashedError once the set is closed, waking
+        whatever waits, so closing a set never strands an acquire on workers that will never
+        come back."""
         with self._changed:
-            while not self._idle and not self._closed:
+            while True:
+                if self._closed:
+                    raise WorkerCrashedError(f"the worker set for {self._key!r} is closed")
+                if self._idle:
+                    return self._idle.popleft()
+                if self._reserved < self._width - len(self._live):
+                    self._reserved += 1
+                    break
                 self._changed.wait()
-            if not self._idle:
-                raise WorkerCrashedError(f"the worker set for {self._key!r} is closed")
-            return self._idle.popleft()
+        try:
+            return self._spawn(lent=True)
+        finally:
+            with self._changed:
+                self._reserved -= 1
+                self._changed.notify()
 
     def release(self, worker: PooledWorker) -> None:
         """Return a lent worker, for the next job of the key."""
@@ -801,15 +835,15 @@ class _WorkerSet:
             self._changed.notify()
 
     def retire(self, worker: PooledWorker) -> None:
-        """Kill a worker that failed a job, and pre-warm its replacement -- none once the set
-        is closed, where a spawned orphan would have nothing to reap it."""
+        """Kill a worker that failed a job, and spawn its replacement -- none once the set is
+        closed, where a spawned orphan would have nothing to reap it."""
         worker.kill()
         with self._changed:
             self._live.discard(worker)
             if self._closed:
                 return
         # Spawned on this thread, the one that saw the loss, as every spawn of the set is.
-        self._prewarm()
+        self._spawn(lent=False)
 
     def close(self) -> None:
         """Kill every live worker, whether lent or idle, and close the set: an acquire waiting
@@ -828,31 +862,32 @@ class WorkerPool:
     """A run's pool of serve-mode workers, keyed by plugin-set key.
 
     An adapter builds the pool inside a song session, and the session's exit closes it: no
-    worker outlives the run that owns it. The width callable names how many workers a key
-    keeps warm, and amortization is per worker; the adapter that offers the run's pool wires
-    the run's `[render] concurrency` as the width, so units that share one key queue on that
-    many warm workers, and a pool built without a width keeps one worker per key. Every
-    worker of a key spawns at that key's first `acquire`, on the calling thread, before any
-    job of the key runs; since units render concurrently, that thread can be any executor
-    thread, which is safe as built -- the parent's part of a spawn is a `Popen`, and the only
-    fork, the watcher's, happens in the single-threaded child. A worker lost to a crash or a
-    timeout is replaced on the thread that saw the loss. Job submission may come from any
-    thread; a job that cannot be served at once waits for a worker of its key. One key names
-    one plugin set and one target, whose workers are spawned bound to it; a second target
-    under the same key is refused as the bug it is.
+    worker outlives the run that owns it. The width, an int, names how many workers a key
+    grows to: a key's first job starts one worker, on the job's thread, and a job that would
+    wait for a busy key reserves the width's spare capacity and starts another on its own
+    thread, so steady-state processes track demand instead of the width times the keys;
+    amortization is per worker, and every worker of a key is bound to one target. Growth from
+    any contender's thread is safe as built -- the parent's part of a spawn is a `Popen`, and
+    the only fork, the watcher's, happens in the single-threaded child -- and a worker lost
+    to a crash, a timeout, or a failed job is replaced on the thread that saw the loss. Job
+    submission may come from any thread; a job that cannot be served at once waits for a
+    worker of its key. One key names one plugin set and one target; a second target under the
+    same key is refused as the bug it is.
     """
 
-    def __init__(self, width: Callable[[str], int] | None = None) -> None:
-        self._width_for = width if width is not None else _one_worker
+    def __init__(self, width: int = 1) -> None:
+        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+            raise ValueError(f"the pool width must be an int of at least 1, got {width!r}")
+        self._width = width
         self._pools: dict[str, _WorkerSet] = {}
         self._closed = False
         self._lock = threading.Lock()
 
     def acquire(self, target: Target, key: str) -> PooledWorker:
-        """Return a worker serving `key`, pre-warming its set on the calling thread.
+        """Return a worker serving `key`, establishing its set on the calling thread.
 
-        The first acquire of a key builds the target's whole warm set before it returns, so
-        no job waits for a spawn and no spawn happens inside a job. Raises ValueError for a
+        The first acquire of a key starts the target's first worker before it returns; later
+        acquires grow that set only when they would otherwise wait. Raises ValueError for a
         target a child cannot import, for a key another target already serves -- one key is
         one plugin set and one target -- and WorkerCrashedError after `close`.
         """
@@ -863,7 +898,7 @@ class WorkerPool:
                 raise WorkerCrashedError("the worker pool is closed")
             found = self._pools.get(key)
             if found is None:
-                found = _WorkerSet(target, key, self._width(key))
+                found = _WorkerSet(target, key, self._width)
                 self._pools[key] = found
             elif found._serves != set_key:
                 raise ValueError(
@@ -886,9 +921,12 @@ class WorkerPool:
         the fresh one-shot path, whose result decides the job. A failure there is the render's
         own error, as a second failure must be. A job that passes its watch is not re-run --
         the watch is the diagnosis that the work itself is stuck -- but its worker is replaced.
-        Anything else that unwinds the call mid-job -- a KeyboardInterrupt from the wait, an
-        OSError writing the job -- kills the worker instead of lending a still-busy one out
-        again, and its set replaces it, as a death does.
+        A job whose target raises is the render's own failure, reported as it is -- and its
+        worker is retired all the same: a target that raised may leave poisoned in-process
+        state, so a worker that failed a job is never re-lent, and every failed job costs one
+        respawn. Anything else that unwinds the call mid-job -- a KeyboardInterrupt from the
+        wait, an OSError writing the job -- kills the worker instead of lending a still-busy
+        one out again, and its set replaces it, as a death does.
         """
         worker = self.acquire(target, key)
         retired = False
@@ -908,7 +946,13 @@ class WorkerPool:
                 retired = True
                 raise
             except WorkerCrashedError:
-                # The target failed and a healthy worker said so; the finally lends it again.
+                # The target failed on this worker. Expected domain errors pay the respawn
+                # too: a failed instance is treated as poisoned, matching plugin-host
+                # practice, so repeated failures never hide behind one broken carrier.
+                found = worker._owner
+                if found is not None:
+                    found.retire(worker)
+                retired = True
                 raise
             except BaseException:
                 found = worker._owner
@@ -919,14 +963,6 @@ class WorkerPool:
         finally:
             if not retired:
                 self.release(worker)
-
-    def _width(self, key: str) -> int:
-        width = self._width_for(key)
-        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
-            raise ValueError(
-                f"the width of key {key!r} must be an int of at least 1, got {width!r}"
-            )
-        return width
 
     def close(self) -> None:
         """Terminate every worker the pool started, whether lent or idle. Idempotent."""

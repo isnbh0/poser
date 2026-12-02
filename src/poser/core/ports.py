@@ -211,8 +211,10 @@ class Scratch(Protocol):
 def default_concurrency() -> int:
     """The default `[render] concurrency`: the machine's CPU count, capped at four.
 
-    A unit render is a subprocess call, so more units at once than CPUs mostly adds waiting,
-    and a cap keeps a big machine from starting more plugins than its memory holds.
+    The cap bounds how many units render at once, since more units at once than CPUs mostly
+    adds waiting. It is not the memory bound it was once described as: the pooled workers
+    each plugin-set key keeps cost interpreter memory even while idle, and
+    `[render] pool = false` removes even that.
     """
     return min(os.cpu_count() or 1, 4)
 
@@ -289,8 +291,9 @@ class WorkerPool(Protocol):
 
     A render submits its job through the pool instead of a fresh process, so interpreter
     startup, imports, and a plugin's load are paid once per worker instead of once per job.
-    The pool serves one plugin-set key through workers whose count its width names, and a job
-    it cannot serve at once waits for one. It holds the fresh one-shot path's contract: the
+    The pool serves one plugin-set key through workers it grows up to its width -- the key's
+    first job starts one, and a job that would wait starts another -- and a job at the width
+    waits for one. It holds the fresh one-shot path's contract: the
     job's watch bounds every wait, a worker that stops progressing is stopped, and a worker
     that dies mid-job is replaced while its job re-runs once through the fresh path. The pool
     is the song session's to close, and nothing it starts outlives the session. A None pool

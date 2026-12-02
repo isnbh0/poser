@@ -231,11 +231,15 @@ out on any machine. On a slow machine, `[render] patience` in `poser.toml` multi
 Defects fail the analysis: `silent`, for a node or the mix; `clipping`, for mix samples beyond
 full scale; and `headroom`, for a mix peak above -1 dBFS.
 
-Renders are served by persistent workers, up to `[render] concurrency` per plugin-set key, so
-poser's interpreter and imports load once per run instead of once per stem; a plugin loads per
-render unless the instrument declares `keep = true` and passes the worker's restoration check,
-and `[render] pool = false` in `poser.toml` turns pooling off, so every render starts a fresh
-process as before. A render's limits, patience, and failure statuses are the same either way.
+Renders are served by persistent workers, up to `[render] concurrency` per plugin-set key: a
+key's first job starts one worker, and more start only when jobs would wait for one, so
+poser's interpreter and imports load once per run instead of once per stem. A worker that
+dies, stops making progress within its limits, or failed a job is replaced. A cycle group's
+jobs are keyed by its members' plugin identities, so groups of different members do not share
+one. A plugin loads per render unless the instrument declares `keep = true` and passes the
+worker's restoration check, and `[render] pool = false` in `poser.toml` turns pooling off, so
+every render starts a fresh process as before. A render's limits, patience, and failure
+statuses are the same either way.
 
 ## Verified delivery
 

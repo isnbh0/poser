@@ -2,8 +2,9 @@
 song session that owns a run's workers, and the port the render requests carry.
 
 The plugin-free tests drive a stub child program, as `test_isolation.py` does, and count the
-children it spawns by wrapping `subprocess.Popen`. A pool's workers all spawn on the thread
-that builds their set, so the counting wrapper also records the spawning thread.
+children it spawns by wrapping `subprocess.Popen`. A pool's workers spawn on the threads that
+cause them -- the establishing thread, a reserving contender's, a retiring job's -- so the
+counting wrapper also records the spawning thread.
 """
 
 import functools
@@ -36,10 +37,13 @@ from poser.compose import Composition, adapter_context, parse_config
 from poser.core import session as session_module
 from poser.core.audio import Audio
 from poser.core.jsonvalue import Json, JsonValue, json_object
-from poser.core.names import Identifier, SongId
+from poser.core.names import Identifier, NodeName, SongId
 from poser.core.performance import NoteOff, NoteOn, Performance, performance_to_data
 from poser.core.ports import (
+    DelayMember,
+    EffectMember,
     EffectRenderRequest,
+    GroupRenderRequest,
     RenderRequest,
     ResolvedEffect,
     ResolvedSound,
@@ -223,16 +227,16 @@ def test_three_jobs_of_one_key_spawn_one_child(
     assert [line.split()[1] for line in lines] == ["0", "1", "2"]
 
 
-def test_width_two_pre_warms_two_children_and_serves_from_both(
+def test_width_two_starts_one_worker_and_grows_to_two_under_contention(
     job: Job, spawns: list[threading.Thread], tmp_path: Path
 ) -> None:
     log = tmp_path / "serve.log"
-    pool = WorkerPool(width=lambda key: 2)
+    pool = WorkerPool(width=2)
     try:
         worker = pool.acquire(job, KEY)
-        # Pre-warmed before any job ran: both children exist at the first acquire, and the
-        # acquire returned one of them instead of spawning inside a job.
-        assert len(spawns) == 2
+        # One worker at establishment, on the acquiring thread -- not the width.
+        assert len(spawns) == 1
+        assert spawns[0] is threading.main_thread()
         pool.release(worker)
         results: list[int] = []
 
@@ -250,20 +254,58 @@ def test_width_two_pre_warms_two_children_and_serves_from_both(
             thread.start()
         for thread in threads:
             thread.join(30)
+        assert all(not thread.is_alive() for thread in threads)
         assert len(results) == 2
         assert len(set(results)) == 2  # distributed, no third child
     finally:
         pool.close()
     assert len(spawns) == 2
-    assert all(thread is threading.main_thread() for thread in spawns)
+    # The second worker grew on the contender's thread that reserved the spare capacity.
+    assert spawns[1] is not threading.main_thread()
+
+
+def test_a_key_grows_to_its_width_only_when_jobs_would_wait(
+    job: Job, spawns: list[threading.Thread], tmp_path: Path
+) -> None:
+    """Lazy growth: the key's first job starts one worker, three jobs that arrive together
+    grow the set to the width, and closing the pool leaves no orphan behind."""
+    log = tmp_path / "serve.log"
+    pool = WorkerPool(width=3)
+    pids: set[int] = set()
+    try:
+        first = pool.acquire(job, KEY)
+        assert len(spawns) == 1  # the key's first job starts one worker, not the width
+        pool.release(first)
+
+        def render(name: str) -> None:
+            rendered = pool.run(
+                job,
+                KEY,
+                {"kind": "note", "log": str(log), "name": name, "delay_s": 0.5},
+                PATIENT,
+            )
+            pids.add(served(rendered)["pid"])
+
+        threads = [threading.Thread(target=render, args=(str(index),)) for index in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        assert all(not thread.is_alive() for thread in threads)
+        assert len(pids) == 3  # three children grew under contention; every job completed
+    finally:
+        pool.close()
+    assert len(spawns) == 3
+    for pid in sorted(pids):
+        wait_until_gone(pid)  # closing the pool left no orphans
 
 
 def test_jobs_from_worker_threads_spawn_nothing_new(
     job: Job, spawns: list[threading.Thread]
 ) -> None:
-    """Jobs that threads submit for keys the pool already serves spawn nothing: a key's set is
-    built at its first acquire, on the session's main thread, and that is where every worker
-    of the key spawns."""
+    """Jobs that threads submit for keys the pool already serves spawn nothing: the key's
+    first worker starts at its first acquire, on the session's main thread, and uncontended
+    jobs -- width 1 here -- start no more."""
     pool = WorkerPool()
     try:
         pool.run(job, KEY, {"kind": "echo", "n": 0}, PATIENT)  # establishes the key
@@ -332,7 +374,7 @@ def test_a_worker_that_dies_mid_job_is_replaced_and_the_job_completes_fresh(
     finally:
         pool.close()
     assert after != warm  # the dead worker's replacement serves the run
-    assert len(spawns) == 2  # the warm worker and its pre-warmed replacement; the one-shot
+    assert len(spawns) == 2  # the warm worker, and its replacement; the one-shot
     # retry that completed the job spawns a non-serve child the fixture does not count
     assert [line.split()[1] for line in log.read_text(encoding="utf-8").splitlines()] == [
         "warm",
@@ -366,16 +408,38 @@ def test_a_timed_out_worker_is_stopped_and_replaced(
     assert len(spawns) == 2
 
 
-def test_a_failed_job_is_a_crash_and_keeps_the_worker(job: Job) -> None:
+def test_a_failed_job_is_a_crash_and_retires_the_worker(
+    job: Job, spawns: list[threading.Thread], tmp_path: Path
+) -> None:
+    """A worker whose target raised is never re-lent: it is killed and replaced, as a crashed
+    or timed-out one is, and the failure is still the job's own `WorkerCrashedError`."""
+    log = tmp_path / "serve.log"
     pool = WorkerPool()
     try:
-        pool.run(job, KEY, {"kind": "echo", "n": 0}, PATIENT)
+        warm = served(
+            pool.run(job, KEY, {"kind": "note", "log": str(log), "name": "warm"}, PATIENT)
+        )["pid"]
         with pytest.raises(WorkerCrashedError, match=r"the target broke$"):
             pool.run(job, KEY, {"kind": "fail"}, PATIENT)
-        after = pool.run(job, KEY, {"kind": "echo", "n": 1}, PATIENT)
+        wait_until_gone(warm)  # the worker that raised is gone, not kept
+        after = served(
+            pool.run(job, KEY, {"kind": "note", "log": str(log), "name": "after"}, PATIENT)
+        )["pid"]
+        assert after != warm  # the replacement serves the run
     finally:
         pool.close()
-    assert after == {"job": {"n": 1}}  # the worker survived the failed job and served again
+    assert len(spawns) == 2  # the warm worker and its replacement; no one-shot retry, since
+    # the failure was the target's own `error` marker, not the worker's death
+
+
+def test_the_width_is_an_int_of_at_least_one() -> None:
+    """`WorkerPool` takes its width as an int -- the per-key callable is gone -- and refuses
+    anything else at construction, before a render can depend on it."""
+    pool = WorkerPool(width=2)
+    pool.close()
+    for refused in (0, True, 1.5, "3"):
+        with pytest.raises(ValueError, match="the pool width must be an int of at least 1"):
+            WorkerPool(width=cast("int", refused))
 
 
 def test_a_pool_refuses_work_after_it_is_closed(job: Job) -> None:
@@ -544,6 +608,38 @@ def test_the_port_refuses_a_value_that_is_not_a_pool(
 
 def test_a_stub_pool_meets_the_port() -> None:
     assert isinstance(StubPool(), WorkerPoolPort)
+
+
+def _group_request(identities: tuple[str, ...], delays: int) -> GroupRenderRequest:
+    """A cycle group of `len(identities)` effect members and `delays` delay members, whole
+    enough to build: frames, outputs, and empty wires, since only the members reach the key."""
+    members: list[EffectMember | DelayMember] = [
+        EffectMember(
+            NodeName(f"effect-{index}"),
+            ResolvedEffect("drive", identity, Json.of({})),
+            _audio(),
+        )
+        for index, identity in enumerate(identities)
+    ]
+    members.extend(DelayMember(NodeName(f"delay-{index}"), 64, _audio()) for index in range(delays))
+    return GroupRenderRequest(
+        frames=64,
+        members=tuple(members),
+        wires=(),
+        outputs=tuple((member.name, Path(f"{member.name}.npy")) for member in members),
+    )
+
+
+def test_a_group_s_pool_key_names_its_member_identities() -> None:
+    """The derived key: two groups of the same members share one worker set, whatever order
+    their members arrive in, and different members, or a different count of delays, do not."""
+    from poser.adapters.pedalboard.instrument import _group_pool_key
+
+    one = _group_pool_key(_group_request(("a", "b"), delays=1))
+    assert one == _group_pool_key(_group_request(("b", "a"), delays=1))  # order is not identity
+    assert one != _group_pool_key(_group_request(("a", "c"), delays=1))
+    assert one != _group_pool_key(_group_request(("a", "b"), delays=2))  # delays are members
+    assert one != "cycle-group"  # the constant key is gone
 
 
 def _performance() -> Performance:

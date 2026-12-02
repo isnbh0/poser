@@ -3,6 +3,7 @@
 import dataclasses
 import re
 import tomllib
+from importlib import resources
 from pathlib import Path
 from typing import cast
 
@@ -19,7 +20,7 @@ from poser.core.graph import Graph
 from poser.core.guide import FIRST_INSTRUMENT_PLACEHOLDER
 from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
-from poser.core.ports import AdapterContext, ResolvedSound
+from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
 from poser.core.rules import MAX_SONG_S
 from poser.core.song import Song, SongError, parse_song
@@ -210,6 +211,43 @@ def test_pooling_is_documented_as_one_request_carried_channel() -> None:
     assert "`[render] pool = false`" in guide
     assert "every render starts a fresh process" in guide
     assert "one per plugin by default" not in guide
+
+
+def pedalboard_guide() -> str:
+    """The pedalboard adapter's own guide, which reads package data only."""
+    return (
+        resources.files("poser.adapters.pedalboard")
+        .joinpath("guide.md")
+        .read_text(encoding="utf-8")
+    )
+
+
+def test_the_pool_grows_lazily_and_retires_a_failed_worker() -> None:
+    """Both guides' pool paragraphs state lazy growth to the width, the derived cycle-group
+    key, and retire-on-error: what the mechanism does, not the eager pre-warm it replaced."""
+    core = " ".join(GUIDE.split())
+    assert "a key's first job starts one worker" in core
+    assert "more start only when jobs would wait" in core
+    assert "failed a job is replaced" in core
+    assert "keyed by its members' plugin identities" in core
+    adapter = " ".join(pedalboard_guide().split())
+    assert "a plugin's first render starts one worker" in adapter
+    assert "more start only when renders of the same plugin would wait" in adapter
+    assert "keyed by its members' plugin identities" in adapter
+    assert "never asked to serve another render" in adapter
+    assert "starts that many workers" not in adapter
+
+
+def test_the_concurrency_cap_claims_what_it_bounds() -> None:
+    """`default_concurrency`'s docstring states the true bound: units rendering at once, not
+    the pooled workers' idle interpreter memory, which only `[render] pool = false` removes.
+    The guide repeats no memory claim to pin."""
+    doc = " ".join((default_concurrency.__doc__ or "").split())
+    assert "bounds how many units render at once" in doc
+    assert "cost interpreter memory even while idle" in doc
+    assert "`[render] pool = false` removes even that" in doc
+    assert "memory holds" not in doc
+    assert "memory" not in " ".join(section("Rendering").split())
 
 
 def test_the_pool_crosses_the_boundary_as_a_request_value() -> None:

@@ -232,7 +232,7 @@ def test_four_units_of_one_plugin_key_take_about_one_unit_not_the_sum_of_four(
         four_track_song(),
         instrument,
         concurrency=4,
-        workers_factory=lambda: WorkerPool(width=lambda _key: 4),
+        workers_factory=lambda: WorkerPool(width=4),
     )
     wall = perf_counter() - began
 

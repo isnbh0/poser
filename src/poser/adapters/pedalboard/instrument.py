@@ -141,7 +141,7 @@ def pooled(concurrency: int) -> Callable[[], WorkerPool]:
     a render use case registers the factory's product, inside the song session that owns the
     result.
     """
-    return lambda: PooledWorkers(width=lambda _key: concurrency)
+    return lambda: PooledWorkers(width=concurrency)
 
 
 def plugin_version(path: Path) -> str | None:
@@ -625,12 +625,24 @@ class PedalboardEffect:
                 if workers is None or watch is None:
                     result = run_isolated(render_group_job, job, watch)
                 else:
-                    result = workers.run(render_group_job, "cycle-group", job, watch)
+                    result = workers.run(render_group_job, _group_pool_key(request), job, watch)
         except WorkerTimedOutError as error:
             return _timed_out(error, self._patience)
         except WorkerCrashedError as error:
             return RenderFailure(RenderFailureStatus.CRASHED, str(error))
         return _effect_result(result)
+
+
+def _group_pool_key(request: GroupRenderRequest) -> str:
+    """The plugin-set key a group's job serves: its members' recipe identities, sorted, with
+    one `delay` per delay member, digested as cache keys digest lists. The key names the
+    plugin set, as the protocol says, so two groups of the same members share workers and
+    different ones do not; a pool key is not an artifact address, so no cache key changes."""
+    identities = sorted(
+        member.recipe.identity for member in request.members if isinstance(member, EffectMember)
+    )
+    identities.extend("delay" for member in request.members if isinstance(member, DelayMember))
+    return digest(list(identities))
 
 
 def _preset_format(owner: str, entry: str) -> PresetFormat:

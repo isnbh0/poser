@@ -7,6 +7,7 @@ the worker starts reports its own PID with `os.getpid()`.
 
 import _thread
 import contextlib
+import functools
 import importlib
 import os
 import signal
@@ -25,9 +26,12 @@ from interpreter import start_python
 
 from poser.adapters import isolation
 from poser.adapters.isolation import (
+    SERVE_FLAG,
+    PooledWorker,
     Report,
     WorkerCrashedError,
     WorkerTimedOutError,
+    _WorkerSet,
     check_platform,
     run_isolated,
 )
@@ -535,6 +539,130 @@ def test_the_worker_dies_with_the_process_that_started_it(
     for pid in survivors:
         kill(pid)  # Still running, so its PID still names it.
     assert not survivors
+
+
+def read_pid(pid_file: Path) -> int:
+    """Wait for the file to name one PID, and return it."""
+    deadline = time.monotonic() + 30
+    while not pid_file.exists():
+        assert time.monotonic() < deadline, f"{pid_file.name} was never written"
+        time.sleep(0.05)
+    return int(pid_file.read_text(encoding="utf-8"))
+
+
+def group_exists(pgid: int) -> bool:
+    """Whether any live process still belongs to the group `pgid` names. macOS refuses
+    `killpg` with EPERM when every member is a zombie, which, like ESRCH, means nothing is
+    left -- the same suppression `_end_worker` applies."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # macOS: every member of the group is a zombie.
+        return False
+    return True
+
+
+def group_ended(pgid: int) -> bool:
+    """Poll for up to 30 seconds until no live process belongs to `pgid`, and return whether
+    it ended -- bounded, never an unbounded join."""
+    deadline = time.monotonic() + 30
+    while group_exists(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the lifeline is POSIX; a Windows serve worker is held by its Job Object, whose "
+    "handle closing ends it -- covered by the job's own tests",
+)
+def test_a_sigkilled_poser_leaves_no_serve_worker_alive(
+    workers: ModuleType, tmp_path: Path
+) -> None:
+    """SIGKILL gives poser no chance to close anything, so the serve child's lifeline must do
+    the work: the child's watcher sees the pipe end and kills the child's whole process
+    group, polled here under a bounded deadline."""
+    script = tmp_path / "serve-parent.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import tempfile, time",
+                f"tempfile.tempdir = {str(tmp_path / 'serve-temp')!r}",
+                "from pathlib import Path",
+                "import isolation_workers",
+                "from poser.adapters.isolation import PooledWorker",
+                "worker = PooledWorker(isolation_workers.done)",
+                f"Path({str(tmp_path / 'serve-pid')!r}).write_text(str(worker._process.pid))",
+                "time.sleep(300)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (tmp_path / "serve-temp").mkdir()
+    with start_python(str(script)) as parent:
+        try:
+            serve_pid = read_pid(tmp_path / "serve-pid")
+        finally:
+            parent.kill()  # SIGKILL: no handler, no cleanup, only the lifeline left.
+    assert group_ended(serve_pid), f"the serve group {serve_pid} outlived a SIGKilled poser"
+
+
+@pytest.fixture
+def serve_spawns(monkeypatch: pytest.MonkeyPatch) -> list[threading.Thread]:
+    """The threads that spawned serve workers, in spawn order, while the fixture is up."""
+    real = functools.partial(subprocess.Popen)
+    serve: list[threading.Thread] = []
+
+    def counting(command: list[str], *args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        if SERVE_FLAG in command:
+            serve.append(threading.current_thread())
+        return cast("subprocess.Popen[bytes]", real(command, *args, **kwargs))
+
+    monkeypatch.setattr(subprocess, "Popen", counting)
+    return serve
+
+
+def test_contending_acquires_never_overshoot_the_width(
+    workers: ModuleType, serve_spawns: list[threading.Thread]
+) -> None:
+    """The capacity-reservation guard: four threads acquiring a fresh width-2 set at once
+    start exactly one child more than the set established with. Without the reservation,
+    made under the lock before a contender releases to spawn, they could all see the set
+    under its width and overshoot it."""
+    key = "probe"
+    worker_set = _WorkerSet(target(workers, "done"), key, 2)
+    acquired: list[PooledWorker] = []
+    refused: list[Exception] = []
+    barrier = threading.Barrier(4, timeout=30)
+
+    def contend() -> None:
+        try:
+            barrier.wait()
+            acquired.append(worker_set.acquire())
+        except WorkerCrashedError as error:  # the close below is what wakes the waiters
+            refused.append(error)
+
+    threads = [threading.Thread(target=contend) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 30
+    while len(acquired) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(acquired) == 2  # the width is reached; the other two wait
+    assert len(serve_spawns) == 2  # the establishing worker and one grown one -- never more
+    assert len({worker._process.pid for worker in acquired}) == 2
+    worker_set.close()
+    for thread in threads:
+        thread.join(30)
+    assert all(not thread.is_alive() for thread in threads)
+    assert len(refused) == 2  # the two waiters woke into the close and said so
+    for worker in acquired:
+        wait_until_gone(worker._process.pid)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Job Objects are Windows")
