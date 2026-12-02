@@ -19,6 +19,7 @@ from poser.cli.common import (
     command,
     fail,
     load_composition,
+    progress,
 )
 from poser.cli.workspace import WorkspaceError, fill_path_options, song_id
 from poser.core.analysis import analyze_song, report_json
@@ -124,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             record_writer,
             tools,
             effects=effects,
+            notify=progress(PROG),
         )
     except SongError as error:
         fail(PROG, error)

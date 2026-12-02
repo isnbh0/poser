@@ -690,6 +690,23 @@ class FakeSongStore:
     def record_path(self, record_key: str) -> Path:
         return self.records() / record_key
 
+    def record_keys(self) -> tuple[str, ...]:
+        """The published keyed records' keys, sorted. Drafts are none of them."""
+        records = self.records()
+        if not records.is_dir():
+            return ()
+        return tuple(
+            sorted(
+                entry.name
+                for entry in records.iterdir()
+                if not entry.name.startswith(".tmp-") and entry.is_dir()
+            )
+        )
+
+    def latest_key(self) -> str | None:
+        """The current record's key, or None, as the file store reads its own link."""
+        return self.state.latest
+
     def point_latest(self, record_key: str) -> None:
         self.state.latest = record_key
 
@@ -699,6 +716,26 @@ class FakeSongStore:
 
     def clear_latest(self) -> None:
         self.state.latest = None
+
+    def prune_records(self, keep: int, protected: str | None = None) -> list[str]:
+        """Delete all but the newest `keep` keyed records, oldest first, as the file store
+        orders them: directory mtime with the key as the tie-break. The protected key, drafts,
+        and legacy history are never deleted; `keep` below one raises, as the file store's
+        does."""
+        if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+            raise ValueError(f"keep must be a whole number of at least one, got {keep!r}")
+        records = self.records()
+        if not records.is_dir():
+            return []
+        ordered = sorted(
+            (entry.stat().st_mtime_ns, entry.name)
+            for entry in records.iterdir()
+            if not entry.name.startswith(".tmp-") and entry.is_dir()
+        )
+        doomed = [key for _, key in ordered[: max(len(ordered) - keep, 0)] if key != protected]
+        for key in doomed:
+            shutil.rmtree(records / key)
+        return doomed
 
 
 class FakeRenderStore:

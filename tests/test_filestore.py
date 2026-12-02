@@ -1,6 +1,7 @@
 """Tests for the render store on the filesystem."""
 
 import json
+import os
 import sys
 from collections.abc import Callable, Collection, Generator
 from contextlib import AbstractContextManager, contextmanager
@@ -1275,6 +1276,113 @@ def test_guide_names_each_kept_directory(tmp_path: Path) -> None:
     for directory in ("objects/", "`latest`", "records/", "history/"):
         assert directory in guide
     assert "latest/audio/mix.wav" in guide
+
+
+PRUNE_KEYS = sorted(("1" * 64, "2" * 64, "3" * 64, "4" * 64))
+
+
+def publish_record(song: FileSongStore, key: str, text: str) -> None:
+    """Publish a keyed record holding one `song.yaml` and a report naming itself."""
+    with song.write_record(text, YAML, record_key=key, latest=True) as record:
+        record.path("report.json").write_text(
+            json.dumps({"record_key": key}), encoding="utf-8", newline="\n"
+        )
+
+
+def age_records(song: FileSongStore, keys: list[str], start: int = 1_000_000_000) -> None:
+    """Give the keyed records fixed mtimes, ascending in `keys`' order, so prune's order is
+    deterministic however fast the publishes were."""
+    for index, key in enumerate(keys):
+        os.utime(song.record_path(key), (start + index, start + index))
+
+
+def test_prune_keeps_the_newest_and_the_order_is_stable(tmp_path: Path) -> None:
+    """Prune deletes all but the newest `keep` keyed records, oldest first, and deletes
+    nothing the second time: a keyed record's directory is written once, so rewriting a file
+    inside it moves no directory mtime and the order is stable."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    for key in PRUNE_KEYS:
+        publish_record(song, key, "song")
+    age_records(song, PRUNE_KEYS)
+
+    with song.lock():
+        assert song.prune_records(2) == PRUNE_KEYS[:2]
+    assert not song.record_path(PRUNE_KEYS[0]).exists()
+    assert not song.record_path(PRUNE_KEYS[1]).exists()
+    assert song.record_path(PRUNE_KEYS[2]).is_dir()
+    assert song.record_path(PRUNE_KEYS[3]).is_dir()
+    (song.record_path(PRUNE_KEYS[3]) / "song.yaml").write_text(
+        "rewritten", encoding="utf-8", newline="\n"
+    )
+    with song.lock():
+        assert song.prune_records(2) == []
+    assert song.record_path(PRUNE_KEYS[2]).is_dir()
+
+
+def test_prune_never_deletes_the_protected_drafts_or_history(tmp_path: Path) -> None:
+    """The `latest` target survives even when oldest and is not counted in `keep`; a draft and
+    the frozen `history/` are out of bounds, and so is anything that is not a keyed record."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    song_dir = tmp_path / "renders" / "songs" / "a.yaml"
+    for key in PRUNE_KEYS:
+        publish_record(song, key, "song")
+    age_records(song, PRUNE_KEYS)
+    draft = song_dir / "records" / f".tmp-records-{PRUNE_KEYS[0]}"
+    draft.mkdir()
+    (song_dir / "history" / "1").mkdir(parents=True)
+    (song_dir / "history" / "1" / "old.wav").write_bytes(b"old")
+    (song_dir / "records" / "not-a-record").mkdir()
+    song.point_latest(PRUNE_KEYS[0])
+
+    with song.lock():
+        assert song.prune_records(2, song.latest_key()) == [PRUNE_KEYS[1]]
+    assert song.record_path(PRUNE_KEYS[0]).is_dir(), "prune deleted the protected record"
+    assert song.record_path(PRUNE_KEYS[2]).is_dir()
+    assert song.record_path(PRUNE_KEYS[3]).is_dir()
+    assert draft.is_dir(), "prune deleted a draft"
+    assert (song_dir / "history" / "1" / "old.wav").is_file(), "prune entered history"
+    assert (song_dir / "records" / "not-a-record").is_dir()
+    with pytest.raises(ValueError, match="keep must be a whole number"):
+        song.prune_records(0)
+    with pytest.raises(ValueError, match="64 lowercase hex"):
+        song.prune_records(1, "not-a-key")
+
+
+def test_a_pruned_record_s_stems_are_collected_by_the_next_walk(tmp_path: Path) -> None:
+    """Prune deletes whole records, so the dangling-free law holds: the stems a pruned record
+    pinned are collected by the next store-changing walk, and the kept records' stems still
+    resolve."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"pruned stem")
+    publish(song, KEY_B, b"kept stem")
+    for key, record_key in ((KEY_A, RECORD_A), (KEY_B, RECORD_B)):
+        with song.write_record("song", YAML, record_key=record_key, latest=True) as record:
+            record.path("report.json").write_text(
+                report_naming(key), encoding="utf-8", newline="\n"
+            )
+    age_records(song, [RECORD_A, RECORD_B])
+
+    with song.lock():
+        song.clear_latest()
+        assert song.prune_records(1) == [RECORD_A]
+        song.sweep(set())
+    assert song.find(KEY_A) is None, "a pruned record's stems survived the walk"
+    kept = song.find(KEY_B)
+    assert kept is not None
+    assert kept.stem_path(0).read_bytes() == b"kept stem"
+
+
+def test_latest_key_reads_the_link_the_store_made(tmp_path: Path) -> None:
+    """`latest_key` answers the key the store's own link names, and None when there is no
+    `latest`; the core never parses a link itself."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    assert song.latest_key() is None
+    publish_record(song, RECORD_A, "song")
+    assert song.latest_key() == RECORD_A
+    song.clear_latest()
+    assert song.latest_key() is None
+    song.point_latest(RECORD_A)
+    assert song.latest_key() == RECORD_A
 
 
 def test_records_and_unit_metadata_are_utf_8_with_lf(tmp_path: Path) -> None:

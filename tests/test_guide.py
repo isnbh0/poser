@@ -173,9 +173,31 @@ def test_the_guide_states_the_store_cleanup_liveness() -> None:
     assert "sweeps drafts only, never stems" in analysis
     assert "publishes nothing skips its cleanup walks" in analysis
     assert "no keyed record names and no current plan names" in analysis
-    assert "poser never deletes records" in analysis
+    assert "a record keeps until `prune-records` deletes it" in analysis
     assert "pins every object until the record is repaired" in analysis
     assert "mix audio is embedded in the record" in analysis
+
+
+def test_the_guide_states_the_record_lifecycle() -> None:
+    """The prune command, its default and its protected set, the mtime order and its two
+    documented ways to move, and the manual-`rm` safety note."""
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "`uv run prune-records <song>` keeps the newest `[store] keep_records`" in analysis
+    assert "3 by default; `--keep N` overrides" in analysis
+    assert "deleting the rest oldest first" in analysis
+    assert "never deletes the record `latest` links to" in analysis
+    assert "a healed record counts as newly written" in analysis
+    assert "a backup restore can scramble the order" in analysis
+    assert "content-addressed and re-publishable" in analysis
+    assert "Removing a record by hand" in analysis
+
+
+def test_the_guide_states_the_latest_restore() -> None:
+    """A failed run that publishes no record puts back the record that was current when it
+    began, and says so when that record is gone."""
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "relinks `latest` to the record that was current when the run began" in analysis
+    assert "`latest` stays absent and the run says so" in analysis
 
 
 def test_the_guide_states_the_analysis_identity_and_record_healing() -> None:

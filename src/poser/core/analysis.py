@@ -46,7 +46,7 @@ from poser.core.ports import (
     Visualizer,
     WorkerPool,
 )
-from poser.core.rendering import require_stem_format
+from poser.core.rendering import Notify, ignore_progress, require_stem_format
 from poser.core.report import (
     BANDS,
     MIX_NAME,
@@ -67,7 +67,7 @@ from poser.core.report import (
     silent_defects,
     span_dbfs,
 )
-from poser.core.session import song_session
+from poser.core.session import restore_latest, song_session
 from poser.core.statuses import UnrenderedStatus
 
 # The report's name in a record.
@@ -136,13 +136,16 @@ def analyze_song(
     tools: AnalysisTools,
     *,
     effects: Mapping[Identifier, Effect] = EMPTY_EFFECTS,
+    notify: Notify = ignore_progress,
 ) -> Report:
     """Mix and measure a song's stems, and keep the analysis as the record its key addresses.
 
     The song's effect references are checked against the configured recipes first. When the store
     already holds the record this song's inputs address, `latest` is relinked to it and its stored
     report is returned, marked `reused`, without measuring or drawing. `song_name` is the song
-    file's name without its suffix. Raises SongError for a track or node naming an unknown effect
+    file's name without its suffix. An analysis that fails, or reports failed nodes, and keeps no
+    record relinks `latest` to the record the session opened with, and says so through `notify`
+    when that record is gone. Raises SongError for a track or node naming an unknown effect
     recipe, SongBusyError when another run holds the song's lock, and ValueError when the store's
     stem suffix differs from the audio files' or the mixer returns the wrong length. An OSError
     from the store, the audio files, the mixer, or the visualizer propagates after the lock is
@@ -151,7 +154,15 @@ def analyze_song(
     require_stem_format(renders, audio_files)
     with song_session(renders, song_id) as store:
         return _analyze(
-            loaded, song_name, store, instruments, effects, audio_files, record_writer, tools
+            loaded,
+            song_name,
+            store,
+            instruments,
+            effects,
+            audio_files,
+            record_writer,
+            tools,
+            notify=notify,
         )
 
 
@@ -168,9 +179,11 @@ def _analyze(
     # Accepted so render and analysis callers stay uniform, and ignored: analysis renders
     # nothing.
     workers_factory: Callable[[], WorkerPool] | None = None,  # noqa: ARG001
+    notify: Notify = ignore_progress,
 ) -> Report:
     """Mix and measure inside a caller-owned song session. `workers_factory` is accepted so
-    render and analysis callers stay uniform, and ignored: analysis renders nothing."""
+    render and analysis callers stay uniform, and ignored: analysis renders nothing. A failed
+    analysis that keeps no record relinks `latest` to the record the session opened with."""
     loaded.check_effects([*effects])
     graph = loaded.graph
     frames = stem_samples(graph)
@@ -263,73 +276,82 @@ def _analyze(
 
     complete = not failures
     report: Report
-    with store.write_record(
-        song_text, record_writer.suffix, record_key=analysis_key, latest=complete
-    ) as record:
-        analyzed: list[AnalyzedNode] = []
-        incomplete: list[MeasuredNode | UnrenderedNode | UnplannedNode] = []
-        for position, node in enumerate(graph.nodes):
-            name = NodeName(node.name)
-            if name in failures:
-                incomplete.append(failures[name])
-                continue
-            audio = stems[name]
-            measurements = measure(audio, graph, tools.measurer, spans)
-            upstream = tuple(wire.from_name for wire in graph.incoming(node.name))
-            defects = tuple(silent_defects(measurements))
-            if complete:
-                image = record.path(f"images/node-{position}{suffix}")
-                tools.visualizer.draw(audio, image, node.name)
-                analyzed.append(
-                    AnalyzedNode(
-                        node.name,
-                        node.kind,
-                        upstream,
-                        node.gain_db,
-                        keys[name],
-                        sound_keys[name],
-                        measurements,
-                        defects,
-                        record.relative(image),
+    # The record write is the one stretch that clears `latest`, so it is the one the restore
+    # covers: a failure here publishes nothing, and an incomplete analysis leaves only a
+    # swept draft -- either way the record the session opened with goes back under `latest`.
+    try:
+        with store.write_record(
+            song_text, record_writer.suffix, record_key=analysis_key, latest=complete
+        ) as record:
+            analyzed: list[AnalyzedNode] = []
+            incomplete: list[MeasuredNode | UnrenderedNode | UnplannedNode] = []
+            for position, node in enumerate(graph.nodes):
+                name = NodeName(node.name)
+                if name in failures:
+                    incomplete.append(failures[name])
+                    continue
+                audio = stems[name]
+                measurements = measure(audio, graph, tools.measurer, spans)
+                upstream = tuple(wire.from_name for wire in graph.incoming(node.name))
+                defects = tuple(silent_defects(measurements))
+                if complete:
+                    image = record.path(f"images/node-{position}{suffix}")
+                    tools.visualizer.draw(audio, image, node.name)
+                    analyzed.append(
+                        AnalyzedNode(
+                            node.name,
+                            node.kind,
+                            upstream,
+                            node.gain_db,
+                            keys[name],
+                            sound_keys[name],
+                            measurements,
+                            defects,
+                            record.relative(image),
+                        )
                     )
+                else:
+                    incomplete.append(
+                        MeasuredNode(
+                            node.name,
+                            node.kind,
+                            upstream,
+                            node.gain_db,
+                            keys[name],
+                            sound_keys[name],
+                            measurements,
+                            defects,
+                        )
+                    )
+
+            if complete:
+                mix_report = _mix(graph, stems, frames, spans, audio_files, tools, record)
+                # A complete analysis planned every leaf, so its mix has a key.
+                report = CompleteReport(
+                    song_name,
+                    analysis_key,
+                    _mix_key_of(graph, keys),
+                    song_sha256,
+                    spans,
+                    tuple(analyzed),
+                    mix_report,
                 )
             else:
-                incomplete.append(
-                    MeasuredNode(
-                        node.name,
-                        node.kind,
-                        upstream,
-                        node.gain_db,
-                        keys[name],
-                        sound_keys[name],
-                        measurements,
-                        defects,
-                    )
+                report = IncompleteReport(
+                    song_name, analysis_key, song_sha256, spans, tuple(incomplete)
                 )
-
-        if complete:
-            mix_report = _mix(graph, stems, frames, spans, audio_files, tools, record)
-            # A complete analysis planned every leaf, so its mix has a key.
-            report = CompleteReport(
-                song_name,
-                analysis_key,
-                _mix_key_of(graph, keys),
-                song_sha256,
-                spans,
-                tuple(analyzed),
-                mix_report,
-            )
-        else:
-            report = IncompleteReport(
-                song_name, analysis_key, song_sha256, spans, tuple(incomplete)
-            )
-        record.path(REPORT_NAME).write_text(report_json(report), encoding="utf-8", newline="\n")
+            record.path(REPORT_NAME).write_text(report_json(report), encoding="utf-8", newline="\n")
+    except BaseException:
+        restore_latest(store, notify)
+        raise
     if complete:
         # The record published and its stems are pinned by it, so liveness is now the keyed
         # records' unit keys together with this plan's: collect the objects neither names. A
         # reused record took the early return above, and an incomplete one published nothing;
         # neither run changed the store, so neither collects.
         store.sweep(planned.keys())
+    else:
+        restore_latest(store, notify)
     return report
 
 

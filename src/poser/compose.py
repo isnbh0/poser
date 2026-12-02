@@ -156,7 +156,7 @@ PRESETS: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType(
     }
 )
 DEFAULT_PRESET = "western"
-TOP_LEVEL_KEYS = frozenset({"instruments", "effects", "adapters", "guidance", "render"})
+TOP_LEVEL_KEYS = frozenset({"instruments", "effects", "adapters", "guidance", "render", "store"})
 ADAPTER_KEY = "adapter"  # An instrument table's spelling of `use`.
 GUIDE_KEY = "guide"  # An instrument table's note for the guide; compose's, not the adapter's.
 USE_KEY = "use"
@@ -232,6 +232,8 @@ class WorkspaceConfig:
     pool: bool = True
     # `[render] concurrency`: how many units one render renders at once.
     concurrency: int = field(default_factory=default_concurrency)
+    # `[store] keep_records`: how many keyed records a song keeps when prune-records runs.
+    keep_records: int = 3
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adapters", MappingProxyType(dict(self.adapters)))
@@ -423,6 +425,24 @@ def _render_options(path: Path, value: object) -> tuple[float, bool, int]:
     return float(patience), pool, concurrency
 
 
+def _store_options(path: Path, value: object) -> int:
+    """Read the optional `[store]` table: how many keyed records a song keeps when
+    prune-records runs."""
+    table = _table(value)
+    if table is None:
+        raise ConfigError(f"{path}: store: must be a table holding store.keep_records")
+    for key in table:
+        if key != "keep_records":
+            raise ConfigError(f"{path}: store.{key}: unknown key; use store.keep_records")
+    keep_records = table.get("keep_records", 3)
+    if isinstance(keep_records, bool) or not isinstance(keep_records, int) or keep_records < 1:
+        raise ConfigError(
+            f"{path}: store.keep_records: must be a whole number of at least one, "
+            f"got {keep_records!r}"
+        )
+    return keep_records
+
+
 def read_config(path: Path) -> WorkspaceConfig:
     """Read and check a workspace config's structure, importing no adapter.
 
@@ -445,7 +465,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         if key not in TOP_LEVEL_KEYS:
             raise ConfigError(
                 f"{path}: {key}: unknown key; "
-                "use `instruments`, `effects`, `adapters`, `guidance`, and `render`"
+                "use `instruments`, `effects`, `adapters`, `guidance`, `render`, and `store`"
             )
     if "instruments" not in data:
         raise ConfigError(f"{path}: instruments: missing; name at least one instrument")
@@ -453,6 +473,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
     effects = _effects(path, data.get("effects", {}))
     adapters, presets = _adapters(path, data.get("adapters", {}))
     patience, pool, concurrency = _render_options(path, data.get("render", {}))
+    keep_records = _store_options(path, data.get("store", {}))
     return WorkspaceConfig(
         path,
         instruments,
@@ -464,6 +485,7 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         patience=patience,
         pool=pool,
         concurrency=concurrency,
+        keep_records=keep_records,
     )
 
 

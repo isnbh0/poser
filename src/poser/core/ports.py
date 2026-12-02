@@ -1141,12 +1141,35 @@ class SongStore(Protocol):
         """The directory of the published record with this key."""
         ...
 
+    def record_keys(self) -> tuple[str, ...]:
+        """The published keyed records' keys, sorted. Drafts are none of them."""
+        ...
+
+    def latest_key(self) -> str | None:
+        """The key of the record `latest` links to, or None when there is none.
+
+        The store reads its own link, so no caller parses one: on Windows a junction holds an
+        absolute path, which a link's target string alone does not name.
+        """
+        ...
+
     def point_latest(self, record_key: str) -> None:
         """Make `latest` link to the published record with this key. The caller holds the lock."""
         ...
 
     def clear_latest(self) -> None:
         """Leave no latest record. Records themselves are kept."""
+        ...
+
+    def prune_records(self, keep: int, protected: str | None = None) -> list[str]:
+        """Delete all but the newest `keep` keyed records, oldest first, and return their keys.
+
+        Records are ordered by their directory's mtime, ties broken by key. `protected` names
+        a key that survives even when oldest, normally the current `latest` target, and is not
+        counted in `keep`; drafts and legacy `history/` are never touched, and a pruned
+        record's stems are the next store-changing walk's collection. Raises ValueError for a
+        `keep` below one. The caller holds the lock.
+        """
         ...
 
 

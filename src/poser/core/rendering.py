@@ -76,7 +76,12 @@ from poser.core.ports import (
     WorkerPool,
     default_concurrency,
 )
-from poser.core.session import register_workers, run_workers, song_session
+from poser.core.session import (
+    register_workers,
+    restore_latest,
+    run_workers,
+    song_session,
+)
 from poser.core.song import is_number
 from poser.core.statuses import RenderFailureStatus, SkipStatus, SoundFailureStatus, StemStatus
 
@@ -344,7 +349,8 @@ def _render(
 ) -> tuple[list[TrackResult], RenderTiming]:
     """Render inside a caller-owned song session; never acquire a second lock. Returns the
     results with the run's timing: the units it published, their audio's total length, and the
-    run's wall time."""
+    run's wall time. A run that raises, or reports failed nodes, and publishes nothing relinks
+    `latest` to the record the session opened with, so the store is left as it began."""
     if concurrency is None:
         concurrency = default_concurrency()
     if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
@@ -367,7 +373,9 @@ def _render(
     # Restat: a run whose every planned unit the store already holds whole is a no-op — it
     # publishes nothing and changes nothing, so the record `latest` names is still current and
     # the cleanup walks wait for a run that changes the store. Any other run may supersede
-    # stems, so `latest` is cleared before any of them render.
+    # stems, so `latest` is cleared before any of them render. The session captured its key
+    # when it opened, so a run that then fails or reports failures and publishes nothing
+    # relinks it, leaving the store as it began.
     all_current = all(
         (stored := _find(run, unit.key)) is not None and len(stored.stems()) == len(unit.nodes)
         for unit in planned.units
@@ -375,12 +383,17 @@ def _render(
     )
     if run.force or not all_current:
         store.clear_latest()
-    timed = _render_all(run, concurrency)
-    if run.published or run.removed:
-        # The store's keys changed: collect every object neither a keyed record nor this plan
-        # names. The records pin the stems they analyzed; the plan pins the fresh ones. Every
-        # unit has joined by here, so no unit's draft is in flight while the store walks.
-        store.sweep(planned.keys())
+    try:
+        timed = _render_all(run, concurrency)
+        if run.published or run.removed:
+            # The store's keys changed: collect every object neither a keyed record nor this
+            # plan names. The records pin the stems they analyzed; the plan pins the fresh
+            # ones. Every unit has joined by here, so no unit's draft is in flight while the
+            # store walks.
+            store.sweep(planned.keys())
+    except BaseException:
+        restore_latest(store, notify)
+        raise
     wall_seconds = perf_counter() - began
     rendered = [
         unit for unit, _ in timed if not isinstance(unit, Unplanned) and unit.key in run.published
@@ -389,6 +402,8 @@ def _render(
     # The results come back in the plan's order, not completion order, so a run's report reads
     # the same whichever units finished first.
     ordered = [run.results[name] for unit in planned.units for name in unit.nodes]
+    if any(isinstance(result, NotRendered) for result in ordered):
+        restore_latest(store, notify)
     return ordered, timing
 
 

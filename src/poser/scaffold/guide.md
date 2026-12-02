@@ -168,14 +168,33 @@ of older poser versions are kept as they are.
 The store cleans only what a run changed. A render or an analysis that publishes nothing skips
 its cleanup walks; an analysis sweeps drafts only, never stems. When a record publishes, every
 object no keyed record names and no current plan names is collected: a stem keeps as long as any
-record analyzed it, since poser never deletes records, while a stem only an abandoned edit used
-is reclaimed. The fresh stems of a just-rendered edit survive their own run's walk, and keep
-only while the newest store-changing plan still names them: an analysis pins them for good once
-its record publishes, but an edit that renders again before analyzing stops naming them, and
-they are collected. A record whose report cannot be read pins every object until the record is
-repaired — a damaged one heals when the next analysis publishes its key again. A stem only a
-`history/` record used may be collected — its mix audio is embedded in the record, so nothing
-user-visible is lost.
+record analyzed it, and a record keeps until `prune-records` deletes it, while a stem only an
+abandoned edit used is reclaimed. The fresh stems of a just-rendered edit survive their own
+run's walk, and keep only while the newest store-changing plan still names them: an analysis
+pins them for good once its record publishes, but an edit that renders again before analyzing
+stops naming them, and they are collected. A record whose report cannot be read pins every
+object until the record is repaired — a damaged one heals when the next analysis publishes its
+key again. A stem only a `history/` record used may be collected — its mix audio is embedded in
+the record, so nothing user-visible is lost.
+
+Records have a lifecycle: `uv run prune-records <song>` keeps the newest `[store] keep_records`
+keyed records of the song (3 by default; `--keep N` overrides, and a count below one is
+refused), deleting the rest oldest first. Records are ordered by their directory's write time,
+ties by key — a keyed record's directory is written once, so the order is the publish order;
+healing a damaged record rewrites its directory, so a healed record counts as newly written,
+and a backup restore can scramble the order, after which pruning keeps a newest-N set by
+whatever order it reads. Pruning never deletes the record `latest` links to, a
+`.tmp-records-<key>` draft, or the frozen `history/` records. A pruned record is gone, but it
+is content-addressed and re-publishable: the next analysis of the inputs that address it
+measures and writes it again, and the stems it pinned are collected by the next store-changing
+run's cleanup. Removing a record by hand (`rm -r renders/<song>/records/<key>`) is equally safe
+for the same reason — never remove the record `latest` links to — but `prune-records` is the
+tool the studio documents.
+
+A failed run leaves the store as it began: a render or an analysis that raises, or reports
+failed nodes, and publishes no record, relinks `latest` to the record that was current when
+the run began; when that record is gone, `latest` stays absent and the run says so on its
+progress stream. A completing analysis relinks `latest` as before.
 
 The report's `status` is `complete` when every node analyzed, and only then does it have a `mix`
 and images; otherwise it is `incomplete`, with no `mix` key. Every node has `name`, `kind`,
@@ -381,6 +400,7 @@ pins them.
 ## Commands
 
 - `uv run render-song` and `uv run analyze-song`: render and analyze a song, as above.
+- `uv run prune-records`: keep a song's newest keyed records and delete the rest, as above.
 - `uv run piano-roll`: create an authored-note PNG with required `--output`, as above.
 - `uv run read-song`: show a song's marks and read its score through the configured frameworks,
   as above.

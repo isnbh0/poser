@@ -429,6 +429,7 @@ def export_song(
                 record_writer,
                 tools,
                 workers_factory=workers_factory,
+                notify=notify,
             )
             if not isinstance(report, CompleteReport) or report_failed(report):
                 return AnalysisFailed(f"analysis record {report.record_key[:8]} failed")

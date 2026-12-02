@@ -2,6 +2,7 @@
 
 import dataclasses
 import math
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, override
@@ -24,7 +25,7 @@ from fakes import (
 )
 
 from poser.core import cache, planning, rendering
-from poser.core.analysis import AnalysisTools, analyze_song
+from poser.core.analysis import AnalysisTools, _analyze, analyze_song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
 from poser.core.cache import sound_key
 from poser.core.graph import BUFFER_SIZE, DelayNode, EffectNode, Graph, GraphNode, TrackNode, Wire
@@ -63,8 +64,16 @@ from poser.core.ports import (
 from poser.core.ports import (
     WorkerPool as WorkerPoolPort,
 )
-from poser.core.rendering import NotRendered, Rendered, TrackResult, render_song
+from poser.core.rendering import (
+    NotRendered,
+    Rendered,
+    TrackResult,
+    _render,
+    ignore_progress,
+    render_song,
+)
 from poser.core.report import CompleteReport, NodeRecord, Report
+from poser.core.session import song_session
 from poser.core.song import ControlChange, Note, Song, Track
 from poser.core.statuses import (
     CORE_RENDER_FAILURES,
@@ -772,6 +781,149 @@ def test_render_clears_latest_and_keeps_the_records(tmp_path: Path) -> None:
 
     assert setup.store.latest() is None
     assert setup.store.record_path(key).is_dir()
+
+
+def broken_pad() -> FakeInstrument:
+    """An instrument whose pad sound fails every render."""
+    return make_instrument(
+        pad=FakeSound(
+            "a pad",
+            "pad",
+            0.2,
+            render_failure=RenderFailure(RenderFailureStatus.CRASHED, "it crashed"),
+        )
+    )
+
+
+def edited_song() -> Song:
+    """A changed song: its units' keys differ from `make_song()`'s, so a render of it changes
+    the store, where a gain edit would reuse every stem."""
+    other = (Note(beat=0, pitch=61, length=1, velocity=100),)
+    return Song(bpm=120, tracks=(Track("lead", "fake", other), Track("bass", "fake:pad", other)))
+
+
+def begun_with(setup: Setup, song: Song | Graph) -> str:
+    """Render and analyze `song`, and return the record key `latest` names."""
+    setup.render(song)
+    setup.analyze(song)
+    key = setup.store.latest_key()
+    assert key is not None, "a complete analysis left no latest record"
+    return key
+
+
+def test_a_failed_render_relinks_latest_to_the_record_the_run_began_with(tmp_path: Path) -> None:
+    """A forced render that fails and publishes no record puts `latest` back: the record
+    current when the run began is complete and was never superseded. A later successful run
+    relinks as before."""
+    setup = Setup(tmp_path)
+    first = make_song()
+    key = begun_with(setup, first)
+
+    setup.instrument = broken_pad()
+    edited = edited_song()
+    results = setup.render(edited, force=True)
+    assert any(isinstance(result, NotRendered) for result in results)
+    assert setup.store.latest_key() == key
+
+    setup.instrument = make_instrument()
+    setup.render(edited)
+    report = setup.analyze(edited)
+    assert setup.store.latest_key() == report.record_key
+    assert setup.store.latest_key() != key
+
+
+def test_a_render_that_raises_relinks_latest(tmp_path: Path) -> None:
+    """A run that raises mid-publish leaves the store as it began: the exception propagates
+    after `latest` is relinked."""
+    setup = Setup(
+        tmp_path,
+        instrument=make_instrument(pad=FakeSound("a pad", "pad", 0.2, drift=0.5)),
+    )
+    key = begun_with(setup, make_song())
+
+    with pytest.raises(ValueError, match="different bytes"):
+        setup.render(make_song(), force=True)
+
+    assert setup.store.latest_key() == key
+
+
+def test_a_failed_first_render_leaves_latest_absent(tmp_path: Path) -> None:
+    """A failed run on a store that held no latest record reports no restore and no error."""
+    setup = Setup(tmp_path)
+    setup.instrument = broken_pad()
+
+    results = setup.render(make_song(), force=True)
+
+    assert any(isinstance(result, NotRendered) for result in results)
+    assert setup.store.latest_key() is None
+    assert not any("latest" in line for line in setup.progress)
+
+
+def test_the_restore_says_so_when_the_captured_record_is_gone(tmp_path: Path) -> None:
+    """The captured record is pruned or removed before the failed run: `latest` stays absent
+    and the run reports it, instead of relinking a missing record."""
+    setup = Setup(tmp_path)
+    key = begun_with(setup, make_song())
+    shutil.rmtree(setup.store.record_path(key))
+    setup.instrument = broken_pad()
+
+    results = setup.render(edited_song(), force=True)
+
+    assert any(isinstance(result, NotRendered) for result in results)
+    assert setup.store.latest_key() is None
+    assert any("latest stays absent" in line for line in setup.progress)
+
+
+def test_a_failed_analysis_after_a_store_changing_render_relinks_latest(tmp_path: Path) -> None:
+    """Render and analysis in one session, as delivery's run is: the render clears `latest`
+    and succeeds, the analysis fails, and the record the session opened with goes back under
+    `latest` by the same captured-key restore."""
+    setup = Setup(tmp_path)
+    key = begun_with(setup, make_song())
+    loaded = LoadedSong(edited_song())
+
+    with song_session(setup.renders, SONG_ID) as store:
+        results, _ = _render(
+            loaded,
+            store,
+            setup.instruments,
+            setup.audio_files,
+            setup.effects,
+            scratch=TempScratch(),
+            force=False,
+            notify=ignore_progress,
+        )
+        assert all(isinstance(result, Rendered) for result in results)
+        assert store.latest_key() is None  # The store-changing render cleared it.
+        failing = AnalysisTools(
+            FakeMixer(), FakeMeasurer(), FakeVisualizer(raises=OSError("cannot draw"))
+        )
+        with pytest.raises(OSError, match="cannot draw"):
+            _analyze(
+                loaded,
+                "demo",
+                store,
+                setup.instruments,
+                setup.effects,
+                setup.audio_files,
+                FakeRecordWriter(),
+                failing,
+            )
+
+    assert setup.store.latest_key() == key
+
+
+def test_an_incomplete_analysis_relinks_latest(tmp_path: Path) -> None:
+    """An analysis that reports failed nodes and keeps no record also restores: it published
+    nothing, so the record current when it began is still the newest complete one."""
+    setup = Setup(tmp_path)
+    key = begun_with(setup, make_song())
+    edited = Song(bpm=120, tracks=(Track("lead", "fake", NOTE), Track("bass", "fake:nope", NOTE)))
+
+    report = setup.analyze(edited)
+
+    assert not isinstance(report, CompleteReport)
+    assert setup.store.latest_key() == key
 
 
 def test_render_refuses_to_start_while_the_song_is_locked(tmp_path: Path) -> None:

@@ -6,6 +6,7 @@ Every audio a suite passes is at least TAIL_S long, the precondition of measurer
 import dataclasses
 import inspect
 import json
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -454,6 +455,42 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     records.sweep()
     assert not draft.exists(), "sweep left an incomplete record's draft"
     records.clear_latest()
+
+    # `latest_key` reads the store's own link, and `prune_records` deletes all but the newest
+    # `keep` keyed records, oldest first by mtime with the key as the tie-break, never the
+    # protected key, a draft, or anything that is not a keyed record; the deleted keys are the
+    # return value, the kept ones `record_keys`.
+    assert records.latest_key() is None, "`latest` named a record after it was cleared"
+    prune_keys = sorted(("1" * 64, "2" * 64, "3" * 64))
+    for index, key in enumerate(prune_keys):
+        with records.write_record("song", RECORD_SUFFIX, record_key=key, latest=True) as record:
+            record.path("report.json").write_text(
+                json.dumps({"record_key": key}), encoding="utf-8", newline="\n"
+            )
+        os.utime(records.record_path(key), (1_000_000_000 + index, 1_000_000_000 + index))
+    assert records.latest_key() == prune_keys[-1]
+    records.clear_latest()
+    assert sorted(records.record_keys()) == sorted([RECORD_A, *prune_keys])
+    assert records.prune_records(1) == prune_keys, "prune kept more than the newest record"
+    assert not any(records.record_path(key).is_dir() for key in prune_keys)
+    assert records.record_path(RECORD_A).is_dir(), "prune deleted the newest record"
+    with pytest.raises(ValueError, match="keep"):
+        records.prune_records(0)
+    # The protected key survives even when oldest, and is not counted in `keep`; a draft and
+    # everything that is not a keyed record are untouched.
+    with records.write_record("song", RECORD_SUFFIX, record_key=prune_keys[0], latest=True) as r:
+        r.path("report.json").write_text(
+            json.dumps({"record_key": prune_keys[0]}), encoding="utf-8", newline="\n"
+        )
+    os.utime(records.record_path(prune_keys[0]), (999_999_999, 999_999_999))
+    (records.record_path(RECORD_A).parent / f".tmp-records-{prune_keys[1]}").mkdir()
+    assert records.prune_records(1, prune_keys[0]) == []
+    assert records.record_path(prune_keys[0]).is_dir(), "prune deleted the protected record"
+    assert (records.record_path(RECORD_A).parent / f".tmp-records-{prune_keys[1]}").is_dir(), (
+        "prune deleted a draft"
+    )
+    records.clear_latest()
+    records.sweep()
 
     with store.lock():
         with pytest.raises(SongBusyError), renders.song(SongId("songs/contract.yaml")).lock():

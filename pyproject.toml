@@ -33,6 +33,7 @@ list-sounds = "poser.cli.sounds:list_main"
 save-sound = "poser.cli.sounds:save_main"
 init-workspace = "poser.cli.init_workspace:main"
 update-guide = "poser.cli.guide:main"
+prune-records = "poser.cli.prune_records:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]

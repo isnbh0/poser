@@ -466,8 +466,8 @@ def test_a_missing_stem_fails_fresh_and_leaves_the_record_it_mismatched(
     tmp_path: Path,
 ) -> None:
     """A unit gone from the store misses its record's key set, so the run is fresh and
-    incomplete; the complete record the key still addresses is untouched, and `latest` is
-    cleared, since the song's newest analysis is not complete."""
+    incomplete; the complete record the key still addresses is untouched and goes back under
+    `latest`, since the run published nothing to supersede it."""
     setup = Setup(tmp_path)
     complete = setup.analyze_complete()
     setup.forget(make_song(), 1)
@@ -486,7 +486,7 @@ def test_a_missing_stem_fails_fresh_and_leaves_the_record_it_mismatched(
         "report.json",
         "song.json",
     ]
-    assert setup.store.latest() is None
+    assert setup.store.latest() == setup.store.record_path(complete.record_key)
     draft = setup.records() / f".tmp-records-{report.record_key}"
     assert (draft / "report.json").is_file()
 

@@ -6,7 +6,10 @@ A song's directory is `<renders dir>/<song id>`, and it holds:
 - `objects/<key>/`, one render unit: `meta.json`, listing each stem's status and peak, and the
   stems `0<stem>`, `1<stem>`, ..., one per node of the unit in the unit's node order;
 - `records/<key>/`, the records of complete analyses, each addressed by the digest of what the
-  record holds: `song<record>`, `report.json`, `audio/mix<stem>`, and `images/`;
+  record holds: `song<record>`, `report.json`, `audio/mix<stem>`, and `images/`; all but the
+  newest `keep_records` of them are deleted only at `prune_records`' direction, oldest first
+  by directory mtime with the key as tie-break, never the `latest` target, a draft, or
+  `history/`;
 - `history/<n>/`, records of poser versions before records were keyed by content, kept as they
   are and never written again;
 - `latest`, a directory link to the current record, present only while a complete analysis is
@@ -17,9 +20,11 @@ into place when complete, so a reader sees each complete or not at all. Bytes un
 change: publishing identical bytes again is a no-op, and publishing different bytes raises, so
 an analysis whose inputs are unchanged cannot corrupt its record. An incomplete analysis
 publishes nothing: its report is left in a `.tmp-records-<key>` draft, which the next analysis's
-`sweep` deletes along with the drafts an interrupted run left. `latest` is removed before a
-record is published and linked to it afterward, so whenever it exists it leads to a complete
-record. With a run's plan keys, `sweep` also collects `objects/<key>/` directories that no keyed
+`sweep` deletes along with the drafts an interrupted run left. `latest` is a link made at a draft
+name and renamed into place: on POSIX the rename replaces the old link in one step, so whenever
+it exists it leads to a complete record, and on Windows, whose renames never replace, the old
+link is removed first and the brief gap is accepted. With a run's plan keys, `sweep` also
+collects `objects/<key>/` directories that no keyed
 record's report names and no plan key names: liveness is the keyed records' unit keys together
 with the plan's keys, so a stem keeps as long as any record names it, and `history/`, which
 holds no keyed records, is never read or pruned for, so its stems may dangle. The store upholds
@@ -106,7 +111,9 @@ Each song's results are under `renders/<song path>/`, such as `renders/songs/dem
   it addresses a new record. An analysis that cannot complete leaves its
   report in a `.tmp-records-<key>` draft, which the next analysis sweeps; a key address holds
   exactly one complete record. A record pins the stems it analyzed: they keep as long as the
-  record does, and poser never deletes records.
+  record does, and poser deletes records only at `prune-records`' direction or an operator's
+  hand: both leave whole, content-addressed, re-publishable records behind, and the stems a
+  deleted record pinned are collected by the next store-changing run's walk.
 - `history/<n>/`: records of poser versions before records were addressed by content. poser
   keeps them as they are: it never writes there again, and never prunes them.
 - `objects/`: rendered stems, one directory per render unit, named by a digest of everything
@@ -118,9 +125,13 @@ Each song's results are under `renders/<song path>/`, such as `renders/songs/dem
   plan alone, so the stems a fresh render published survive their own run's walk, and keep
   only while a record or the newest store-changing plan still names them — analysis pins them
   for good once its record publishes, but an edit that renders again before analyzing stops
-  naming them, and they are collected. A
-  stem that was ever analyzed keeps until its record is deleted, and poser has no way to
-  delete a record. A record whose report cannot be read pins every object until the record is
+  naming them, and they are collected. A stem that was ever analyzed keeps until its record is
+  deleted — `prune-records` keeps the newest `[store] keep_records` of them, ordered by
+  directory mtime with the key as tie-break, never the `latest` target, a draft, or
+  `history/`; healing a record rewrites its directory and resets its mtime, so a healed record
+  counts as newly written, and a backup restore can scramble the order, after which prune
+  keeps a newest-N set by whatever order it reads. poser has no other way to delete a record.
+  A record whose report cannot be read pins every object until the record is
   repaired — a damaged one heals when the next analysis publishes its key again — and a
   forced render that fails deletes only units no keyed record pins, so a
   record's stems never dangle. The frozen `history/` records are never consulted: a stem only
@@ -229,6 +240,24 @@ def _names_the_record(stored: Path, fresh: Path) -> bool:
         return False
     fresh_report = _record_report(fresh)
     return fresh_report is None or stored_report.song_sha256 == fresh_report.song_sha256
+
+
+def _keyed_records(records: Path) -> list[Path]:
+    """The keyed record directories under a song's `records` directory, sorted by key: no
+    draft, no link, nothing that is not a key-named directory."""
+    if not records.is_dir():
+        return []
+    return sorted(
+        (
+            entry
+            for entry in records.iterdir()
+            if not entry.name.startswith(DRAFT_PREFIX)
+            and _KEY.fullmatch(entry.name)
+            and not is_link(entry)
+            and entry.is_dir()
+        ),
+        key=lambda entry: entry.name,
+    )
 
 
 def _inside_another_song(renders_dir: Path, song_id: SongId) -> str | None:
@@ -637,13 +666,44 @@ class FileSongStore:
 
     def _point_latest(self, target: str) -> None:
         """Make `latest` a link to `target`, relative to the song's directory, replacing anything
-        at `latest`."""
-        self.clear_latest()
-        self._fs.make_link(self._directory / LATEST_NAME, target)
+        at `latest`.
+
+        The link is made at a draft name and renamed into place: a POSIX rename replaces the
+        old link in one step, so `latest` leads to a complete record at every instant and
+        today's remove-then-create gap is gone; a Windows rename never replaces, so the old
+        link goes first and the brief gap stays, accepted. An interruption leaves only a
+        `latest.tmp-` draft, which the sweep takes.
+        """
+        draft = self._directory / f"{LATEST_NAME}{DRAFT_PREFIX}{os.urandom(8).hex()}"
+        self._fs.make_link(draft, target)
+        try:
+            self._fs.rename_directory(draft, self._directory / LATEST_NAME)
+        except FileExistsError:
+            # A Windows rename never replaces, so whatever is at `latest` goes first.
+            self.clear_latest()
+            self._fs.rename_directory(draft, self._directory / LATEST_NAME)
 
     def record_path(self, record_key: str) -> Path:
         _check_key(record_key)
         return self._directory / RECORDS_DIR / record_key
+
+    def record_keys(self) -> tuple[str, ...]:
+        """The published keyed records' keys, sorted. Drafts are none of them."""
+        return tuple(entry.name for entry in _keyed_records(self._directory / RECORDS_DIR))
+
+    def latest_key(self) -> str | None:
+        """The record key the `latest` link resolves to, or None when there is no latest record.
+
+        The store reads its own link, so the core never parses one: it follows the link the
+        one way poser follows links, `resolve()`, and the key is the resolved record
+        directory's final entry. A link whose target names no key is none; `clear_latest`
+        removes it.
+        """
+        link = self._directory / LATEST_NAME
+        if not is_link(link):
+            return None
+        name = link.resolve().name
+        return name if _KEY.fullmatch(name) else None
 
     def point_latest(self, record_key: str) -> None:
         _check_key(record_key)
@@ -657,6 +717,34 @@ class FileSongStore:
             self._fs.remove_file(link)
         elif link.is_dir():
             self._fs.remove_tree(link)  # Anything at `latest` that is not the link is removed.
+
+    def prune_records(self, keep: int, protected: str | None = None) -> list[str]:
+        """Delete all but the newest `keep` keyed records, oldest first, and return their keys.
+
+        Records are ordered by their directory's mtime with the key as the tie-break, the
+        publish order in practice: a keyed record's directory is written once and never
+        modified, so its mtime is stable -- except that healing a damaged record rewrites its
+        directory (swap-out) and resets its mtime, so a healed record counts as newly
+        written, and a backup restore can scramble the order entirely, after which the order
+        is arbitrary but every deleted record is still whole and re-publishable. `protected`
+        names a key that survives even when oldest, normally the current `latest` target, and
+        is not counted in `keep`; drafts and legacy `history/` are never touched, and no
+        record carries a timestamp of its own -- no key or record content changes. A pruned
+        record's stems keep until no record names them and the next store-changing walk
+        collects them. Raises ValueError for a `keep` below one. The caller holds the lock.
+        """
+        if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+            raise ValueError(f"keep must be a whole number of at least one, got {keep!r}")
+        if protected is not None:
+            _check_key(protected)
+        records = self._directory / RECORDS_DIR
+        ordered = sorted(
+            (entry.stat().st_mtime_ns, entry.name) for entry in _keyed_records(records)
+        )
+        doomed = [key for _, key in ordered[: max(len(ordered) - keep, 0)] if key != protected]
+        for key in doomed:
+            _remove_tree(self._fs, records / key)
+        return doomed
 
 
 class FileRenderStore:
