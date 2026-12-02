@@ -73,9 +73,10 @@ from poser.core.ports import (
     Scratch,
     SongStore,
     StoredUnit,
+    WorkerPool,
     default_concurrency,
 )
-from poser.core.session import song_session
+from poser.core.session import register_workers, run_workers, song_session
 from poser.core.song import is_number
 from poser.core.statuses import RenderFailureStatus, SkipStatus, SoundFailureStatus, StemStatus
 
@@ -242,6 +243,9 @@ class _RenderRun:
     notify: Notify
     scratch: Scratch
     results: dict[NodeName, TrackResult] = field(default_factory=dict[NodeName, TrackResult])
+    workers: WorkerPool | None = None
+    """The run's resolved pool: the caller's explicit one, else the registered factory's
+    product, else None for the fresh one-shot path."""
     published: set[str] = field(default_factory=set[str])
     """Keys published by this run, which a unit with an identical input reuses even when
     forced."""
@@ -276,8 +280,16 @@ def render_song(
     notify: Notify = ignore_progress,
     print_summary: bool = True,
     concurrency: int | None = None,
+    workers: WorkerPool | None = None,
+    workers_factory: Callable[[], WorkerPool] | None = None,
 ) -> list[TrackResult]:
     """Render each unit whose key the store does not hold, or every unit if forced.
+
+    The run's renders are served through `workers`, the caller's own pool, when given; else
+    the pool `workers_factory` builds is registered once per run inside the song session,
+    which closes it; with neither, they are served through any pool already registered, and
+    none takes the fresh one-shot path. `[render] pool = false` reaches this use case as no
+    factory at all, so the decision lives at the composition boundary.
 
     The song's effect references are checked against the configured recipes first. Units whose
     upstream stems are ready render concurrently, up to `concurrency` at a time, or the
@@ -308,6 +320,8 @@ def render_song(
             force=force,
             notify=notify,
             concurrency=concurrency,
+            workers=workers,
+            workers_factory=workers_factory,
         )
     if print_summary:
         print(render_summary(timing))
@@ -325,6 +339,8 @@ def _render(
     force: bool,
     notify: Notify,
     concurrency: int | None = None,
+    workers: WorkerPool | None = None,
+    workers_factory: Callable[[], WorkerPool] | None = None,
 ) -> tuple[list[TrackResult], RenderTiming]:
     """Render inside a caller-owned song session; never acquire a second lock. Returns the
     results with the run's timing: the units it published, their audio's total length, and the
@@ -333,12 +349,21 @@ def _render(
         concurrency = default_concurrency()
     if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
         raise ValueError(f"concurrency must be a whole number of at least one, got {concurrency!r}")
+    # One pool decision per run: the caller's explicit pool wins; else the factory's product
+    # is registered with the session, which owns and closes it; else whatever is registered
+    # already -- normally None, the fresh one-shot path.
+    if workers is not None:
+        pool = workers
+    elif workers_factory is not None:
+        pool = register_workers(workers_factory)
+    else:
+        pool = run_workers()
     began = perf_counter()
     loaded.check_effects([*effects])
     graph = loaded.graph
     planned = plan(graph, resolve_all(graph, instruments, effects))
     store.sweep()
-    run = _RenderRun(planned, store, audio_files, force, notify, scratch)
+    run = _RenderRun(planned, store, audio_files, force, notify, scratch, workers=pool)
     # Restat: a run whose every planned unit the store already holds whole is a no-op — it
     # publishes nothing and changes nothing, so the record `latest` names is still current and
     # the cleanup walks wait for a run that changes the store. Any other run may supersede
@@ -652,6 +677,7 @@ def _run_group(
             members=tuple(members),
             wires=unit.input.wires,
             outputs=tuple((name, Path(directory) / f"{name}.npy") for name in unit.nodes),
+            workers=run.workers,
         )
         failure = runner.render_group(request)
         if failure is not None:
@@ -730,7 +756,7 @@ def _render_track_node(run: _RenderRun, unit: TrackUnit) -> Audio | _Failed:
         lateness: list[float] = []
         while True:
             path = Path(directory) / f"audio-{attempt}.npy"
-            request = RenderRequest(sound, performance, path, attempt=attempt)
+            request = RenderRequest(sound, performance, path, attempt=attempt, workers=run.workers)
             failure = adapter.render(request)
             if isinstance(failure, RenderFailure):
                 return _Failed(failure.status, failure.detail)
@@ -782,7 +808,9 @@ def _render_effect_node(run: _RenderRun, unit: EffectUnit) -> Audio | _Failed:
     except AudioFileError as error:
         return _Failed(RenderFailureStatus.CRASHED, f"upstream wrote unusable audio: {error}")
     with run.scratch.directory() as directory:
-        request = EffectRenderRequest(audio, recipe, Path(directory) / "audio.npy", control=control)
+        request = EffectRenderRequest(
+            audio, recipe, Path(directory) / "audio.npy", control=control, workers=run.workers
+        )
         failure = adapter.render(request)
         if isinstance(failure, RenderFailure):
             return _Failed(failure.status, failure.detail)

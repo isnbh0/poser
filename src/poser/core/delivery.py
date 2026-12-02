@@ -6,7 +6,7 @@ Only schema-owned artifact locations are portable.
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -25,6 +25,7 @@ from poser.core.ports import (
     Scratch,
     SongBusyError,
     SongFormat,
+    WorkerPool,
 )
 from poser.core.rendering import (
     Notify,
@@ -378,10 +379,13 @@ def export_song(
     scratch: Scratch,
     force: bool,
     notify: Notify = ignore_progress,
+    workers_factory: Callable[[], WorkerPool] | None = None,
 ) -> DeliveryResult:
     """Load once inside one session, render/analyze it, then stage and publish its evidence.
 
-    Each rendering of a track again after a late start is reported to `notify` as one line."""
+    The render's pool comes from `workers_factory`, registered once per run inside the song
+    session exactly as `render_song` registers one. Each rendering of a track again after a
+    late start is reported to `notify` as one line."""
     try:
         if not any(inputs.song.path.suffix in fmt.suffixes for fmt in formats):
             return InvalidInput(f"unsupported song suffix: {inputs.song.path.suffix}")
@@ -399,6 +403,7 @@ def export_song(
                 scratch=scratch,
                 force=force,
                 notify=notify,
+                workers_factory=workers_factory,
             )
             # A silent stem fails export as well as a node without one.
             failed = [
@@ -423,6 +428,7 @@ def export_song(
                 audio_files,
                 record_writer,
                 tools,
+                workers_factory=workers_factory,
             )
             if not isinstance(report, CompleteReport) or report_failed(report):
                 return AnalysisFailed(f"analysis record {report.record_key[:8]} failed")

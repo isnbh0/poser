@@ -11,7 +11,7 @@ relative to the record.
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -44,6 +44,7 @@ from poser.core.ports import (
     SongStore,
     StoredUnit,
     Visualizer,
+    WorkerPool,
 )
 from poser.core.rendering import require_stem_format
 from poser.core.report import (
@@ -163,7 +164,13 @@ def _analyze(
     audio_files: AudioFiles,
     record_writer: RecordWriter,
     tools: AnalysisTools,
+    *,
+    # Accepted so render and analysis callers stay uniform, and ignored: analysis renders
+    # nothing.
+    workers_factory: Callable[[], WorkerPool] | None = None,  # noqa: ARG001
 ) -> Report:
+    """Mix and measure inside a caller-owned song session. `workers_factory` is accepted so
+    render and analysis callers stay uniform, and ignored: analysis renders nothing."""
     loaded.check_effects([*effects])
     graph = loaded.graph
     frames = stem_samples(graph)

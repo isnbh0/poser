@@ -2,7 +2,7 @@
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, override
 
@@ -28,6 +28,7 @@ from poser.core.analysis import AnalysisTools, analyze_song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
 from poser.core.cache import sound_key
 from poser.core.graph import BUFFER_SIZE, DelayNode, EffectNode, Graph, GraphNode, TrackNode, Wire
+from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.marks import Mark, Marks
 from poser.core.names import Identifier, NodeName, SongId, TrackName
@@ -58,6 +59,9 @@ from poser.core.ports import (
     SongBusyError,
     SoundFailure,
     StemMeta,
+)
+from poser.core.ports import (
+    WorkerPool as WorkerPoolPort,
 )
 from poser.core.rendering import NotRendered, Rendered, TrackResult, render_song
 from poser.core.report import CompleteReport, NodeRecord, Report
@@ -132,7 +136,14 @@ class Setup:
             configured[self.effect.name] = self.effect
         return configured
 
-    def render(self, song: Song | Graph, *, force: bool = False) -> list[TrackResult]:
+    def render(
+        self,
+        song: Song | Graph,
+        *,
+        force: bool = False,
+        workers: WorkerPoolPort | None = None,
+        workers_factory: Callable[[], WorkerPoolPort] | None = None,
+    ) -> list[TrackResult]:
         self.song = song
         return render_song(
             LoadedSong(song),
@@ -144,6 +155,8 @@ class Setup:
             scratch=TempScratch(),
             force=force,
             notify=self.progress.append,
+            workers=workers,
+            workers_factory=workers_factory,
         )
 
     def plan(self, song: Song | Graph) -> Plan:
@@ -1804,3 +1817,61 @@ def test_a_render_removes_the_objects_outside_its_plan(tmp_path: Path) -> None:
     assert set(setup.store.state.units) == {
         setup.key(make_song(bass="fake:deep"), name) for name in (LEAD, BASS)
     }
+
+
+class RecordingPool:
+    """A WorkerPool port double: it remembers whether its owner closed it."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def run(self, target: object, key: str, job: object, watch: object) -> JsonValue:
+        result: JsonValue = {"stub": True}
+        return result
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_a_factory_registers_one_pool_and_every_request_serves_through_it(tmp_path: Path) -> None:
+    """A run given a workers factory registers the factory's product once, inside the song
+    session; every request of the run carries that pool, and the session closes it."""
+    setup = Setup(tmp_path)
+    pools: list[RecordingPool] = []
+
+    def factory() -> RecordingPool:
+        pool = RecordingPool()
+        pools.append(pool)
+        return pool
+
+    results = setup.render(make_song(), workers_factory=factory)
+
+    assert same(statuses(results), [StemStatus.RENDERED, StemStatus.RENDERED])
+    assert len(pools) == 1  # registered once per run, not once per request
+    assert pools[0].closed  # the session closed what it registered
+    assert {request.workers for request in setup.instrument.renders} == {pools[0]}
+
+
+def test_an_explicit_workers_override_wins_over_the_factory(tmp_path: Path) -> None:
+    """A caller's own pool is the run's pool as given: the factory is never asked, and the
+    session does not close what it does not own."""
+    setup = Setup(tmp_path)
+    override, from_factory = RecordingPool(), RecordingPool()
+
+    results = setup.render(make_song(), workers=override, workers_factory=lambda: from_factory)
+
+    assert same(statuses(results), [StemStatus.RENDERED, StemStatus.RENDERED])
+    assert from_factory.closed is False  # never built
+    assert override.closed is False  # the caller's pool is the caller's to close
+    assert {request.workers for request in setup.instrument.renders} == {override}
+
+
+def test_a_run_without_a_factory_or_a_pool_renders_fresh(tmp_path: Path) -> None:
+    """No factory and no pool means every request carries None, the fresh one-shot path: what
+    `check-instruments` and a `[render] pool = false` composition get."""
+    setup = Setup(tmp_path)
+
+    results = setup.render(make_song())
+
+    assert same(statuses(results), [StemStatus.RENDERED, StemStatus.RENDERED])
+    assert all(request.workers is None for request in setup.instrument.renders)

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
 from typing import override
@@ -741,9 +742,9 @@ FOUR_TRACK_SINE = "presets/Templates/Init Sine"
 SUMMARY_WALL = re.compile(r"rendered 4 units .* in (\d+\.\d)s ")
 
 
-def _counting_pool(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    """Route the renders through a counting WorkerPool, so the test proves its units went
-    through the run's pool and that the session closed it."""
+def _counting_pool() -> tuple[Callable[[], WorkerPool], dict[str, int]]:
+    """A workers factory whose CountingPool records being built and closed, so the test proves
+    its units went through the pool a run registers and that the session closed it."""
     seen = {"built": 0, "closed": 0}
 
     class CountingPool(WorkerPool):
@@ -756,8 +757,10 @@ def _counting_pool(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
             seen["closed"] += 1
             super().close()
 
-    monkeypatch.setattr(instrument_module, "PooledWorkers", CountingPool)
-    return seen
+    def factory() -> WorkerPool:
+        return CountingPool()
+
+    return factory, seen
 
 
 def _four_track_song() -> Song:
@@ -810,7 +813,7 @@ def test_four_tracks_render_concurrently_byte_identically_and_faster(
     }
     keys = [instrument._pool_key() for instrument in voices.values()]
     assert len(set(keys)) == 4  # Four keys: four workers can serve at once.
-    pool_seen = _counting_pool(monkeypatch)
+    workers_factory, pool_seen = _counting_pool()
     song = _four_track_song()
     song_id = SongId("songs/four.yaml")
 
@@ -827,6 +830,7 @@ def test_four_tracks_render_concurrently_byte_identically_and_faster(
             scratch=composition.context.scratch,
             force=False,
             concurrency=concurrency,
+            workers_factory=workers_factory,
         )
         # The wall time is the phase-1 summary line's own field, not a second stopwatch.
         found = SUMMARY_WALL.search(capsys.readouterr().out)
@@ -841,7 +845,8 @@ def test_four_tracks_render_concurrently_byte_identically_and_faster(
         f"({parallel_wall / serial_wall:.2f}x serial)"
     )
 
-    # Both runs rendered through the session's pool, and the session closed what it built.
+    # Both runs rendered through the pool their factory built, and each session closed its
+    # own registration.
     assert pool_seen["built"] == 2
     assert pool_seen["closed"] == 2
     # Byte-identity: every unit's stem the serial run kept, the parallel run kept identically.

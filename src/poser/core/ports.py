@@ -225,7 +225,9 @@ class AdapterContext:
     still creates none. Commands build contexts through `poser.compose.adapter_context`, and a
     `Composition` hands its factories the context with the workspace's `[render] patience`,
     `[render] pool`, and `[render] concurrency`. A command passes `concurrency` on to the
-    render use case, which bounds its executor with it; a factory does not need it.
+    render use case, which bounds its executor with it, and the workspace's pool factory
+    reads it to size the pools it builds; the composition passes no factory when
+    `[render] pool` is false.
     """
 
     root: Path  # The directory holding poser.toml. Relative option paths resolve against it.
@@ -234,8 +236,9 @@ class AdapterContext:
     scratch: Scratch = field(compare=False, repr=False)  # A service, not part of the workspace.
     # Multiplies every time limit an adapter sets on its renders; above 1 on a slow machine.
     patience: float = 1.0
-    # Whether renders may serve through the run's pooled persistent workers; `[render] pool`.
-    # A factory that keeps persistent workers reads it once, at build.
+    # Whether renders may serve through the run's pooled persistent workers; `[render] pool`,
+    # which the composition honours at build: it hands the render use case a pool factory, or
+    # none.
     pool: bool = True
     # How many units the render use case may render at once; `[render] concurrency`.
     concurrency: int = field(default_factory=default_concurrency)

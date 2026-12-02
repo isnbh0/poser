@@ -37,10 +37,16 @@ from pathlib import Path
 from typing import Protocol, TypeGuard
 
 from poser.adapters.filesystem import FileScratch, native
+from poser.adapters.loading import refuse_options
 from poser.adapters.windows_host import check_windows_host
 from poser.core.jsonvalue import JsonValue, is_json_value, json_object
 from poser.core.paths import child_cwd
-from poser.core.ports import PREREQUISITES_URL, UnsupportedPlatformError
+from poser.core.ports import (
+    PREREQUISITES_URL,
+    AdapterContext,
+    UnsupportedPlatformError,
+    WorkerPool,
+)
 from poser.core.watching import Stopwatch, TimedOut, Watch, Watcher
 
 # The worker speaks UTF-8, whatever the locale, UTF-8 mode, or PYTHONIOENCODING: it writes its
@@ -62,6 +68,21 @@ SERVE_FLAG = "--serve"
 # One serve job spec: the three files the job uses, exactly as a one-shot worker's argv names
 # them.
 SERVE_KEYS = {"job_path", "result_path", "progress_path"}
+
+
+def create_pool(
+    options: Mapping[str, JsonValue], context: AdapterContext
+) -> Callable[[], WorkerPool]:
+    """The pooled-worker factory a composition root names: each pool it builds serves every
+    plugin-set key through `context.concurrency` workers, so units that share one key render
+    side by side.
+
+    Building the factory builds no pool and starts no process: the factory runs when a render
+    use case registers it, inside the song session that owns whatever the pool starts. Takes
+    no options.
+    """
+    refuse_options(options)
+    return lambda: WorkerPool(width=lambda _key: context.concurrency)
 
 
 class WorkerLifetime(Protocol):

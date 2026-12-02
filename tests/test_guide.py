@@ -19,7 +19,7 @@ from poser.core.graph import Graph
 from poser.core.guide import FIRST_INSTRUMENT_PLACEHOLDER
 from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
-from poser.core.ports import ResolvedSound
+from poser.core.ports import AdapterContext, ResolvedSound
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
 from poser.core.rules import MAX_SONG_S
 from poser.core.song import Song, SongError, parse_song
@@ -199,6 +199,42 @@ def test_concurrent_rendering_is_documented() -> None:
     assert "exactly as a serial run leaves it" in rendering
     assert "unit's own `timing` in its `meta.json`" in rendering
     assert "wall time by design" in rendering
+
+
+def test_pooling_is_documented_as_one_request_carried_channel() -> None:
+    """The pooling paragraph states the true mechanism: workers serve a run up to
+    `[render] concurrency` per plugin-set key -- not one per plugin -- and `[render] pool =
+    false` renders fresh."""
+    guide = " ".join(GUIDE.split())
+    assert "up to `[render] concurrency` per plugin-set key" in guide
+    assert "`[render] pool = false`" in guide
+    assert "every render starts a fresh process" in guide
+    assert "one per plugin by default" not in guide
+
+
+def test_the_pool_crosses_the_boundary_as_a_request_value() -> None:
+    """The docstrings state the one channel: the composition builds the pool factory, the
+    render use case registers its product inside the session that closes it, and a caller
+    outside the commands passes its own pool explicitly. The adapter-facing offer is gone."""
+    from poser.adapters.pedalboard.instrument import pooled
+    from poser.core import session
+
+    module = " ".join((session.__doc__ or "").split())
+    accessor = " ".join((session.run_workers.__doc__ or "").split())
+    register = " ".join((session.register_workers.__doc__ or "").split())
+    context = " ".join((AdapterContext.__doc__ or "").split())
+    assert not hasattr(session, "offer_workers")
+    assert "the composition root builds the factory" in module
+    assert "passes its own pool to the use case explicitly" in module
+    assert "core-internal accessor" in accessor
+    assert "fresh one-shot path" in accessor
+    assert "None outside a session" in register
+    assert "closes it when the session exits" in register
+    assert "the workspace's pool factory reads it" in context
+    assert "a factory does not need it" not in context
+    factory = " ".join((pooled.__doc__ or "").split())
+    assert "offer" not in factory
+    assert "registers the factory's product" in factory
 
 
 def section(heading: str) -> str:

@@ -2,11 +2,13 @@
 
 The session is also the run's lifetime owner for its pooled workers (poser principle 2.2.6:
 the owner governs completion and resource release). It holds one registry for the span of the
-lock; an adapter that renders through persistent workers puts the pool it builds there, and
-the session closes it when the session exits, whatever the outcome. The registry itself is
-lazy: a run that renders nothing starts no worker. The core cannot build the workers -- only
-an adapter can start plugin processes -- so creation happens on the first render's offer,
-inside the session that owns the result.
+lock; a render use case that was given a worker-pool factory registers the factory's pool
+there, once per run, and the session closes it when the session exits, whatever the outcome.
+The registry itself is lazy: a run given no factory, or one that renders nothing, starts no
+worker. The core cannot start plugin processes -- only an adapter's pool can -- so the
+composition root builds the factory, the render use case registers its product inside the
+session that owns the result, and a caller outside the commands passes its own pool to the
+use case explicitly instead.
 """
 
 import threading
@@ -58,24 +60,25 @@ _runs = _RunStack()
 
 
 def run_workers() -> WorkerPool | None:
-    """The song session's pooled-worker registry, or None outside a session.
+    """The run's registered worker pool, or None outside a session or with none registered.
 
-    The render use case passes this into the render requests it builds, so an adapter serves
-    them through the run's workers; a None result renders through the fresh one-shot path.
+    The core-internal accessor the render use cases read where they build render requests, so
+    an adapter serves them through the run's workers; a None result renders through the fresh
+    one-shot path. A caller outside the commands passes its own pool to the use case instead
+    of registering one.
     """
     run = _runs.top()
     return None if run is None else run.workers
 
 
-def offer_workers(make: Callable[[], WorkerPool]) -> WorkerPool | None:
-    """Return the session's pooled-worker registry, making it with `make` on the session's
-    first offer; None outside a session.
+def register_workers(make: Callable[[], WorkerPool]) -> WorkerPool | None:
+    """Register the run's pooled workers, making them with `make` on the run's first
+    registration, and return them; None outside a session, where no owner would close them.
 
-    A render that names no registry of its own calls this: only an adapter can build the
-    workers, since building one starts processes, and the session owns their lifetime. Outside
-    a session there is no owner to close a pool, so the offer returns None and the render
-    takes the fresh one-shot path. Later offers of one session return the first pool, and
-    `make` runs at most once per session.
+    The render use cases call this once per run, inside `song_session`: only the factory's
+    product is registered, and the session closes it when the session exits, whatever the
+    outcome. Later registrations of one session return the first pool, and `make` runs at
+    most once per session.
     """
     run = _runs.top()
     if run is None:
@@ -89,9 +92,9 @@ def offer_workers(make: Callable[[], WorkerPool]) -> WorkerPool | None:
 @contextmanager
 def song_session(renders: RenderStore, song_id: SongId) -> Generator[SongStore]:
     """Hold the song lock until all operations, including publication, have finished, and own
-    the run's pooled workers for the same span: the registry appears when a render first asks
-    for it, and every worker it started is terminated when the session exits, whatever the
-    outcome."""
+    the run's pooled workers for the same span: the registry appears when the render use case
+    registers its factory's pool, and every worker it started is terminated when the session
+    exits, whatever the outcome."""
     store = renders.song(song_id)
     with store.lock():
         run = _runs.push()

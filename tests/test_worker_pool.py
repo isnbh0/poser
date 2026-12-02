@@ -33,6 +33,7 @@ from poser.adapters.isolation import (
     _WorkerSet,
 )
 from poser.compose import Composition, adapter_context, parse_config
+from poser.core import session as session_module
 from poser.core.audio import Audio
 from poser.core.jsonvalue import Json, JsonValue, json_object
 from poser.core.names import Identifier, SongId
@@ -47,7 +48,7 @@ from poser.core.ports import (
 from poser.core.ports import (
     WorkerPool as WorkerPoolPort,
 )
-from poser.core.session import offer_workers, song_session
+from poser.core.session import register_workers, run_workers, song_session
 from poser.core.sounds import SoundRef
 from poser.core.watching import Watch
 
@@ -490,14 +491,22 @@ def test_the_windows_spawn_never_names_an_unbound_process() -> None:
 def test_the_song_session_terminates_the_run_s_workers(job: Job, tmp_path: Path) -> None:
     log = tmp_path / "serve.log"
     with song_session(FakeRenderStore(tmp_path / "renders"), SongId("song")):
-        pool = offer_workers(WorkerPool)
+        pool = register_workers(WorkerPool)
         assert pool is not None
-        assert offer_workers(WorkerPool) is pool  # the session's one registry
+        assert register_workers(WorkerPool) is pool  # the session's one registry
         pid = served(
             pool.run(job, KEY, {"kind": "note", "log": str(log), "name": "inside"}, PATIENT)
         )["pid"]
     wait_until_gone(pid)
-    assert offer_workers(WorkerPool) is None  # outside a session there is no owner to build one
+    assert run_workers() is None  # outside a session nothing is registered
+
+
+def test_run_workers_is_none_outside_a_session_and_nothing_offers_one() -> None:
+    """`run_workers` is the core-internal accessor, and it registers nothing: without a
+    session there is no owner to close a pool. The adapter-facing offer is gone, so the only
+    way a pool reaches an adapter is the request that carries it."""
+    assert session_module.run_workers() is None
+    assert not hasattr(session_module, "offer_workers")
 
 
 def test_a_render_request_carries_the_pool_and_the_instrument_receives_it() -> None:

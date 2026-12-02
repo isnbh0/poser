@@ -6,7 +6,7 @@ import importlib
 import json
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from time import perf_counter
 from types import ModuleType
@@ -45,7 +45,6 @@ from poser.core.ports import (
     WorkerTarget,
 )
 from poser.core.rendering import Rendered, TrackResult, render_song
-from poser.core.session import offer_workers
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
 from poser.core.watching import Watch
@@ -100,10 +99,10 @@ def stub_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 class PooledFakeInstrument(FakeInstrument):
-    """A fake instrument whose renders serve through the run's pooled workers, as the pedalboard
-    instrument's do: every sound of this instrument is one plugin-set key, and the pool the
-    session is offered keeps `concurrency` warm workers per key -- the wiring the pedalboard
-    factory builds from the workspace's `[render] concurrency`.
+    """A fake instrument whose renders serve through the pool the request carries, as the
+    pedalboard instrument's do: every sound of this instrument is one plugin-set key, and
+    the pool a run registers keeps `concurrency` warm workers per key -- the wiring the
+    composition builds from the workspace's `[render] concurrency`.
     """
 
     def __init__(
@@ -134,8 +133,6 @@ class PooledFakeInstrument(FakeInstrument):
         job: dict[str, JsonValue] = {"delay_s": sound.delay_s}
         watch = Watch(start_s=30, phases=(("work", 30),), total_s=120)
         workers = request.workers
-        if workers is None:
-            workers = offer_workers(lambda: WorkerPool(width=lambda _key: self._concurrency))
         try:
             # One key for every sound of the instrument, so every unit queues on one set.
             if workers is None:
@@ -160,6 +157,7 @@ def render(
     concurrency: int | None = None,
     force: bool = False,
     effect: FakeEffect | None = None,
+    workers_factory: Callable[[], WorkerPool] | None = None,
 ) -> list[TrackResult]:
     """Render the song once on the store, the way a command would."""
     effects = {} if effect is None else {Identifier("drive"): effect}
@@ -174,6 +172,7 @@ def render(
         force=force,
         print_summary=False,
         concurrency=concurrency,
+        workers_factory=workers_factory,
     )
 
 
@@ -216,10 +215,10 @@ def test_four_units_of_one_plugin_key_take_about_one_unit_not_the_sum_of_four(
     tmp_path: Path, stub_workers: ModuleType
 ) -> None:
     """The wall-clock proof on the production pooled path: four units that share one plugin-set
-    key render through the run's workers in well under two units' time, so a regression to one
-    warm worker per key -- which queued same-key units one at a time -- fails the threshold.
-    The instrument mirrors the pedalboard factory's wiring, building its offered pool with the
-    concurrency the render runs at."""
+    key render through the run's registered workers in well under two units' time, so a
+    regression to one warm worker per key -- which queued same-key units one at a time --
+    fails the threshold. The pool comes from the factory the use case is given, as the
+    composition hands one to a command."""
     instrument = PooledFakeInstrument(
         "fake",
         {sound: FakeSound(f"sound {sound}", identity=sound, delay_s=0.4) for sound in SOUNDS},
@@ -228,11 +227,18 @@ def test_four_units_of_one_plugin_key_take_about_one_unit_not_the_sum_of_four(
     )
     store = FakeRenderStore(tmp_path / "renders")
     began = perf_counter()
-    results = render(store, four_track_song(), instrument, concurrency=4)
+    results = render(
+        store,
+        four_track_song(),
+        instrument,
+        concurrency=4,
+        workers_factory=lambda: WorkerPool(width=lambda _key: 4),
+    )
     wall = perf_counter() - began
 
     assert all_rendered(results)
     assert len(instrument.renders) == 4
+    assert all(request.workers is not None for request in instrument.renders)
     # Serially -- one warm worker for the shared key -- these units take at least 1.6 s;
     # four warm workers of the one key serve them side by side in clearly less.
     assert wall < 1.2

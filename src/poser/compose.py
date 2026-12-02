@@ -63,6 +63,7 @@ from poser.core.ports import (
     UnsupportedPlatformError,
     Visualizer,
     Vocabulary,
+    WorkerPool,
     WorkspaceInitializer,
     default_concurrency,
 )
@@ -129,6 +130,7 @@ FIXED: Mapping[str, str] = MappingProxyType(
         "record_writer": "poser.adapters.song_formats:create_yaml",
         "audio_files": "poser.adapters.wav:create",
         "render_store": "poser.adapters.filestore:create",
+        "worker_pool": "poser.adapters.isolation:create_pool",
         "mixer": "poser.adapters.mixing:create",
         "measurer": "poser.adapters.measuring:create",
         "visualizer": "poser.adapters.spectrogram:create",
@@ -684,6 +686,22 @@ class Composition:
 
     def render_store(self) -> RenderStore:
         return self._fixed("render_store", RenderStore, self.audio_files().suffix)
+
+    def workers_factory(self) -> Callable[[], WorkerPool] | None:
+        """The run's pooled-worker factory, or None when `[render] pool` is false: no factory
+        means nothing registers a pool, and every render takes the fresh one-shot path -- the
+        flag is enforced here, at the composition boundary, and the core never reads it. The
+        factory builds pools of the workspace's `[render] concurrency` warm workers per
+        plugin-set key; building it builds no pool and starts no process.
+        """
+        if not self._config.pool:
+            return None
+        return self._cached(
+            "worker_pool",
+            lambda: self._make(
+                "worker_pool", FIXED["worker_pool"], Callable, _read_only({}), self._context
+            ),
+        )
 
     def mixer(self) -> Mixer:
         return self._fixed("mixer", Mixer)

@@ -88,9 +88,7 @@ from poser.core.ports import (
     SoundFailure,
     SoundListing,
     WorkerPool,
-    default_concurrency,
 )
-from poser.core.session import offer_workers
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
 from poser.core.watching import START, timed_out_detail
@@ -135,12 +133,13 @@ def _effect_result(result: JsonValue) -> RenderFailure | None:
 
 
 def pooled(concurrency: int) -> Callable[[], WorkerPool]:
-    """The pool factory `[render] concurrency` wires: on the song session's first offer it
-    builds a worker pool whose width for every plugin-set key is `concurrency`, so units that
-    share one key serve through that many warm workers instead of queueing on one.
+    """A worker-pool factory whose pools keep `concurrency` warm workers for every plugin-set
+    key, so units that share one key serve through that many workers instead of queueing on
+    one.
 
-    Building the factory builds no pool: `offer_workers` calls it at most once, inside the
-    session that owns whatever it starts.
+    Building the factory builds no pool and starts no process: a pool starts its workers when
+    a render use case registers the factory's product, inside the song session that owns the
+    result.
     """
     return lambda: PooledWorkers(width=lambda _key: concurrency)
 
@@ -205,9 +204,6 @@ class PedalboardInstrument:
         fs: FileSystem,
         limits: PedalboardLimits,
         patience: float,
-        *,
-        pooling: bool = True,
-        concurrency: int = default_concurrency(),
     ) -> None:
         if not formats:
             raise ValueError(f"instrument {config.name!r} needs at least one preset format")
@@ -220,8 +216,6 @@ class PedalboardInstrument:
         self._fs = fs
         self._limits = limits
         self._patience = patience
-        self._pooling = pooling
-        self._concurrency = concurrency
         self._lock = threading.Lock()
         self._configured: SourceScan | None = None
         self._saved: SourceScan | None = None
@@ -339,20 +333,10 @@ class PedalboardInstrument:
         return "\x00".join((str(self._config.path), self._config.plugin_name or "", version or ""))
 
     def _workers(self, request: RenderRequest) -> WorkerPool | None:
-        """The run's worker pool this render serves through, or None for the fresh path.
-
-        The request's own pool wins, so the render use case can pass the session's registry
-        per call. Otherwise the run's session is offered a pool this adapter builds, of the
-        workspace's `[render] concurrency` warm workers per plugin-set key, so units that
-        share one key serve side by side: outside a session there is no owner to close it, so
-        the offer is None and the render is fresh. `[render] pool = false` keeps every render
-        of this instrument on the fresh path.
-        """
-        if not self._pooling:
-            return None
-        if request.workers is not None:
-            return request.workers
-        return offer_workers(pooled(self._concurrency))
+        """The run's worker pool this render serves through, or None for the fresh path: the
+        request carries the pool the render use case chose -- the session's registered one,
+        or the caller's own -- and None renders through the fresh one-shot path."""
+        return request.workers
 
     def render(self, request: RenderRequest) -> RenderFailure | None:
         job = self._job(payload_state(request.sound.payload))
@@ -460,16 +444,11 @@ class PedalboardEffect:
         scratch: Scratch,
         limits: PedalboardLimits,
         patience: float,
-        *,
-        pooling: bool = True,
-        concurrency: int = default_concurrency(),
     ) -> None:
         self._config = config
         self._scratch = scratch
         self._limits = limits
         self._patience = patience
-        self._pooling = pooling
-        self._concurrency = concurrency
         self._plugin_version: tuple[str | None] | None = None
 
     @property
@@ -514,18 +493,13 @@ class PedalboardEffect:
         )
         return ResolvedEffect(recipe, identity, payload)
 
-    def _workers(self) -> WorkerPool | None:
-        """The run's worker pool this render serves through, or None for the fresh path.
-
-        Effects keep no plugin between jobs -- a recipe's parameters are load-time, and a
-        plugin's DSP carries between calls -- so a pooled effect worker amortizes the
-        interpreter and its imports, not the plugin's load. The pool's width for its key is
-        the workspace's `[render] concurrency`, as the instrument's is. `[render] pool =
-        false` keeps every render of this effect on the fresh path.
-        """
-        if not self._pooling:
-            return None
-        return offer_workers(pooled(self._concurrency))
+    def _workers(self, request: EffectRenderRequest | GroupRenderRequest) -> WorkerPool | None:
+        """The run's worker pool this render serves through, or None for the fresh path: the
+        request carries the pool, so an effect honours `pool = false` and an explicit pool
+        the same way an instrument does. Effects keep no plugin between jobs -- a recipe's
+        parameters are load-time, and a plugin's DSP carries between calls -- so a pooled
+        effect worker amortizes the interpreter and its imports, not the plugin's load."""
+        return request.workers
 
     def _pool_key(self) -> str:
         """The identity the effect's worker serves: the recipe's own, which covers its plugin,
@@ -560,7 +534,7 @@ class PedalboardEffect:
         }
         audio_s = request.audio.frames / SAMPLE_RATE
         watch = job_watch(self._limits, "effect", audio_s, 1).scaled(self._patience)
-        workers = self._workers()
+        workers = self._workers(request)
         try:
             # The input crosses as a file, so plugin-sized audio never crosses as JSON.
             with self._scratch.directory() as directory:
@@ -633,7 +607,7 @@ class PedalboardEffect:
         # The worker reports one load per member, whether or not the member loads a plugin.
         audio_s = request.frames / SAMPLE_RATE
         watch = job_watch(self._limits, "group", audio_s, len(members)).scaled(self._patience)
-        workers = self._workers()
+        workers = self._workers(request)
         try:
             # Every member's input crosses as a file, so plugin-sized audio never crosses as
             # JSON. One pooled worker serves every group's job, loading its recipes per job.
@@ -710,8 +684,6 @@ def create(
         fs,
         PedalboardLimits(),
         context.patience,
-        pooling=context.pool,
-        concurrency=context.concurrency,
     )
 
 
@@ -729,6 +701,4 @@ def create_effect(
         context.scratch,
         PedalboardLimits(),
         context.patience,
-        pooling=context.pool,
-        concurrency=context.concurrency,
     )
