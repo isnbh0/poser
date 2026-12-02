@@ -1,0 +1,492 @@
+{
+  "schema": "poser-benchmark-results/1",
+  "profile": "quick",
+  "generated_at": "2026-12-02T03:58:31+00:00",
+  "poser_version": "0.1.0",
+  "git_revision": "efff00e56d118d87e7a2b3f7cd4ca31e6043232d",
+  "machine": "macOS (arm64), surge via /Users/jhchoi/Library/Audio/Plug-Ins/VST3/Surge XT.vst3",
+  "instrument": {
+    "name": "surge",
+    "plugin": "/Users/jhchoi/Library/Audio/Plug-Ins/VST3/Surge XT.vst3"
+  },
+  "studio": null,
+  "scenarios": [
+    {
+      "name": "sparse-1-track-short",
+      "tracks": 1,
+      "density": "sparse",
+      "length": "short",
+      "seed": 101,
+      "beats": 60,
+      "notes_per_track": [
+        5
+      ],
+      "variant": {
+        "name": "default",
+        "pool": true,
+        "concurrency": null
+      },
+      "steps": {
+        "cold_render": {
+          "step": "cold_render",
+          "exit_code": 0,
+          "wall_seconds": 2.947,
+          "poser_seconds": 2.7,
+          "audio_seconds": 32.0,
+          "realtime_ratio": 11.7,
+          "units_rendered": 1,
+          "unit_render_seconds": 2.732,
+          "reused": false,
+          "record": null
+        },
+        "warm_render": {
+          "step": "warm_render",
+          "exit_code": 0,
+          "wall_seconds": 0.202,
+          "poser_seconds": 0.0,
+          "audio_seconds": 0.0,
+          "realtime_ratio": 0.0,
+          "units_rendered": 0,
+          "unit_render_seconds": 0.0,
+          "reused": true,
+          "record": null
+        },
+        "edit_rerender": {
+          "step": "edit_rerender",
+          "exit_code": 0,
+          "wall_seconds": 2.929,
+          "poser_seconds": 2.7,
+          "audio_seconds": 32.0,
+          "realtime_ratio": 11.7,
+          "units_rendered": 1,
+          "unit_render_seconds": 2.72,
+          "reused": false,
+          "record": null
+        },
+        "analyze": {
+          "step": "analyze",
+          "exit_code": 0,
+          "wall_seconds": 2.04,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": false,
+          "record": "154065c01d3ee89c5813a517d22ba30106f2a3e4977cfc2bd9f84fdffe6d3615"
+        },
+        "analyze_again": {
+          "step": "analyze_again",
+          "exit_code": 0,
+          "wall_seconds": 0.788,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": true,
+          "record": "154065c0"
+        }
+      }
+    },
+    {
+      "name": "dense-1-track-short",
+      "tracks": 1,
+      "density": "dense",
+      "length": "short",
+      "seed": 202,
+      "beats": 60,
+      "notes_per_track": [
+        98
+      ],
+      "variant": {
+        "name": "default",
+        "pool": true,
+        "concurrency": null
+      },
+      "steps": {
+        "cold_render": {
+          "step": "cold_render",
+          "exit_code": 0,
+          "wall_seconds": 2.955,
+          "poser_seconds": 2.7,
+          "audio_seconds": 31.8,
+          "realtime_ratio": 11.6,
+          "units_rendered": 1,
+          "unit_render_seconds": 2.732,
+          "reused": false,
+          "record": null
+        },
+        "warm_render": {
+          "step": "warm_render",
+          "exit_code": 0,
+          "wall_seconds": 0.211,
+          "poser_seconds": 0.0,
+          "audio_seconds": 0.0,
+          "realtime_ratio": 0.0,
+          "units_rendered": 0,
+          "unit_render_seconds": 0.0,
+          "reused": true,
+          "record": null
+        },
+        "edit_rerender": {
+          "step": "edit_rerender",
+          "exit_code": 0,
+          "wall_seconds": 2.928,
+          "poser_seconds": 2.7,
+          "audio_seconds": 31.8,
+          "realtime_ratio": 11.6,
+          "units_rendered": 1,
+          "unit_render_seconds": 2.717,
+          "reused": false,
+          "record": null
+        },
+        "analyze": {
+          "step": "analyze",
+          "exit_code": 0,
+          "wall_seconds": 2.044,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": false,
+          "record": "7ad7a23d389b165d8f889aea71d4edd0ff693f9c193a9ca149c1b59bfabc33f9"
+        },
+        "analyze_again": {
+          "step": "analyze_again",
+          "exit_code": 0,
+          "wall_seconds": 0.788,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": true,
+          "record": "7ad7a23d"
+        }
+      }
+    },
+    {
+      "name": "sparse-4-track-short",
+      "tracks": 4,
+      "density": "sparse",
+      "length": "short",
+      "seed": 303,
+      "beats": 60,
+      "notes_per_track": [
+        7,
+        6,
+        5,
+        7
+      ],
+      "variant": {
+        "name": "default",
+        "pool": true,
+        "concurrency": null
+      },
+      "steps": {
+        "cold_render": {
+          "step": "cold_render",
+          "exit_code": 0,
+          "wall_seconds": 6.418,
+          "poser_seconds": 6.2,
+          "audio_seconds": 128.0,
+          "realtime_ratio": 20.6,
+          "units_rendered": 4,
+          "unit_render_seconds": 24.676,
+          "reused": false,
+          "record": null
+        },
+        "warm_render": {
+          "step": "warm_render",
+          "exit_code": 0,
+          "wall_seconds": 0.203,
+          "poser_seconds": 0.0,
+          "audio_seconds": 0.0,
+          "realtime_ratio": 0.0,
+          "units_rendered": 0,
+          "unit_render_seconds": 0.0,
+          "reused": true,
+          "record": null
+        },
+        "edit_rerender": {
+          "step": "edit_rerender",
+          "exit_code": 0,
+          "wall_seconds": 2.958,
+          "poser_seconds": 2.8,
+          "audio_seconds": 32.0,
+          "realtime_ratio": 11.6,
+          "units_rendered": 1,
+          "unit_render_seconds": 2.738,
+          "reused": false,
+          "record": null
+        },
+        "analyze": {
+          "step": "analyze",
+          "exit_code": 0,
+          "wall_seconds": 3.353,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": false,
+          "record": "f5f7e3fdf034a6512f8432b9b3235c3937eea391d437438ef05b9bb8c1837f5a"
+        },
+        "analyze_again": {
+          "step": "analyze_again",
+          "exit_code": 0,
+          "wall_seconds": 0.794,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": true,
+          "record": "f5f7e3fd"
+        }
+      }
+    },
+    {
+      "name": "dense-4-track-short",
+      "tracks": 4,
+      "density": "dense",
+      "length": "short",
+      "seed": 404,
+      "beats": 60,
+      "notes_per_track": [
+        97,
+        96,
+        94,
+        97
+      ],
+      "variant": {
+        "name": "default",
+        "pool": true,
+        "concurrency": null
+      },
+      "steps": {
+        "cold_render": {
+          "step": "cold_render",
+          "exit_code": 0,
+          "wall_seconds": 6.383,
+          "poser_seconds": 6.2,
+          "audio_seconds": 128.0,
+          "realtime_ratio": 20.8,
+          "units_rendered": 4,
+          "unit_render_seconds": 24.424,
+          "reused": false,
+          "record": null
+        },
+        "warm_render": {
+          "step": "warm_render",
+          "exit_code": 0,
+          "wall_seconds": 0.209,
+          "poser_seconds": 0.0,
+          "audio_seconds": 0.0,
+          "realtime_ratio": 0.0,
+          "units_rendered": 0,
+          "unit_render_seconds": 0.0,
+          "reused": true,
+          "record": null
+        },
+        "edit_rerender": {
+          "step": "edit_rerender",
+          "exit_code": 0,
+          "wall_seconds": 2.947,
+          "poser_seconds": 2.7,
+          "audio_seconds": 32.0,
+          "realtime_ratio": 11.7,
+          "units_rendered": 1,
+          "unit_render_seconds": 2.729,
+          "reused": false,
+          "record": null
+        },
+        "analyze": {
+          "step": "analyze",
+          "exit_code": 0,
+          "wall_seconds": 3.398,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": false,
+          "record": "73f8b3fb29e554a9f7fd4d3760fde4a712d7248bec6e1fc6b55a09ce9488e8ba"
+        },
+        "analyze_again": {
+          "step": "analyze_again",
+          "exit_code": 0,
+          "wall_seconds": 0.823,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": true,
+          "record": "73f8b3fb"
+        }
+      }
+    },
+    {
+      "name": "dense-1-track-long",
+      "tracks": 1,
+      "density": "dense",
+      "length": "long",
+      "seed": 505,
+      "beats": 360,
+      "notes_per_track": [
+        578
+      ],
+      "variant": {
+        "name": "default",
+        "pool": true,
+        "concurrency": null
+      },
+      "steps": {
+        "cold_render": {
+          "step": "cold_render",
+          "exit_code": 0,
+          "wall_seconds": 4.015,
+          "poser_seconds": 3.8,
+          "audio_seconds": 181.9,
+          "realtime_ratio": 47.8,
+          "units_rendered": 1,
+          "unit_render_seconds": 3.771,
+          "reused": false,
+          "record": null
+        },
+        "warm_render": {
+          "step": "warm_render",
+          "exit_code": 0,
+          "wall_seconds": 0.209,
+          "poser_seconds": 0.0,
+          "audio_seconds": 0.0,
+          "realtime_ratio": 0.0,
+          "units_rendered": 0,
+          "unit_render_seconds": 0.0,
+          "reused": true,
+          "record": null
+        },
+        "edit_rerender": {
+          "step": "edit_rerender",
+          "exit_code": 0,
+          "wall_seconds": 4.039,
+          "poser_seconds": 3.8,
+          "audio_seconds": 181.9,
+          "realtime_ratio": 47.4,
+          "units_rendered": 1,
+          "unit_render_seconds": 3.8,
+          "reused": false,
+          "record": null
+        },
+        "analyze": {
+          "step": "analyze",
+          "exit_code": 0,
+          "wall_seconds": 5.65,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": false,
+          "record": "4fede4c7f39af99405441c3ddc800b1d1a26d22079ba5c05e3da44fa22439db0"
+        },
+        "analyze_again": {
+          "step": "analyze_again",
+          "exit_code": 0,
+          "wall_seconds": 0.842,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": true,
+          "record": "4fede4c7"
+        }
+      }
+    },
+    {
+      "name": "dense-4-track-long",
+      "tracks": 4,
+      "density": "dense",
+      "length": "long",
+      "seed": 606,
+      "beats": 360,
+      "notes_per_track": [
+        567,
+        568,
+        573,
+        562
+      ],
+      "variant": {
+        "name": "default",
+        "pool": true,
+        "concurrency": null
+      },
+      "steps": {
+        "cold_render": {
+          "step": "cold_render",
+          "exit_code": 0,
+          "wall_seconds": 7.518,
+          "poser_seconds": 7.3,
+          "audio_seconds": 728.0,
+          "realtime_ratio": 100.1,
+          "units_rendered": 4,
+          "unit_render_seconds": 28.695,
+          "reused": false,
+          "record": null
+        },
+        "warm_render": {
+          "step": "warm_render",
+          "exit_code": 0,
+          "wall_seconds": 0.24,
+          "poser_seconds": 0.0,
+          "audio_seconds": 0.0,
+          "realtime_ratio": 0.0,
+          "units_rendered": 0,
+          "unit_render_seconds": 0.0,
+          "reused": true,
+          "record": null
+        },
+        "edit_rerender": {
+          "step": "edit_rerender",
+          "exit_code": 0,
+          "wall_seconds": 4.077,
+          "poser_seconds": 3.9,
+          "audio_seconds": 182.0,
+          "realtime_ratio": 47.2,
+          "units_rendered": 1,
+          "unit_render_seconds": 3.806,
+          "reused": false,
+          "record": null
+        },
+        "analyze": {
+          "step": "analyze",
+          "exit_code": 0,
+          "wall_seconds": 12.278,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": false,
+          "record": "bfa11a156bda8128808a052a4a25d2451934df73361c0a578eef2e827f993271"
+        },
+        "analyze_again": {
+          "step": "analyze_again",
+          "exit_code": 0,
+          "wall_seconds": 0.962,
+          "poser_seconds": null,
+          "audio_seconds": null,
+          "realtime_ratio": null,
+          "units_rendered": null,
+          "unit_render_seconds": null,
+          "reused": true,
+          "record": "bfa11a15"
+        }
+      }
+    }
+  ]
+}

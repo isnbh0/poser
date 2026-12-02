@@ -1,4 +1,4 @@
-.PHONY: check test-real check-instruments
+.PHONY: check test-real check-instruments bench
 
 check:
 	uv run ruff format --check .
@@ -11,3 +11,6 @@ test-real:
 
 check-instruments:
 	uv run check-instruments
+
+bench:
+	uv run benchmarks/run.py --profile quick
