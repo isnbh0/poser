@@ -376,22 +376,27 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     assert store.find(KEY_B) is None, "sweep kept a unit outside the records and the plan"
     store.clear_latest()
 
-    # pinned_keys answers the one liveness the sweep collects by: the keyed records' unit keys,
-    # a record draft pinning nothing, and an unreadable report pinning everything.
-    assert store.pinned_keys() == {KEY_A}
-    with store.write_record("draft", RECORD_SUFFIX, record_key=RECORD_C, latest=False) as record:
-        record.path("report.json").write_text("draft report", encoding="utf-8", newline="\n")
-    assert store.pinned_keys() == {KEY_A}, "a record draft pinned a key"
-    store.sweep()  # The draft goes, as an incomplete analysis's does.
-    with store.write_record("broken", RECORD_SUFFIX, record_key=RECORD_C, latest=True) as record:
-        record.path("report.json").write_text("not json", encoding="utf-8", newline="\n")
-    assert store.pinned_keys() is None, "an unreadable report left keys unpinned"
-
-    # remove_unit deletes the one unit, and removing an absent unit does nothing.
+    # remove_unit upholds the store's liveness law itself: a unit a keyed record pins is
+    # refused, naming the key, and its stems survive; an unpinned unit still removes, and
+    # removing an absent unit does nothing.
+    with pytest.raises(ValueError, match=KEY_A):
+        store.remove_unit(KEY_A)
+    assert store.find(KEY_A) is not None, "a refusal removed a pinned unit"
+    with store.write_unit(KEY_C) as draft:
+        draft.stem_path(0).write_bytes(b"unpinned")
+        draft.describe(0, StemStatus.RENDERED, -3.0)
     store.remove_unit(KEY_C)
     assert store.find(KEY_C) is None, "remove_unit kept the unit"
     assert store.find(KEY_A) is not None, "remove_unit deleted another unit"
     store.remove_unit(KEY_C)
+
+    # A report that cannot be read pins every unit, as it does for the sweep: the store
+    # refuses every removal until the record is repaired.
+    with store.write_record("broken", RECORD_SUFFIX, record_key=RECORD_C, latest=True) as record:
+        record.path("report.json").write_text("not json", encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match=KEY_A):
+        store.remove_unit(KEY_A)
+    assert store.find(KEY_A) is not None, "an unreadable report unpinned a unit"
 
     # A record is written at its key address, holds the song text and what the draft wrote, and
     # an exception publishes no record. `latest` names it only when it is complete.

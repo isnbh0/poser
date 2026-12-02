@@ -671,6 +671,53 @@ def test_a_record_whose_report_cannot_be_read_pins_every_object(tmp_path: Path) 
     assert song.find(KEY_B) is not None
 
 
+def test_remove_unit_refuses_a_key_a_record_pins(tmp_path: Path) -> None:
+    """The store upholds the liveness law itself: after a render and the analysis that pins
+    its stems, removing a pinned key raises, naming the key, and the stem survives, while an
+    unpinned key still removes."""
+    runner = SongRunner(tmp_path)
+    song = two_track_song()
+    runner.render(song)
+    report = runner.analyze(song)
+    assert isinstance(report, CompleteReport)
+    lead = runner.key(song, "lead")
+    store = runner.renders.song(SONG_ID)
+    publish(store, KEY_C, b"unpinned")
+
+    with pytest.raises(ValueError, match=lead):
+        store.remove_unit(lead)
+    assert store.find(lead) is not None, "a refusal removed a pinned unit"
+    store.remove_unit(KEY_C)
+    assert store.find(KEY_C) is None, "an unpinned unit was not removed"
+    assert store.find(lead) is not None, "a removal removed a pinned unit"
+
+
+def test_remove_unit_refuses_every_key_while_a_report_is_unreadable(tmp_path: Path) -> None:
+    """An unreadable report pins every object for the sweep, so remove_unit refuses too: the
+    store cannot know what a record names."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"kept")
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=True) as record:
+        record.path("report.json").write_text("not json", encoding="utf-8", newline="\n")
+
+    with pytest.raises(ValueError, match=KEY_A):
+        song.remove_unit(KEY_A)
+    assert song.find(KEY_A) is not None, "an unreadable report unpinned a unit"
+
+
+def test_a_record_draft_pins_nothing(tmp_path: Path) -> None:
+    """An incomplete analysis's draft holds no published report and names no key address, so
+    it pins nothing: the store removes a unit the draft's report would otherwise name."""
+    song = renders(tmp_path).song(SongId("songs/a.yaml"))
+    publish(song, KEY_A, b"kept")
+    with song.write_record("song", YAML, record_key=RECORD_A, latest=False) as record:
+        record.path("report.json").write_text(report_naming(KEY_A), encoding="utf-8", newline="\n")
+
+    song.remove_unit(KEY_A)
+
+    assert song.find(KEY_A) is None
+
+
 def test_gc_collects_a_removed_tracks_key_on_the_next_publishing_render(tmp_path: Path) -> None:
     """GC liveness is the records together with the plan: the removed track's key, which no
     record names and no plan holds, goes in the run that publishes. The bass is the song's

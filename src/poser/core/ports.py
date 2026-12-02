@@ -1109,12 +1109,6 @@ class SongStore(Protocol):
         record nor `plan_keys` reference. The caller holds the lock."""
         ...
 
-    def pinned_keys(self) -> set[str] | None:
-        """The unit keys the keyed records pin: the one liveness `sweep` collects by. None
-        when a keyed record's report cannot be read, so every published unit must count as
-        pinned, as it does for the sweep. The caller holds the lock."""
-        ...
-
     def find(self, key: str) -> StoredUnit | None:
         """The published unit with this key, or None."""
         ...
@@ -1127,7 +1121,10 @@ class SongStore(Protocol):
         ...
 
     def remove_unit(self, key: str) -> None:
-        """Delete the published unit with this key, if there is one."""
+        """Delete the published unit with this key, if there is one. The store upholds the
+        liveness law itself: it raises ValueError naming the key when a keyed record pins it,
+        or when a keyed record's report cannot be read, so no caller can dangle a record's
+        stems."""
         ...
 
     def write_record(

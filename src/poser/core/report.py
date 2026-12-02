@@ -1,5 +1,6 @@
 """The analysis report: its schema, its JSON form, and the built-in analysis policy."""
 
+import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ import numpy as np
 
 from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS
 from poser.core.graph import NODE_KINDS, Graph, NodeKind
-from poser.core.jsonvalue import JsonValue
+from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.meter import Stretch
 from poser.core.rules import plain_number, span_problems
 from poser.core.song import is_int, is_number, song_last_beat
@@ -644,6 +645,63 @@ def report_from_data(data: JsonValue) -> Report:
             ),
         )
     raise ValueError(f"a report's status must be complete or incomplete, got {status!r}")
+
+
+@dataclass(frozen=True)
+class RecordReport:
+    """What a record's report tells the store that keeps it: the record key the report names,
+    the digest of the song text the record holds, and the unit keys its nodes render with.
+
+    This type is the whole mapping from a record's `report.json` to what the store reads of it,
+    and it lives beside the writers above: a report field renames in one module, and the store
+    hand-parses no field name.
+    """
+
+    record_key: str | None
+    """The record the report names itself as, or None when it names none the store can read."""
+    song_sha256: str | None
+    """The song digest the report holds, or None when it carries none the store can read."""
+    unit_keys: frozenset[str] | None
+    """Every unit key the report's nodes name, or None when its nodes cannot be read as a
+    report's."""
+
+
+def record_report(text: str) -> RecordReport | None:
+    """Read a record's report for the store that keeps it, or None when the text cannot be a
+    report's JSON object at all: the store then treats what the record holds as unknowable.
+
+    A report the schema would refuse can still carry what the store reads, so a readable
+    `record_key` or `song_sha256` survives, and nodes that are not a report's yield no
+    `unit_keys` while a node without a key contributes none: the identity check and GC liveness
+    each take what they can read, and the caller turns damage into its own conservative
+    behavior. This is the one place that owns the report's field names on the reading side.
+    """
+    try:
+        fields = json_object(json.loads(text))
+    except ValueError:
+        return None
+    if fields is None:
+        return None
+    record_key = fields.get("record_key")
+    song_sha256 = fields.get("song_sha256")
+    nodes = fields.get("nodes")
+    keys: set[str] | None = set()
+    if not isinstance(nodes, list):
+        keys = None
+    else:
+        for node in nodes:
+            entry = json_object(node)
+            if entry is None:
+                keys = None
+                break
+            key = entry.get("node_key")
+            if isinstance(key, str):
+                keys.add(key)
+    return RecordReport(
+        record_key if isinstance(record_key, str) else None,
+        song_sha256 if isinstance(song_sha256, str) else None,
+        None if keys is None else frozenset(keys),
+    )
 
 
 def span_dbfs(audio: np.ndarray, bounds: Sequence[tuple[float, float]]) -> list[float]:

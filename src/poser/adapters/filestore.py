@@ -22,10 +22,13 @@ record is published and linked to it afterward, so whenever it exists it leads t
 record. With a run's plan keys, `sweep` also collects `objects/<key>/` directories that no keyed
 record's report names and no plan key names: liveness is the keyed records' unit keys together
 with the plan's keys, so a stem keeps as long as any record names it, and `history/`, which
-holds no keyed records, is never read or pruned for, so its stems may dangle. Node names never
-appear in a path. Locking, syncing, links, writing files, and renaming
-and removing entries go through the `FileSystem` facility the store is built with, and every
-walk of the store enters no link.
+holds no keyed records, is never read or pruned for, so its stems may dangle. The store upholds
+that law itself: `remove_unit` refuses a unit a keyed record's report names -- every unit while
+a report cannot be read -- naming the key, so no caller can dangle a record's stems. What a
+report's fields mean, down to their names, is `poser.core.report`'s reader; the store parses no
+report field of its own. Node names never appear in a path. Locking, syncing, links, writing
+files, and renaming and removing entries go through the `FileSystem` facility the store is built
+with, and every walk of the store enters no link.
 
 Every run takes the lock, so every song directory that holds anything holds `.lock`, and
 `song` refuses an id whose directory would be inside another song's, or hold one. `lock` checks
@@ -48,6 +51,7 @@ from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.names import Identifier, SongId, Suffix, is_inner_relative
 from poser.core.paths import PathLimit, is_link, walk
 from poser.core.ports import AdapterContext, SongBusyError, StemMeta
+from poser.core.report import RecordReport, record_report
 from poser.core.song import is_number
 from poser.core.statuses import StemStatus
 
@@ -203,30 +207,28 @@ def _differing_file(left: Path, right: Path, compared: Callable[[PurePath], bool
     return None
 
 
-def _stored_fields(directory: Path) -> Mapping[str, object] | None:
-    """A directory's report as a JSON object, or None when its bytes cannot be read as one."""
+def _record_report(directory: Path) -> RecordReport | None:
+    """A directory's report through the core reader, or None when its bytes cannot be read as
+    one."""
     try:
-        report = json.loads((directory / REPORT_FILE).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+        return record_report((directory / REPORT_FILE).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
         return None
-    return json_object(report)
 
 
 def _names_the_record(stored: Path, fresh: Path) -> bool:
     """Whether `stored` holds the record the `fresh` draft publishes at its address: a report
-    that reads and parses, naming that address's key and, when the draft carries a report, its
-    song digest -- the one that digests into the key. A report that lies about either is
-    damaged, not a different analysis, and its directory swaps out; a whole report whose
-    measured bytes differ under the same identity is compared and refused, as every byte under
-    a key is.
+    that reads and names that address's key and, when the draft carries a report, its song
+    digest -- the one that digests into the key, both as the core reader reads them. A report
+    that lies about either is damaged, not a different analysis, and its directory swaps out; a
+    whole report whose measured bytes differ under the same identity is compared and refused,
+    as every byte under a key is.
     """
-    stored_fields = _stored_fields(stored)
-    if stored_fields is None or stored_fields.get("record_key") != stored.name:
+    stored_report = _record_report(stored)
+    if stored_report is None or stored_report.record_key != stored.name:
         return False
-    fresh_fields = _stored_fields(fresh)
-    return fresh_fields is None or stored_fields.get("song_sha256") == fresh_fields.get(
-        "song_sha256"
-    )
+    fresh_report = _record_report(fresh)
+    return fresh_report is None or stored_report.song_sha256 == fresh_report.song_sha256
 
 
 def _inside_another_song(renders_dir: Path, song_id: SongId) -> str | None:
@@ -433,20 +435,14 @@ class FileSongStore:
 
     def sweep(self, plan_keys: Collection[str] | None = None) -> None:
         """Delete the drafts an interrupted run left; with the caller's plan keys, also collect
-        every published object outside GC's live set.
+        every published object outside GC's live set, as the module docstring's liveness account
+        has it.
 
-        The caller holds the lock. The plan keys are what keeps a render's or analysis's fresh
-        stems alive before a record pins them: liveness is the keyed records' unit keys together
-        with the plan's keys, never the plan alone. `history/` is frozen: GC never reads it or
-        prunes for it, so a stem only a legacy record used may dangle — the record keeps its own
-        mix audio. A record whose report cannot be read pins every object, because what it names
-        is unknowable.
-
-        Concurrent unit renders add no locking here: units publish to distinct
-        `objects/<key>/` directories (write-temp, then rename), and the immutability refusal
-        keeps a key two units share idempotent for identical bytes and loud for different ones —
-        a bug, not a race to absorb. Both sweeps run inside the song lock after every unit of
-        the run has joined, so no unit's draft is in flight while this walks.
+        The caller holds the lock. Concurrent unit renders add no locking here: units publish to
+        distinct `objects/<key>/` directories (write-temp, then rename), and the immutability
+        refusal keeps a key two units share idempotent for identical bytes and loud for
+        different ones — a bug, not a race to absorb. Both sweeps run inside the song lock after
+        every unit of the run has joined, so no unit's draft is in flight while this walks.
         """
         for parent in (
             self._directory / OBJECTS_DIR,
@@ -484,11 +480,11 @@ class FileSongStore:
             _remove_tree(self._fs, entry)
 
     def _recorded_unit_keys(self) -> set[str] | None:
-        """Every unit key a keyed record's report names: the `node_key` of each of its nodes.
+        """Every unit key a keyed record's report names, as the core reader reads its nodes.
 
         None when a record's report cannot be read, so the caller collects nothing rather than
-        risk deleting a stem a record names. Record drafts hold no published report and name
-        nothing.
+        risk deleting a stem a record names, and `remove_unit` refuses every key. Record drafts
+        hold no published report and name nothing.
         """
         records = self._directory / RECORDS_DIR
         if not records.is_dir():
@@ -501,14 +497,10 @@ class FileSongStore:
                 or not entry.is_dir()
             ):
                 continue
-            try:
-                report = json.loads((entry / REPORT_FILE).read_text(encoding="utf-8"))
-                nodes = report["nodes"]
-                keys |= {
-                    node["node_key"] for node in nodes if isinstance(node.get("node_key"), str)
-                }
-            except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError):
+            report = _record_report(entry)
+            if report is None or report.unit_keys is None:
                 return None
+            keys |= report.unit_keys
         return keys
 
     def find(self, key: str) -> FileStoredUnit | None:
@@ -573,14 +565,14 @@ class FileSongStore:
             _discard(self._fs, old)
             self._fs.sync(target.parent)
 
-    def pinned_keys(self) -> set[str] | None:
-        """Every unit key a keyed record pins, or None when a record's report cannot be read
-        and so every object must be treated as pinned: the one liveness `sweep`'s collection
-        walks, and what a failed forced render refuses to delete."""
-        return self._recorded_unit_keys()
-
     def remove_unit(self, key: str) -> None:
+        """Delete the published unit with this key, unless the store's liveness law keeps it: a
+        unit a keyed record's report names -- every unit while a report cannot be read -- raises
+        ValueError naming the key, so a caller cannot dangle a record's stems."""
         _check_key(key)
+        pinned = self._recorded_unit_keys()
+        if pinned is None or key in pinned:
+            raise ValueError(f"unit {key} is pinned by a keyed record and cannot be removed")
         _remove_tree(self._fs, self._directory / OBJECTS_DIR / key)
 
     @contextmanager

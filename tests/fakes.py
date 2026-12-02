@@ -42,7 +42,7 @@ from poser.core.ports import (
     StemMeta,
 )
 from poser.core.rendering import delay_line, delay_signal
-from poser.core.report import BANDS, Levels
+from poser.core.report import BANDS, Levels, RecordReport, record_report
 from poser.core.song import Song, SongError, parse_song, song_to_data
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import SoundFailureStatus, StemStatus
@@ -530,7 +530,8 @@ class FakeSongStore:
 
     def _recorded_unit_keys(self) -> set[str] | None:
         """Every unit key a published record's report names, or None when a report cannot be
-        read, as the file store reads records: the caller then collects nothing."""
+        read, as the file store reads records through the core reader: the caller then
+        collects nothing."""
         records = self.records()
         if not records.is_dir():
             return set()
@@ -538,11 +539,10 @@ class FakeSongStore:
         for entry in sorted(records.iterdir()):
             if entry.name.startswith(".tmp-"):
                 continue
-            try:
-                report = json.loads((entry / "report.json").read_text(encoding="utf-8"))
-                keys |= {node["node_key"] for node in report["nodes"] if "node_key" in node}
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            report = self._record_report(entry)
+            if report is None or report.unit_keys is None:
                 return None
+            keys |= report.unit_keys
         return keys
 
     def _collect(self, plan_keys: Collection[str]) -> None:
@@ -555,10 +555,13 @@ class FakeSongStore:
             del self.state.units[key]
             shutil.rmtree(self.directory / "units" / key, ignore_errors=True)
 
-    def pinned_keys(self) -> set[str] | None:
-        """Every unit key a published record's report names, or None when a report cannot be
-        read, as the file store answers: the one liveness `sweep` collects by."""
-        return self._recorded_unit_keys()
+    def _record_report(self, directory: Path) -> RecordReport | None:
+        """A record directory's report through the core reader, or None when its bytes cannot
+        be read as one."""
+        try:
+            return record_report((directory / "report.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            return None
 
     def find(self, key: str) -> FakeStoredUnit | None:
         stems = self.state.units.get(key)
@@ -604,6 +607,12 @@ class FakeSongStore:
         return None
 
     def remove_unit(self, key: str) -> None:
+        """Delete the unit, unless the store's liveness law keeps it: a unit a keyed record's
+        report names -- every unit while a report cannot be read -- raises ValueError naming
+        the key, as the file store refuses."""
+        pinned = self._recorded_unit_keys()
+        if pinned is None or key in pinned:
+            raise ValueError(f"unit {key} is pinned by a keyed record and cannot be removed")
         self.state.units.pop(key, None)
         shutil.rmtree(self.directory / "units" / key, ignore_errors=True)
 
@@ -644,24 +653,15 @@ class FakeSongStore:
 
     def _names_the_record(self, stored: Path, fresh: Path) -> bool:
         """Whether the stored directory holds the record the fresh draft publishes, as the file
-        store reads one: a report that reads, parses as JSON, names the address's key and, when
-        the draft carries a report, its song digest. Anything else is damaged, and the publish
-        swaps it out.
+        store reads one: the core reader's account of a report that reads and names the
+        address's key and, when the draft carries a report, its song digest. Anything else is
+        damaged, and the publish swaps it out.
         """
-
-        def fields(directory: Path) -> Mapping[str, object] | None:
-            try:
-                report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError):
-                return None
-            return json_object(report)
-
-        stored_fields, fresh_fields = fields(stored), fields(fresh)
-        if stored_fields is None or stored_fields.get("record_key") != stored.name:
+        stored_report = self._record_report(stored)
+        if stored_report is None or stored_report.record_key != stored.name:
             return False
-        return fresh_fields is None or stored_fields.get("song_sha256") == fresh_fields.get(
-            "song_sha256"
-        )
+        fresh_report = self._record_report(fresh)
+        return fresh_report is None or stored_report.song_sha256 == fresh_report.song_sha256
 
     def _differing_record_file(self, draft: Path, target: Path) -> str | None:
         """The first compared file whose bytes differ, as the file store compares records:

@@ -21,11 +21,13 @@ from poser.core.report import (
     MeasuredNode,
     Measurements,
     MixReport,
+    RecordReport,
     Report,
     UnplannedNode,
     UnrenderedNode,
     level_spans,
     mix_defects,
+    record_report,
     report_failed,
     report_from_data,
     report_to_data,
@@ -256,6 +258,44 @@ def test_every_node_status_is_listed() -> None:
         "unsupported_pitch",
         "upstream_failed",
     )
+
+
+def test_the_store_reader_names_a_records_keys_and_identity() -> None:
+    """The reader the store reads records through: a record report yields the record key it
+    names, the song digest it holds, and exactly the unit keys its nodes carry."""
+    read = record_report(json.dumps(report_to_data(complete())))
+    assert read is not None
+    assert read.record_key == RECORD
+    assert read.song_sha256 == KEY
+    assert read.unit_keys == frozenset({KEY})
+    two = complete((analyzed(), analyzed(name="pad", node_key="9" * 64)))
+    read = record_report(json.dumps(report_to_data(two)))
+    assert read is not None
+    assert read.unit_keys == frozenset({KEY, "9" * 64})
+
+
+def test_the_store_reader_takes_what_a_partial_report_still_names() -> None:
+    """A report the schema would refuse can still carry what the store reads: a readable
+    record key or song digest survives, nodes that are not a report's yield no keys, and a
+    node without a key contributes none -- the store's identity check and GC liveness each
+    take what they can read."""
+    read = record_report(json.dumps({"record_key": RECORD, "song_sha256": KEY}))
+    assert read == RecordReport(RECORD, KEY, None)
+    read = record_report(json.dumps({"record_key": RECORD, "nodes": [{"node_key": KEY}]}))
+    assert read == RecordReport(RECORD, None, frozenset({KEY}))
+    read = record_report(json.dumps({"record_key": RECORD, "nodes": [{"node_key": 5}]}))
+    assert read == RecordReport(RECORD, None, frozenset())
+    read = record_report(json.dumps({"record_key": RECORD, "nodes": ["junk"]}))
+    assert read == RecordReport(RECORD, None, None)
+
+
+@pytest.mark.parametrize("text", ["", "not json", "123", "[1]", "null", '{"nodes": "junk"}'])
+def test_an_unreadable_report_reads_as_damage(text: str) -> None:
+    """The damage signal the store treats as pin-everything: the reader answers None for text
+    that cannot be a report's JSON object, and no unit keys for nodes that cannot be a
+    report's."""
+    read = record_report(text)
+    assert read is None or read.unit_keys is None
 
 
 def test_changing_report_data_leaves_the_report_unchanged() -> None:
