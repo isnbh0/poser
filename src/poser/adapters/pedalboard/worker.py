@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 import mido
 import numpy as np
 
-from poser.adapters.isolation import MalformedJobError, Report, job_fields, optional_str
+from poser.adapters.isolation import MalformedJobError, job_fields, optional_str
 from poser.adapters.pedalboard.config import (
     INITIALIZATION_TIMEOUT_S,
     LOAD,
@@ -49,6 +49,7 @@ from poser.core.performance import (
     Performance,
     performance_from_data,
 )
+from poser.core.ports import WorkerReport
 from poser.core.rendering import delay_line, delay_signal
 from poser.core.rules import is_int, is_number
 
@@ -310,6 +311,11 @@ class NotLoaded:
     detail: str
 
 
+def _load_failure(error: Exception) -> NotLoaded:
+    """The job's load failure for plugin code that raised while loading or taking a state."""
+    return NotLoaded(load_problem(error))
+
+
 class LoadedEffect(Protocol):
     """What an effect plugin offers: its role, and processing that returns what it was given."""
 
@@ -397,7 +403,7 @@ def render_effect_fresh(
     parameters: Mapping[str, JsonValue],
     audio: np.ndarray,
     control: np.ndarray | None,
-    report: Report,
+    report: WorkerReport,
 ) -> np.ndarray | NotLoaded:
     """Load the effect on a new instance and process `audio` through it, with the control edge's
     samples when the node was fed a control wire.
@@ -423,14 +429,14 @@ def render_effect_fresh(
     try:
         plugin = load_effect(path, builtin, parameters)
     except Exception as error:  # noqa: BLE001
-        return NotLoaded(load_problem(error))
+        return _load_failure(error)
     if plugin.is_instrument:
         return NotLoaded(f"{where} is not an effect")
     report(PROCESS)
     return plugin(audio, SAMPLE_RATE, buffer_size=BUFFER_SIZE)
 
 
-def render_effect(job: JsonValue, report: Report) -> JsonValue:
+def render_effect(job: JsonValue, report: WorkerReport) -> JsonValue:
     """Render audio through an effect and write it to `output_path` with write_raw_audio.
 
     Reports `load` on entry, `process` before the one processing call, and `write` before
@@ -651,7 +657,7 @@ def _group_effect_block(
     return out
 
 
-def render_group_job(job: JsonValue, report: Report) -> JsonValue:
+def render_group_job(job: JsonValue, report: WorkerReport) -> JsonValue:
     """Render one cycle group as a block pass and write every member's output.
 
     Reports `load` before loading each member, `render` before the first block, at every
@@ -736,7 +742,7 @@ def render_fresh(
     plugin_name: str | None,
     state: bytes | None,
     performance: Performance,
-    report: Report,
+    report: WorkerReport,
     settle_s: float = 0.0,
     *,
     batched: bool = True,
@@ -767,7 +773,7 @@ def render_fresh(
     try:
         plugin = load(path, plugin_name, state)
     except Exception as error:  # noqa: BLE001
-        return NotLoaded(load_problem(error))
+        return _load_failure(error)
     if not plugin.is_instrument:
         return NotLoaded(f"{path} is not an instrument")
     return _render_instance(plugin, state, performance, report, settle_s, batched=batched)
@@ -777,7 +783,7 @@ def _render_instance(
     plugin: "VST3Plugin | AudioUnitPlugin",
     state: bytes | None,
     performance: Performance,
-    report: Report,
+    report: WorkerReport,
     settle_s: float,
     *,
     batched: bool = True,
@@ -876,7 +882,7 @@ def render_kept(
     plugin_name: str | None,
     state: bytes | None,
     performance: Performance,
-    report: Report,
+    report: WorkerReport,
     settle_s: float = 0.0,
     *,
     keep: bool = False,
@@ -916,7 +922,7 @@ def render_kept(
         try:
             plugin = load(path, plugin_name, state)
         except Exception as error:  # noqa: BLE001
-            return NotLoaded(load_problem(error))
+            return _load_failure(error)
         if not plugin.is_instrument:
             return NotLoaded(f"{path} is not an instrument")
         _SLOT.kept = _Kept(path, plugin_name, plugin)
@@ -930,7 +936,7 @@ def render_kept(
         try:
             plugin = load(path, plugin_name, state)
         except Exception as error:  # noqa: BLE001
-            return NotLoaded(load_problem(error))
+            return _load_failure(error)
         return _render_instance(plugin, state, performance, report, settle_s)
     if _SLOT.restorable is None:
         _probe(path, plugin_name, state)
@@ -943,7 +949,7 @@ def render_kept(
         try:
             kept.plugin.raw_state = restored
         except Exception as error:  # noqa: BLE001
-            return NotLoaded(load_problem(error))
+            return _load_failure(error)
         return _render_instance(kept.plugin, state, performance, report, settle_s)
     # The restore diverged from a fresh load, so every job of this identity loads fresh, here
     # in the pooled process: the interpreter and its imports stay paid once per worker; the
@@ -952,7 +958,7 @@ def render_kept(
     try:
         plugin = load(path, plugin_name, state)
     except Exception as error:  # noqa: BLE001
-        return NotLoaded(load_problem(error))
+        return _load_failure(error)
     return _render_instance(plugin, state, performance, report, settle_s)
 
 
@@ -995,7 +1001,7 @@ def _probe(path: str, plugin_name: str | None, state: bytes | None) -> None:
     )
 
 
-def render_job(job: JsonValue, report: Report) -> JsonValue:
+def render_job(job: JsonValue, report: WorkerReport) -> JsonValue:
     """Render a performance on a sound and write it to `audio_path` with write_raw_audio.
 
     The audio is written unchecked; the core checks it.
@@ -1027,7 +1033,7 @@ def capture_state(plugin: "VST3Plugin | AudioUnitPlugin") -> bytes:
     return bytes(plugin.raw_state)
 
 
-def capture_job(job: JsonValue, report: Report) -> JsonValue:
+def capture_job(job: JsonValue, report: WorkerReport) -> JsonValue:
     """Show the plugin's window, then render a preview from the state it leaves. The preview's
     render reports its progress, which no one watches: a capture runs for as long as the owner
     keeps the window open.

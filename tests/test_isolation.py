@@ -28,7 +28,6 @@ from poser.adapters import isolation
 from poser.adapters.isolation import (
     SERVE_FLAG,
     PooledWorker,
-    Report,
     WorkerCrashedError,
     WorkerTimedOutError,
     _WorkerSet,
@@ -36,7 +35,7 @@ from poser.adapters.isolation import (
     run_isolated,
 )
 from poser.core.jsonvalue import JsonValue
-from poser.core.ports import UnsupportedPlatformError
+from poser.core.ports import UnsupportedPlatformError, WorkerReport
 from poser.core.watching import TimedOut, Watch
 
 WORKERS = """
@@ -196,7 +195,7 @@ def half_a_marker(job, report):
     return {"done": True}
 """
 
-Target = Callable[[JsonValue, Report], JsonValue]
+Target = Callable[[JsonValue, WorkerReport], JsonValue]
 
 # A watch no test worker passes unless it hangs: the test then fails instead of waiting forever.
 PATIENT = Watch(start_s=30, phases=(("load", 30), ("work", 30)), total_s=120)
@@ -351,11 +350,11 @@ def test_a_worker_runs_where_child_cwd_says(
 
 
 class Holder:
-    def method(self, job: JsonValue, report: Report) -> JsonValue:
+    def method(self, job: JsonValue, report: WorkerReport) -> JsonValue:
         return job
 
 
-def from_main(job: JsonValue, report: Report) -> JsonValue:
+def from_main(job: JsonValue, report: WorkerReport) -> JsonValue:
     return job
 
 
@@ -366,7 +365,7 @@ def refuse_processes(*args: object, **kwargs: object) -> NoReturn:
 def test_run_isolated_refuses_targets_a_child_cannot_import(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def nested(job: JsonValue, report: Report) -> JsonValue:
+    def nested(job: JsonValue, report: WorkerReport) -> JsonValue:
         return job
 
     monkeypatch.setattr(subprocess, "Popen", refuse_processes)

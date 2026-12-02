@@ -60,6 +60,8 @@ from poser.core.ports import (
     SongBusyError,
     SoundFailure,
     StemMeta,
+    _finite,
+    _int,
 )
 from poser.core.ports import (
     WorkerPool as WorkerPoolPort,
@@ -944,6 +946,26 @@ def test_mismatched_stem_suffix_raises_before_locking(tmp_path: Path) -> None:
         setup.render(make_song())
 
     assert setup.instrument.renders == []
+
+
+def test_the_port_helpers_check_positive_ints_and_finite_numbers() -> None:
+    """The request fields' numeric rules live beside `_require` and `_text`: a bool is never a
+    positive int, and a nan or an infinity is never a finite number."""
+    _int("Request", "attempt", 1)
+    _finite("Rendered", "peak_dbfs", -6.0)
+    _finite("Rendered", "peak_dbfs", 0)
+    with pytest.raises(ValueError, match="positive int"):
+        _int("Request", "attempt", 0)
+    with pytest.raises(ValueError, match="got True"):
+        _int("Request", "attempt", True)
+    with pytest.raises(ValueError, match="positive int"):
+        _int("Request", "attempt", 1.0)
+    with pytest.raises(ValueError, match="finite number"):
+        _finite("Rendered", "peak_dbfs", math.nan)
+    with pytest.raises(ValueError, match="finite number"):
+        _finite("Rendered", "peak_dbfs", math.inf)
+    with pytest.raises(ValueError, match="finite number"):
+        _finite("Rendered", "peak_dbfs", "-6.0")
 
 
 def test_track_results_keep_their_rules_through_replace() -> None:

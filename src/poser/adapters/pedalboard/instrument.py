@@ -121,6 +121,23 @@ def _timed_out(error: WorkerTimedOutError, patience: float) -> RenderFailure:
     return RenderFailure(RenderFailureStatus.TIMED_OUT, detail)
 
 
+def _sidechain_refusal(
+    recipe: ResolvedEffect, builtin: object, control: object
+) -> RenderFailure | None:
+    """Why the recipe refuses the node's control wire, or None when it takes one.
+
+    Whether a recipe takes a control wire is a render-time fact: build time loads no plugin
+    and promises no plugin surface, so poser promises a sidechain input only for its own
+    duck, and every other recipe refuses the control edge here, naming itself.
+    """
+    if control is None or builtin == DUCK:
+        return None
+    return RenderFailure(
+        RenderFailureStatus.LOAD_FAILED,
+        f"effect {recipe.recipe!r} has no sidechain input, so it takes no control wire",
+    )
+
+
 def _effect_result(result: JsonValue) -> RenderFailure | None:
     """Read an effect worker verb's result, mapping each failure it reports."""
     match result:
@@ -514,15 +531,8 @@ class PedalboardEffect:
         fields = json_object(request.recipe.payload.value())
         if fields is None or set(fields) != {"path", "builtin", "parameters"}:
             raise ValueError(f"not a Pedalboard effect payload: {request.recipe.payload.text}")
-        if request.control is not None and fields["builtin"] != DUCK:
-            # Whether a recipe takes a control wire is a render-time fact: build time loads no
-            # plugin and promises no plugin surface, so poser promises a sidechain input only for
-            # its own duck, and every other recipe refuses the control edge here, naming itself.
-            return RenderFailure(
-                RenderFailureStatus.LOAD_FAILED,
-                f"effect {request.recipe.recipe!r} has no sidechain input, so it takes no "
-                "control wire",
-            )
+        if refusal := _sidechain_refusal(request.recipe, fields["builtin"], request.control):
+            return refusal
         job: dict[str, JsonValue] = {
             "path": cast("JsonValue", fields["path"]),
             "builtin": cast("JsonValue", fields["builtin"]),
@@ -575,16 +585,9 @@ class PedalboardEffect:
                         raise ValueError(
                             f"not a Pedalboard effect payload: {member.recipe.payload.text}"
                         )
-                    if member.control is not None and fields["builtin"] != DUCK:
-                        # Whether a recipe takes a control wire is a render-time fact: build time
-                        # loads no plugin and promises no plugin surface, so poser promises a
-                        # sidechain input only for its own duck, and every other recipe refuses
-                        # the control edge here, naming itself.
-                        return RenderFailure(
-                            RenderFailureStatus.LOAD_FAILED,
-                            f"effect {member.recipe.recipe!r} has no sidechain input, so it takes "
-                            "no control wire",
-                        )
+                    refusal = _sidechain_refusal(member.recipe, fields["builtin"], member.control)
+                    if refusal is not None:
+                        return refusal
                     recipe = member.recipe.payload.value()
             members.append(
                 {

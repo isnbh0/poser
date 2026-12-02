@@ -3096,6 +3096,18 @@ def test_load_problem_keeps_an_import_error_that_is_not_the_runtime(
     assert worker_module.load_problem(RUNTIME_ERROR) == str(RUNTIME_ERROR)
 
 
+def test_every_load_failure_goes_through_one_constructor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The six NotLoaded sites collapse to one helper: whatever a load or a state restore
+    raised, the job's failure is `NotLoaded(load_problem(error))` -- the missing runtime's fix
+    when pedalboard itself could not load, the error's message otherwise."""
+    monkeypatch.setattr(worker_module, "missing_runtime", lambda error: "install the runtime")
+
+    assert worker_module._load_failure(RUNTIME_ERROR) == NotLoaded("install the runtime")
+    assert worker_module._load_failure(RuntimeError("bad plugin")) == NotLoaded("bad plugin")
+
+
 def test_an_instrument_load_reports_the_missing_runtime(
     loader: FakeLoader, monkeypatch: pytest.MonkeyPatch
 ) -> None:

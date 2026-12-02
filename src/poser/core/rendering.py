@@ -74,6 +74,8 @@ from poser.core.ports import (
     SongStore,
     StoredUnit,
     WorkerPool,
+    _finite,
+    _require,
     default_concurrency,
 )
 from poser.core.session import (
@@ -82,7 +84,6 @@ from poser.core.session import (
     run_workers,
     song_session,
 )
-from poser.core.song import is_number
 from poser.core.statuses import RenderFailureStatus, SkipStatus, SoundFailureStatus, StemStatus
 
 # How many times a track is rendered when its first note comes out silent.
@@ -157,16 +158,11 @@ class Rendered:
     cached: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.track, NodeName):
-            raise ValueError(f"Rendered.track must be a NodeName, got {self.track!r}")
-        if not isinstance(self.status, StemStatus):
-            raise ValueError(f"Rendered.status must be a StemStatus, got {self.status!r}")
-        if not is_number(self.peak_dbfs):
-            raise ValueError(f"Rendered.peak_dbfs must be a finite number, got {self.peak_dbfs!r}")
-        if not isinstance(self.stem, Path):
-            raise ValueError(f"Rendered.stem must be a Path, got {self.stem!r}")
-        if not isinstance(self.cached, bool):
-            raise ValueError(f"Rendered.cached must be a bool, got {self.cached!r}")
+        _require("Rendered", "track", self.track, NodeName)
+        _require("Rendered", "status", self.status, StemStatus)
+        _finite("Rendered", "peak_dbfs", self.peak_dbfs)
+        _require("Rendered", "stem", self.stem, Path)
+        _require("Rendered", "cached", self.cached, bool)
 
 
 @dataclass(frozen=True)

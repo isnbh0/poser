@@ -48,6 +48,7 @@ from poser.core.ports import (
     AdapterContext,
     UnsupportedPlatformError,
     WorkerPool,
+    WorkerTarget,
 )
 from poser.core.watching import Stopwatch, TimedOut, Watch, Watcher
 
@@ -101,15 +102,6 @@ class WorkerLifetime(Protocol):
         ...
 
 
-class Report(Protocol):
-    """Reports a worker's progress: the phase it is in, and how much of that phase is done."""
-
-    def __call__(self, phase: str, done: int = 0, total: int | None = None) -> None: ...
-
-
-Target = Callable[[JsonValue, Report], JsonValue]
-
-
 class MalformedJobError(ValueError):
     """A worker's job does not hold the job the parent writes. The parent writes every job itself,
     so this is a bug, and the worker fails loudly."""
@@ -128,6 +120,37 @@ def job_fields(value: object, keys: set[str], what: str) -> Mapping[str, object]
 
 def optional_str(value: object) -> TypeGuard[str | None]:
     return value is None or isinstance(value, str)
+
+
+def _write_job(directory: Path, job: JsonValue) -> tuple[Path, Path, Path]:
+    """Write one job's spec and its empty progress file, and return their paths with the
+    result's.
+
+    The three names are a one-shot worker's argv and a serve job spec's fields, the one
+    convention every job crosses by; the spec's bytes are the serve protocol's wire format.
+    """
+    job_path = directory / "job.json"
+    result_path = directory / "result.json"
+    progress_path = directory / "progress.jsonl"
+    job_path.write_text(json.dumps(job, allow_nan=False), encoding="utf-8", newline="\n")
+    progress_path.write_bytes(b"")
+    return job_path, result_path, progress_path
+
+
+def _run_job(target: WorkerTarget, job_path: Path, result_path: Path, progress_path: Path) -> None:
+    """Run one job in the child and write its result: the tail `child_main` and `_serve_one_job`
+    share, from the progress file's opener to the result's write."""
+    with Path(progress_path).open("ab", buffering=0) as progress:
+
+        def report(phase: str, done: int = 0, total: int | None = None) -> None:
+            marker = {"phase": phase, "done": done, "total": total}
+            progress.write(json.dumps(marker).encode("utf-8") + b"\n")
+
+        job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+        result = target(job, report)
+    Path(result_path).write_text(
+        json.dumps(result, allow_nan=False), encoding="utf-8", newline="\n"
+    )
 
 
 def check_platform() -> None:
@@ -170,7 +193,7 @@ class _WorkerDiedError(WorkerCrashedError):
     """
 
 
-def run_isolated(target: Target, job: JsonValue, watch: Watch | None) -> JsonValue:
+def run_isolated(target: WorkerTarget, job: JsonValue, watch: Watch | None) -> JsonValue:
     """Call `target(job, report)` in a child process and return its JSON result.
 
     `target` must be a module-level function of an importable module. It calls
@@ -225,12 +248,8 @@ def run_isolated(target: Target, job: JsonValue, watch: Watch | None) -> JsonVal
     # A helper the worker left running may still hold stderr.txt, so cleanup makes one attempt
     # instead of waiting for it; a held directory is left and reported.
     with FileScratch(native(), patient=False).directory() as directory:
-        job_path = Path(directory) / "job.json"
-        result_path = Path(directory) / "result.json"
-        progress_path = Path(directory) / "progress.jsonl"
         stderr_path = Path(directory) / "stderr.txt"
-        job_path.write_text(json.dumps(job, allow_nan=False), encoding="utf-8", newline="\n")
-        progress_path.write_bytes(b"")
+        job_path, result_path, progress_path = _write_job(Path(directory), job)
         cwd = child_cwd(Path(directory))
         command = [
             sys.executable,
@@ -265,7 +284,7 @@ def run_isolated(target: Target, job: JsonValue, watch: Watch | None) -> JsonVal
         return result
 
 
-def _target_address(target: Target) -> tuple[str, str]:
+def _target_address(target: WorkerTarget) -> tuple[str, str]:
     """Return the module and qualified name a child imports `target` by, raising ValueError for
     a target a child cannot import."""
     module = getattr(target, "__module__", None)
@@ -478,7 +497,7 @@ class PooledWorker:
     the close.
     """
 
-    def __init__(self, target: Target) -> None:
+    def __init__(self, target: WorkerTarget) -> None:
         self._killed = False
         self._owner: _WorkerSet | None = None  # The set that lends this worker; set at spawn.
         self._module, self._qualname = _target_address(target)
@@ -634,11 +653,7 @@ class PooledWorker:
         whose stream or result broke cannot be trusted with another job.
         """
         with FileScratch(native(), patient=False).directory() as directory:
-            job_path = Path(directory) / "job.json"
-            result_path = Path(directory) / "result.json"
-            progress_path = Path(directory) / "progress.jsonl"
-            job_path.write_text(json.dumps(job, allow_nan=False), encoding="utf-8", newline="\n")
-            progress_path.write_bytes(b"")
+            job_path, result_path, progress_path = _write_job(Path(directory), job)
             spec = json.dumps(
                 {
                     "job_path": str(job_path),
@@ -762,7 +777,7 @@ class _WorkerSet:
     deprecated (3.12+). Acquire and release may come from any thread.
     """
 
-    def __init__(self, target: Target, key: str, width: int) -> None:
+    def __init__(self, target: WorkerTarget, key: str, width: int) -> None:
         self._target = target
         self._key = key
         self._width = width
@@ -883,7 +898,7 @@ class WorkerPool:
         self._closed = False
         self._lock = threading.Lock()
 
-    def acquire(self, target: Target, key: str) -> PooledWorker:
+    def acquire(self, target: WorkerTarget, key: str) -> PooledWorker:
         """Return a worker serving `key`, establishing its set on the calling thread.
 
         The first acquire of a key starts the target's first worker before it returns; later
@@ -913,7 +928,7 @@ class WorkerPool:
         if owner is not None:
             owner.release(worker)
 
-    def run(self, target: Target, key: str, job: JsonValue, watch: Watch | None) -> JsonValue:
+    def run(self, target: WorkerTarget, key: str, job: JsonValue, watch: Watch | None) -> JsonValue:
         """Run one job on a worker serving `key`, and return its result.
 
         Holds the fresh path's contract, whatever happens behind it: the watch bounds every
@@ -1030,16 +1045,7 @@ def child_main() -> None:
         module_name, qualname, job_path, result_path, progress_path, lifeline = sys.argv[1:]
         watcher = _start_watcher(int(lifeline))
     target = getattr(importlib.import_module(module_name), qualname)
-    with Path(progress_path).open("ab", buffering=0) as progress:
-
-        def report(phase: str, done: int = 0, total: int | None = None) -> None:
-            marker = {"phase": phase, "done": done, "total": total}
-            progress.write(json.dumps(marker).encode("utf-8") + b"\n")
-
-        result = target(json.loads(Path(job_path).read_text(encoding="utf-8")), report)
-    Path(result_path).write_text(
-        json.dumps(result, allow_nan=False), encoding="utf-8", newline="\n"
-    )
+    _run_job(target, Path(job_path), Path(result_path), Path(progress_path))
     if watcher is not None:
         _end_watcher(watcher)
 
@@ -1086,7 +1092,7 @@ def _serve(argv: list[str]) -> None:
             _end_watcher(watcher)
 
 
-def _serve_one(target: Target, line: str) -> bool:
+def _serve_one(target: WorkerTarget, line: str) -> bool:
     """Read one job spec line, run the job, and write its result; return whether it wrote one.
 
     Every failure of the spec, the job's files, or the target prints like an escaped
@@ -1100,7 +1106,7 @@ def _serve_one(target: Target, line: str) -> bool:
         return False
 
 
-def _serve_one_job(target: Target, line: str) -> bool:
+def _serve_one_job(target: WorkerTarget, line: str) -> bool:
     fields = job_fields(json.loads(line), SERVE_KEYS, "serve job spec")
     job_path, result_path, progress_path = (
         fields["job_path"],
@@ -1113,15 +1119,5 @@ def _serve_one_job(target: Target, line: str) -> bool:
         and isinstance(progress_path, str)
     ):
         raise MalformedJobError("serve job spec", line)
-    with Path(progress_path).open("ab", buffering=0) as progress:
-
-        def report(phase: str, done: int = 0, total: int | None = None) -> None:
-            marker = {"phase": phase, "done": done, "total": total}
-            progress.write(json.dumps(marker).encode("utf-8") + b"\n")
-
-        job = json.loads(Path(job_path).read_text(encoding="utf-8"))
-        result = target(job, report)
-    Path(result_path).write_text(
-        json.dumps(result, allow_nan=False), encoding="utf-8", newline="\n"
-    )
+    _run_job(target, Path(job_path), Path(result_path), Path(progress_path))
     return True

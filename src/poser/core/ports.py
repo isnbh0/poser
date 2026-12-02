@@ -31,7 +31,7 @@ from poser.core.reading import (
     ScoreRequest,
     Unchecked,
 )
-from poser.core.song import Song, is_int, is_number
+from poser.core.song import Song, is_number
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import (
     CORE_RENDER_FAILURES,
@@ -58,6 +58,18 @@ def _require(
 def _text(owner: str, field: str, value: object) -> None:
     if not (isinstance(value, str) and value):
         raise ValueError(f"{owner}.{field} must be non-empty text, got {value!r}")
+
+
+def _int(owner: str, field: str, value: object) -> None:
+    """Check a positive-int field: a whole number of at least one, and a bool never."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{owner}.{field} must be a positive int, got {value!r}")
+
+
+def _finite(owner: str, field: str, value: object) -> None:
+    """Check a finite-number field, so a nan or an infinity cannot pass for a measurement."""
+    if not is_number(value):
+        raise ValueError(f"{owner}.{field} must be a finite number, got {value!r}")
 
 
 def _tuple_of[T](owner: str, field: str, value: object, kind: type[T]) -> tuple[T, ...]:
@@ -410,8 +422,7 @@ class RenderRequest:
         _require("RenderRequest", "sound", self.sound, ResolvedSound)
         _require("RenderRequest", "performance", self.performance, Performance)
         _require("RenderRequest", "audio_path", self.audio_path, Path)
-        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 1:
-            raise ValueError(f"RenderRequest.attempt must be a positive int, got {self.attempt!r}")
+        _int("RenderRequest", "attempt", self.attempt)
         if self.workers is not None:
             _require("RenderRequest", "workers", self.workers, WorkerPool)
 
@@ -645,10 +656,7 @@ class DelayMember:
         from poser.core.audio import Audio
 
         _require("DelayMember", "name", self.name, NodeName)
-        if not (is_int(self.delay_samples) and self.delay_samples > 0):
-            raise ValueError(
-                f"DelayMember.delay_samples must be a positive integer, got {self.delay_samples!r}"
-            )
+        _int("DelayMember", "delay_samples", self.delay_samples)
         _require("DelayMember", "audio", self.audio, Audio)
         if self.control is not None:
             _require("DelayMember", "control", self.control, Audio)
@@ -671,10 +679,7 @@ class GroupRenderRequest:
     workers: WorkerPool | None = None
 
     def __post_init__(self) -> None:
-        if not (is_int(self.frames) and self.frames >= 1):
-            raise ValueError(
-                f"GroupRenderRequest.frames must be a positive integer, got {self.frames!r}"
-            )
+        _int("GroupRenderRequest", "frames", self.frames)
         if not isinstance(self.members, Sequence) or isinstance(self.members, str):
             raise ValueError(f"GroupRenderRequest.members must be a sequence, got {self.members!r}")
         members: list[EffectMember | DelayMember] = []

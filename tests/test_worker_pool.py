@@ -743,7 +743,10 @@ def test_a_declared_keep_renders_byte_identically(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, plugin_name: str, restorable: bool
 ) -> None:
     """With `keep`, a worker keeps the plugin between jobs, and the probe demotes a plugin
-    whose restore diverges from a fresh load to per-job fresh loads."""
+    whose restore diverges from a fresh load to per-job fresh loads. The probe's verdict is
+    exercised by rendering through the public job path: the job's plugin path is unique to
+    this test, so the slot's verdict for another test's identity never leaks in, and no test
+    reaches into the slot's fields."""
     from poser.adapters.pedalboard import worker
     from poser.core.audio import read_raw_audio
 
@@ -754,12 +757,11 @@ def test_a_declared_keep_renders_byte_identically(
         return FakePlugin(restorable=restorable, default_state=b"\x10")
 
     monkeypatch.setattr(worker, "load", fake_load)
-    monkeypatch.setattr(worker._SLOT, "kept", None, raising=False)
-    monkeypatch.setattr(worker._SLOT, "restorable", None, raising=False)
-    monkeypatch.setattr(worker._SLOT, "default_state", None, raising=False)
 
     job: dict[str, JsonValue] = {
-        "path": f"/plugins/{plugin_name}",
+        # A path unique to this test: the worker's kept slot holds one identity at a time, and
+        # a first job of an unknown identity starts from a fresh load and a fresh verdict.
+        "path": str(tmp_path / plugin_name),
         "plugin_name": None,
         "state": None,
         "performance": performance_to_data(Performance(480, ())),
@@ -799,12 +801,9 @@ def test_without_keep_every_job_loads_fresh(
         return FakePlugin(restorable=True, default_state=b"\x10")
 
     monkeypatch.setattr(worker, "load", fake_load)
-    monkeypatch.setattr(worker._SLOT, "kept", None, raising=False)
-    monkeypatch.setattr(worker._SLOT, "restorable", None, raising=False)
-    monkeypatch.setattr(worker._SLOT, "default_state", None, raising=False)
 
     job: dict[str, JsonValue] = {
-        "path": "/plugins/restorable.vst3",
+        "path": str(tmp_path / "restorable.vst3"),
         "plugin_name": None,
         "state": None,
         "performance": performance_to_data(Performance(480, ())),
@@ -825,3 +824,17 @@ def test_without_keep_every_job_loads_fresh(
         outputs.append(audio.samples)
     assert phases.count("load") == 3
     assert all(np.array_equal(outputs[0], output) for output in outputs)
+
+
+def test_no_test_reaches_into_the_kept_plugin_s_slot() -> None:
+    """The keep-plugin tests drive the slot's behavior through job payloads: no test reads or
+    writes the worker's private slot, so the probe's verdict logic may evolve without test
+    churn (a grep-style source assertion, as the guide's tests check documents). The needle is
+    built from parts so this assertion is not its own counterexample."""
+    needle = "_" + "SLOT"
+    reached = [
+        path.name
+        for path in sorted(Path(__file__).parent.glob("*.py"))
+        if needle in path.read_text(encoding="utf-8")
+    ]
+    assert reached == []
