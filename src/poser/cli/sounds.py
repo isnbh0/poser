@@ -19,8 +19,6 @@ from poser.cli.common import (
     load_composition,
 )
 from poser.cli.workspace import WorkspaceError, fill_path_options
-from poser.core.audio import SILENCE_DBFS
-from poser.core.capturing import NotSaved, PreviewFailed, Refused, SaveRequest, save_sound
 from poser.core.names import Identifier
 from poser.core.ports import ConfigError
 from poser.core.sounds import SoundEntry, parse_sound_ref
@@ -113,6 +111,10 @@ def argument[T](label: str, parse: Callable[[str], T], text: str) -> T:
 
 @command
 def save_main(argv: list[str] | None = None) -> int:
+    # Both imports are function-local: plugin-free commands load no numpy.
+    from poser.core.audio import SILENCE_DBFS
+    from poser.core.capturing import NotSaved, PreviewFailed, Refused, SaveRequest, save_sound
+
     parser = argparse.ArgumentParser(
         prog=SAVE_PROG,
         description="Open an instrument's window and save the sound shaped there under a name.",

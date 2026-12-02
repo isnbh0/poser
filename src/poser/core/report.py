@@ -1,5 +1,6 @@
 """The analysis report: its schema, its JSON form, and the built-in analysis policy."""
 
+import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ import numpy as np
 
 from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS
 from poser.core.graph import NODE_KINDS, Graph, NodeKind
-from poser.core.jsonvalue import JsonValue
+from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.meter import Stretch
 from poser.core.rules import plain_number, span_problems
 from poser.core.song import is_int, is_number, song_last_beat
@@ -318,30 +319,40 @@ def _spans(owner: str, spans: object, nodes: Iterable[object], mix: object = Non
             )
 
 
-def _identity(owner: str, song: object, run: object, song_sha256: object) -> None:
+def _identity(owner: str, song: object, song_sha256: object) -> None:
     if not isinstance(song, str):
         raise ValueError(f"{owner}.song must be a str, got {song!r}")
-    if isinstance(run, bool) or not isinstance(run, int) or run < 1:
-        raise ValueError(f"{owner}.run must be a positive int, got {run!r}")
     if not isinstance(song_sha256, str):
         raise ValueError(f"{owner}.song_sha256 must be a str, got {song_sha256!r}")
 
 
 @dataclass(frozen=True)
 class CompleteReport:
-    """An analysis in which every node analyzed, so it has a mix. `run` numbers its record under
-    `history/`, and `song_sha256` digests the song text that record holds, so one song version
-    always has one digest."""
+    """An analysis in which every node analyzed, so it has a mix.
+
+    `record_key` addresses the record the report is kept in, and `mix_key` the mix it holds; a
+    report cannot be constructed without them, so no path writes a record without its keys.
+    `song_sha256` digests the song text that record holds, so one song version always has one
+    digest. `reused` says how this run obtained the report: False when it measured and drew, True
+    when it found the record already in the store and read this report back from it. It is never
+    written into a record; like a render result's `cached`, it describes the run, not the audio.
+    """
 
     song: str
-    run: int
+    record_key: str
+    mix_key: str
     song_sha256: str
     spans: tuple[LevelSpan, ...]
     nodes: tuple[AnalyzedNode, ...]
     mix: MixReport
+    reused: bool = False
 
     def __post_init__(self) -> None:
-        _identity("CompleteReport", self.song, self.run, self.song_sha256)
+        _identity("CompleteReport", self.song, self.song_sha256)
+        _key("CompleteReport", "record_key", self.record_key)
+        _key("CompleteReport", "mix_key", self.mix_key)
+        if not isinstance(self.reused, bool):
+            raise ValueError(f"CompleteReport.reused must be a bool, got {self.reused!r}")
         nodes = _members("CompleteReport", "nodes", self.nodes, AnalyzedNode)
         object.__setattr__(self, "nodes", nodes)
         if not isinstance(self.mix, MixReport):
@@ -352,16 +363,22 @@ class CompleteReport:
 
 @dataclass(frozen=True)
 class IncompleteReport:
-    """An analysis in which some node has no readable stem, so nothing is mixed or drawn."""
+    """An analysis in which some node has no readable stem, so nothing is mixed or drawn.
+
+    An incomplete analysis addresses no record: its report is kept as a draft, swept by the next
+    analysis, so it holds `record_key`, the key of the record it would have completed, but no
+    `mix_key`, and it never carries a mix.
+    """
 
     song: str
-    run: int
+    record_key: str
     song_sha256: str
     spans: tuple[LevelSpan, ...]
     nodes: tuple[MeasuredNode | UnrenderedNode | UnplannedNode, ...]
 
     def __post_init__(self) -> None:
-        _identity("IncompleteReport", self.song, self.run, self.song_sha256)
+        _identity("IncompleteReport", self.song, self.song_sha256)
+        _key("IncompleteReport", "record_key", self.record_key)
         nodes = _members("IncompleteReport", "nodes", self.nodes, _Node)
         if any(isinstance(node, AnalyzedNode) for node in nodes):
             raise ValueError("an IncompleteReport holds measured nodes, not analyzed ones")
@@ -426,19 +443,265 @@ def _span_to_data(span: LevelSpan) -> JsonValue:
     return data
 
 
-def report_to_data(report: Report) -> JsonValue:
-    """Return the report as JSON data: tuples as lists, and mappings as objects."""
+def _report_scalars_to_data(report: Report) -> dict[str, JsonValue]:
     data: dict[str, JsonValue] = {
         "status": "complete" if isinstance(report, CompleteReport) else "incomplete",
         "song": report.song,
-        "run": report.run,
-        "song_sha256": report.song_sha256,
-        "spans": [_span_to_data(span) for span in report.spans],
-        "nodes": [_node_to_data(node) for node in report.nodes],
+        "record_key": report.record_key,
     }
+    if isinstance(report, CompleteReport):
+        data["mix_key"] = report.mix_key
+    data["song_sha256"] = report.song_sha256
+    return data
+
+
+def report_to_data(report: Report) -> JsonValue:
+    """Return the report as JSON data: tuples as lists, and mappings as objects.
+
+    `reused` describes the run, not the analysis, so it is not part of a record's bytes.
+    """
+    data = _report_scalars_to_data(report)
+    data["spans"] = [_span_to_data(span) for span in report.spans]
+    data["nodes"] = [_node_to_data(node) for node in report.nodes]
     if isinstance(report, CompleteReport):
         data["mix"] = _mix_to_data(report.mix)
     return data
+
+
+COMPLETE_REPORT_KEYS = {
+    "status",
+    "song",
+    "record_key",
+    "mix_key",
+    "song_sha256",
+    "spans",
+    "nodes",
+    "mix",
+}
+INCOMPLETE_REPORT_KEYS = {"status", "song", "record_key", "song_sha256", "spans", "nodes"}
+MEASUREMENT_KEYS = {"peak_dbfs", "integrated_lufs", "clipped_samples", "bands_db", "span_dbfs"}
+MIX_KEYS = {"path", "measurements", "spectrogram", "defects"}
+_NODE_BASE_KEYS = {"name", "kind", "upstream", "gain_db", "status"}
+_ANALYZED_KEYS = _NODE_BASE_KEYS | {
+    "node_key",
+    "sound_key",
+    "measurements",
+    "defects",
+    "spectrogram",
+}
+_MEASURED_KEYS = _NODE_BASE_KEYS | {"node_key", "sound_key", "measurements", "defects"}
+_UNRENDERED_KEYS = _NODE_BASE_KEYS | {"node_key", "sound_key", "detail"}
+_UNPLANNED_KEYS = _NODE_BASE_KEYS | {"sound_key", "detail"}
+
+
+def _exact_fields(owner: str, data: JsonValue, keys: set[str]) -> dict[str, JsonValue]:
+    """Return JSON data as a mapping holding exactly `keys`, raising ValueError otherwise."""
+    if not isinstance(data, dict) or set(data) != keys:
+        raise ValueError(f"{owner} must hold exactly {sorted(keys)}, got {data!r}")
+    return data
+
+
+def _span_from_data(data: JsonValue) -> LevelSpan:
+    if not isinstance(data, dict) or not {"beat", "end"} <= set(data) <= {"beat", "end", "number"}:
+        raise ValueError(f"a span must hold beat and end, and a number, got {data!r}")
+    return LevelSpan(
+        cast("float", data["beat"]),
+        cast("float", data["end"]),
+        cast("int | None", data.get("number")),
+    )
+
+
+def _measurements_from_data(data: JsonValue) -> Measurements:
+    fields = _exact_fields("measurements", data, MEASUREMENT_KEYS)
+    return Measurements(
+        peak_dbfs=cast("float", fields["peak_dbfs"]),
+        integrated_lufs=cast("float | None", fields["integrated_lufs"]),
+        clipped_samples=cast("int", fields["clipped_samples"]),
+        bands_db=cast("dict[str, float]", fields["bands_db"]),
+        span_dbfs=tuple(cast("list[float]", fields["span_dbfs"])),
+    )
+
+
+def _node_from_data(data: JsonValue) -> NodeRecord:
+    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+        raise ValueError(f"a node must be an object with a status, got {data!r}")
+    status = data["status"]
+    name = cast("str", data.get("name"))
+    kind = cast("NodeKind", data.get("kind"))
+    upstream = tuple(cast("list[str]", data.get("upstream", [])))
+    gain_db = cast("float", data.get("gain_db"))
+    if status == "analyzed":
+        fields = _exact_fields("node", data, _ANALYZED_KEYS)
+        return AnalyzedNode(
+            name,
+            kind,
+            upstream,
+            gain_db,
+            cast("str", fields["node_key"]),
+            cast("str | None", fields["sound_key"]),
+            _measurements_from_data(fields["measurements"]),
+            tuple(Defect(defect) for defect in cast("list[str]", fields["defects"])),
+            cast("str", fields["spectrogram"]),
+        )
+    if status == "measured":
+        fields = _exact_fields("node", data, _MEASURED_KEYS)
+        return MeasuredNode(
+            name,
+            kind,
+            upstream,
+            gain_db,
+            cast("str", fields["node_key"]),
+            cast("str | None", fields["sound_key"]),
+            _measurements_from_data(fields["measurements"]),
+            tuple(Defect(defect) for defect in cast("list[str]", fields["defects"])),
+        )
+    if status in {str(value) for value in UnrenderedStatus}:
+        fields = _exact_fields("node", data, _UNRENDERED_KEYS)
+        return UnrenderedNode(
+            name,
+            kind,
+            upstream,
+            gain_db,
+            cast("str", fields["node_key"]),
+            cast("str | None", fields["sound_key"]),
+            UnrenderedStatus(status),
+            cast("str", fields["detail"]),
+        )
+    if status in {str(value) for value in SoundFailureStatus}:
+        fields = _exact_fields("node", data, _UNPLANNED_KEYS)
+        return UnplannedNode(
+            name,
+            kind,
+            upstream,
+            gain_db,
+            cast("str | None", fields["sound_key"]),
+            SoundFailureStatus(status),
+            cast("str", fields["detail"]),
+        )
+    if status in {str(value) for value in SkipStatus}:
+        fields = _exact_fields("node", data, _UNPLANNED_KEYS)
+        return UnplannedNode(
+            name,
+            kind,
+            upstream,
+            gain_db,
+            cast("str | None", fields["sound_key"]),
+            SkipStatus(status),
+            cast("str", fields["detail"]),
+        )
+    raise ValueError(f"a node's status is not one a report holds, got {status!r}")
+
+
+def _mix_from_data(data: JsonValue) -> MixReport:
+    fields = _exact_fields("mix", data, MIX_KEYS)
+    return MixReport(
+        cast("str", fields["path"]),
+        _measurements_from_data(fields["measurements"]),
+        cast("str", fields["spectrogram"]),
+        tuple(Defect(defect) for defect in cast("list[str]", fields["defects"])),
+    )
+
+
+def report_from_data(data: JsonValue) -> Report:
+    """Parse a report's JSON data back into a Report: the inverse of `report_to_data`.
+
+    Raises ValueError for data a report cannot hold, so a damaged record never reads as a report.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+        raise ValueError(f"a report must be an object with a status, got {data!r}")
+    status = data["status"]
+    if status == "complete":
+        fields = _exact_fields("report", data, COMPLETE_REPORT_KEYS)
+        return CompleteReport(
+            cast("str", fields["song"]),
+            cast("str", fields["record_key"]),
+            cast("str", fields["mix_key"]),
+            cast("str", fields["song_sha256"]),
+            tuple(_span_from_data(span) for span in cast("list[JsonValue]", fields["spans"])),
+            tuple(
+                cast(
+                    "tuple[AnalyzedNode, ...]",
+                    tuple(
+                        _node_from_data(node) for node in cast("list[JsonValue]", fields["nodes"])
+                    ),
+                )
+            ),
+            _mix_from_data(fields["mix"]),
+        )
+    if status == "incomplete":
+        fields = _exact_fields("report", data, INCOMPLETE_REPORT_KEYS)
+        return IncompleteReport(
+            cast("str", fields["song"]),
+            cast("str", fields["record_key"]),
+            cast("str", fields["song_sha256"]),
+            tuple(_span_from_data(span) for span in cast("list[JsonValue]", fields["spans"])),
+            tuple(
+                cast(
+                    "tuple[MeasuredNode | UnrenderedNode | UnplannedNode, ...]",
+                    tuple(
+                        _node_from_data(node) for node in cast("list[JsonValue]", fields["nodes"])
+                    ),
+                )
+            ),
+        )
+    raise ValueError(f"a report's status must be complete or incomplete, got {status!r}")
+
+
+@dataclass(frozen=True)
+class RecordReport:
+    """What a record's report tells the store that keeps it: the record key the report names,
+    the digest of the song text the record holds, and the unit keys its nodes render with.
+
+    This type is the whole mapping from a record's `report.json` to what the store reads of it,
+    and it lives beside the writers above: a report field renames in one module, and the store
+    hand-parses no field name.
+    """
+
+    record_key: str | None
+    """The record the report names itself as, or None when it names none the store can read."""
+    song_sha256: str | None
+    """The song digest the report holds, or None when it carries none the store can read."""
+    unit_keys: frozenset[str] | None
+    """Every unit key the report's nodes name, or None when its nodes cannot be read as a
+    report's."""
+
+
+def record_report(text: str) -> RecordReport | None:
+    """Read a record's report for the store that keeps it, or None when the text cannot be a
+    report's JSON object at all: the store then treats what the record holds as unknowable.
+
+    A report the schema would refuse can still carry what the store reads, so a readable
+    `record_key` or `song_sha256` survives, and nodes that are not a report's yield no
+    `unit_keys` while a node without a key contributes none: the identity check and GC liveness
+    each take what they can read, and the caller turns damage into its own conservative
+    behavior. This is the one place that owns the report's field names on the reading side.
+    """
+    try:
+        fields = json_object(json.loads(text))
+    except ValueError:
+        return None
+    if fields is None:
+        return None
+    record_key = fields.get("record_key")
+    song_sha256 = fields.get("song_sha256")
+    nodes = fields.get("nodes")
+    keys: set[str] | None = set()
+    if not isinstance(nodes, list):
+        keys = None
+    else:
+        for node in nodes:
+            entry = json_object(node)
+            if entry is None:
+                keys = None
+                break
+            key = entry.get("node_key")
+            if isinstance(key, str):
+                keys.add(key)
+    return RecordReport(
+        record_key if isinstance(record_key, str) else None,
+        song_sha256 if isinstance(song_sha256, str) else None,
+        None if keys is None else frozenset(keys),
+    )
 
 
 def span_dbfs(audio: np.ndarray, bounds: Sequence[tuple[float, float]]) -> list[float]:

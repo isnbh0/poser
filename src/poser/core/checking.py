@@ -17,6 +17,7 @@ from poser.core.checks import (
 )
 from poser.core.names import Identifier
 from poser.core.ports import Instrument, RenderFailure, RenderRequest, Scratch, SoundFailure
+from poser.core.session import run_workers
 from poser.core.sounds import SoundRef
 
 
@@ -42,7 +43,10 @@ class CheckResult:
 
 
 def check_instrument(instrument: Instrument, name: Identifier, *, scratch: Scratch) -> CheckResult:
-    """Render the check pattern twice on the instrument's default sound and judge the renders."""
+    """Render the check pattern twice on the instrument's default sound and judge the renders.
+
+    The renders carry whatever pool is registered, and none outside a song session, which is
+    where `check-instruments` runs: it renders through the fresh one-shot path."""
     adapter = instrument.adapter_id
     sound = instrument.resolve(SoundRef(name, None))
     if isinstance(sound, SoundFailure):
@@ -53,7 +57,9 @@ def check_instrument(instrument: Instrument, name: Identifier, *, scratch: Scrat
     with scratch.directory() as directory:
         for index in range(2):
             path = Path(directory) / f"check-{index + 1}.npy"
-            failure = instrument.render(RenderRequest(sound, check_pattern(), path))
+            failure = instrument.render(
+                RenderRequest(sound, check_pattern(), path, workers=run_workers())
+            )
             if isinstance(failure, RenderFailure):
                 outcome = CheckFailure(check_status(failure.status), failure.detail)
                 return CheckResult(name, adapter, outcome)

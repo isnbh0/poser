@@ -5,6 +5,8 @@ Every audio a suite passes is at least TAIL_S long, the precondition of measurer
 
 import dataclasses
 import inspect
+import json
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -282,6 +284,8 @@ class _InterruptedError(Exception):
 
 
 KEY_A, KEY_B, KEY_C = ("a" * 64, "b" * 64, "c" * 64)
+RECORD_A, RECORD_B, RECORD_C = ("d" * 64, "e" * 64, "f" * 64)
+RECORD_SUFFIX = Suffix(".yaml")
 
 
 def _interrupt_unit(store: SongStore, key: str) -> None:
@@ -292,7 +296,7 @@ def _interrupt_unit(store: SongStore, key: str) -> None:
 
 
 def _interrupt_record(store: SongStore, suffix: Suffix) -> None:
-    with store.write_record("interrupted", suffix, latest=True) as record:
+    with store.write_record("interrupted", suffix, record_key=RECORD_B, latest=True) as record:
         record.path("report.json").write_text("partial", encoding="utf-8", newline="\n")
         raise _InterruptedError
 
@@ -330,62 +334,163 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     assert store.find(KEY_B) is None, "an exception left a unit"
     store.sweep()
 
-    # Without replace, an existing unit is kept; with it, the unit is replaced.
+    # Identical bytes under a key are a no-op, and different bytes are refused, naming the key
+    # and the stem that disagrees.
     with store.write_unit(KEY_A) as draft:
-        draft.stem_path(0).write_bytes(b"other")
+        draft.stem_path(0).write_bytes(b"first stem")
         draft.describe(0, StemStatus.RENDERED, -1.0)
+        draft.stem_path(1).write_bytes(b"second stem")
+        draft.describe(1, StemStatus.SILENT, -1.0)
     kept = store.find(KEY_A)
     assert kept is not None
-    assert kept.stem_path(0).read_bytes() == b"first stem", "write_unit replaced a unit"
-    with store.write_unit(KEY_A, replace=True) as draft:
-        draft.stem_path(0).write_bytes(b"forced")
-        draft.describe(0, StemStatus.RENDERED, -1.0)
-    replaced = store.find(KEY_A)
-    assert replaced is not None
-    assert replaced.stems() == (StemMeta(StemStatus.RENDERED, -1.0),)
-    assert replaced.stem_path(0).read_bytes() == b"forced", "replace kept the old unit"
+    assert kept.stem_path(0).read_bytes() == b"first stem", "a no-op replaced a unit"
 
-    # keep_units deletes exactly the units not given.
+    def publish_unit(first_stem: bytes) -> None:
+        with store.write_unit(KEY_A) as draft:
+            draft.stem_path(0).write_bytes(first_stem)
+            draft.describe(0, StemStatus.RENDERED, -1.0)
+            draft.stem_path(1).write_bytes(b"second stem")
+            draft.describe(1, StemStatus.SILENT, -1.0)
+
+    with pytest.raises(ValueError, match=KEY_A):
+        publish_unit(b"other")
+    kept = store.find(KEY_A)
+    assert kept is not None
+    assert kept.stem_path(0).read_bytes() == b"first stem", "a refusal changed a unit"
+
+    # A sweep without plan keys is a drafts check that deletes no published unit; with them,
+    # it collects every unit outside the keyed records' and the plan's keys.
     for key in (KEY_B, KEY_C):
         with store.write_unit(key) as draft:
             draft.stem_path(0).write_bytes(key.encode())
             draft.describe(0, StemStatus.RENDERED, -3.0)
-    store.keep_units({KEY_A, KEY_C})
-    assert store.find(KEY_A) is not None
-    assert store.find(KEY_B) is None, "keep_units kept a unit outside the keys"
-    assert store.find(KEY_C) is not None, "keep_units deleted a kept unit"
+    with store.write_record("song", RECORD_SUFFIX, record_key=RECORD_B, latest=True) as record:
+        record.path("report.json").write_text(
+            json.dumps({"status": "complete", "nodes": [{"node_key": KEY_A}]}),
+            encoding="utf-8",
+            newline="\n",
+        )
+    store.sweep()
+    assert store.find(KEY_B) is not None, "a drafts sweep deleted a published unit"
+    store.sweep(set())
+    assert store.find(KEY_A) is not None, "sweep deleted a unit a keyed record names"
+    assert store.find(KEY_B) is None, "sweep kept a unit outside the records and the plan"
+    store.clear_latest()
 
-    # remove_unit deletes the one unit, and removing an absent unit does nothing.
+    # remove_unit upholds the store's liveness law itself: a unit a keyed record pins is
+    # refused, naming the key, and its stems survive; an unpinned unit still removes, and
+    # removing an absent unit does nothing.
+    with pytest.raises(ValueError, match=KEY_A):
+        store.remove_unit(KEY_A)
+    assert store.find(KEY_A) is not None, "a refusal removed a pinned unit"
+    with store.write_unit(KEY_C) as draft:
+        draft.stem_path(0).write_bytes(b"unpinned")
+        draft.describe(0, StemStatus.RENDERED, -3.0)
     store.remove_unit(KEY_C)
     assert store.find(KEY_C) is None, "remove_unit kept the unit"
     assert store.find(KEY_A) is not None, "remove_unit deleted another unit"
     store.remove_unit(KEY_C)
 
-    # Records count up from 1, hold the song text and what the draft wrote, and an exception
-    # publishes no record and uses no number.
+    # A report that cannot be read pins every unit, as it does for the sweep: the store
+    # refuses every removal until the record is repaired.
+    with store.write_record("broken", RECORD_SUFFIX, record_key=RECORD_C, latest=True) as record:
+        record.path("report.json").write_text("not json", encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match=KEY_A):
+        store.remove_unit(KEY_A)
+    assert store.find(KEY_A) is not None, "an unreadable report unpinned a unit"
+
+    # A record is written at its key address, holds the song text and what the draft wrote, and
+    # an exception publishes no record. `latest` names it only when it is complete.
     records = renders.song(SongId("songs/records.yaml"))
-    with records.write_record("song 1", Suffix(".yaml"), latest=True) as record:
-        assert record.run == 1
+    report_1 = json.dumps({"record_key": RECORD_A, "song": 1})
+    report_2 = json.dumps({"record_key": RECORD_A, "song": 2})
+    with records.write_record("song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True) as record:
         image = record.path("images/node-0.png")
         assert image.parent.is_dir()
         image.write_bytes(b"image")
         assert record.relative(image) == "images/node-0.png"
-        record.path("report.json").write_text("report 1", encoding="utf-8", newline="\n")
-    first = records.record_path(1)
+        record.path("report.json").write_text(report_1, encoding="utf-8", newline="\n")
+        record.path("audio/mix.bin").write_bytes(b"mix 1")
+    first = records.record_path(RECORD_A)
     assert (first / "song.yaml").read_text(encoding="utf-8") == "song 1"
     assert (first / "images" / "node-0.png").read_bytes() == b"image"
-    assert (first / "report.json").read_text(encoding="utf-8") == "report 1"
+    assert (first / "report.json").read_text(encoding="utf-8") == report_1
+    assert (first / "audio" / "mix.bin").read_bytes() == b"mix 1"
     with pytest.raises(_InterruptedError):
-        _interrupt_record(records, suffix)
-    assert not records.record_path(2).exists(), "an exception left a record"
+        _interrupt_record(records, RECORD_SUFFIX)
+    assert not records.record_path(RECORD_B).exists(), "an exception left a record"
     records.sweep()
-    for run in (2, 3):
-        with records.write_record(f"song {run}", suffix, latest=False) as record:
-            assert record.run == run, f"record {record.run} published where {run} was next"
-        text = (records.record_path(run) / f"song{suffix}").read_text(encoding="utf-8")
-        assert text == f"song {run}"
-    assert (first / "song.yaml").read_text(encoding="utf-8") == "song 1", "a record changed"
+
+    # Identical bytes under a record key are a no-op, even when the images differ, which are not
+    # compared; different report or mix bytes are refused, naming the key and the file. A
+    # published report reads, parses, and names its own key: a record that does not is damaged,
+    # and a publish swaps it out instead of comparing.
+    with records.write_record("song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True) as record:
+        record.path("images/node-0.png").write_bytes(b"a different image")
+        record.path("report.json").write_text(report_1, encoding="utf-8", newline="\n")
+        record.path("audio/mix.bin").write_bytes(b"mix 1")
+    assert (first / "report.json").read_text(encoding="utf-8") == report_1
+    assert (first / "images" / "node-0.png").read_bytes() == b"image"
+
+    def publish_record(image: bytes, file: str, bytes_: bytes) -> None:
+        with records.write_record(
+            "song 1", RECORD_SUFFIX, record_key=RECORD_A, latest=True
+        ) as record:
+            record.path("images/node-0.png").write_bytes(image)
+            record.path("audio/mix.bin").write_bytes(b"mix 1")
+            record.path(file).write_bytes(bytes_)
+
+    for file, bytes_ in (("report.json", report_2.encode()), ("audio/mix.bin", b"mix 2")):
+        with pytest.raises(ValueError, match=RECORD_A):
+            publish_record(b"image", file, bytes_)
+    assert (first / "report.json").read_text(encoding="utf-8") == report_1
+
+    # An incomplete analysis publishes nothing: its report is a swept draft, and no key address
+    # or `latest` exists.
+    with records.write_record("draft", RECORD_SUFFIX, record_key=RECORD_C, latest=False) as record:
+        record.path("report.json").write_text("draft report", encoding="utf-8", newline="\n")
+    assert not records.record_path(RECORD_C).exists(), "an incomplete record took a key address"
+    draft = records.record_path(RECORD_C).parent / f".tmp-records-{RECORD_C}"
+    assert (draft / "report.json").read_text(encoding="utf-8") == "draft report"
+    records.sweep()
+    assert not draft.exists(), "sweep left an incomplete record's draft"
     records.clear_latest()
+
+    # `latest_key` reads the store's own link, and `prune_records` deletes all but the newest
+    # `keep` keyed records, oldest first by mtime with the key as the tie-break, never the
+    # protected key, a draft, or anything that is not a keyed record; the deleted keys are the
+    # return value, the kept ones `record_keys`.
+    assert records.latest_key() is None, "`latest` named a record after it was cleared"
+    prune_keys = sorted(("1" * 64, "2" * 64, "3" * 64))
+    for index, key in enumerate(prune_keys):
+        with records.write_record("song", RECORD_SUFFIX, record_key=key, latest=True) as record:
+            record.path("report.json").write_text(
+                json.dumps({"record_key": key}), encoding="utf-8", newline="\n"
+            )
+        os.utime(records.record_path(key), (1_000_000_000 + index, 1_000_000_000 + index))
+    assert records.latest_key() == prune_keys[-1]
+    records.clear_latest()
+    assert sorted(records.record_keys()) == sorted([RECORD_A, *prune_keys])
+    assert records.prune_records(1) == prune_keys, "prune kept more than the newest record"
+    assert not any(records.record_path(key).is_dir() for key in prune_keys)
+    assert records.record_path(RECORD_A).is_dir(), "prune deleted the newest record"
+    with pytest.raises(ValueError, match="keep"):
+        records.prune_records(0)
+    # The protected key survives even when oldest, and is not counted in `keep`; a draft and
+    # everything that is not a keyed record are untouched.
+    with records.write_record("song", RECORD_SUFFIX, record_key=prune_keys[0], latest=True) as r:
+        r.path("report.json").write_text(
+            json.dumps({"record_key": prune_keys[0]}), encoding="utf-8", newline="\n"
+        )
+    os.utime(records.record_path(prune_keys[0]), (999_999_999, 999_999_999))
+    (records.record_path(RECORD_A).parent / f".tmp-records-{prune_keys[1]}").mkdir()
+    assert records.prune_records(1, prune_keys[0]) == []
+    assert records.record_path(prune_keys[0]).is_dir(), "prune deleted the protected record"
+    assert (records.record_path(RECORD_A).parent / f".tmp-records-{prune_keys[1]}").is_dir(), (
+        "prune deleted a draft"
+    )
+    records.clear_latest()
+    records.sweep()
 
     with store.lock():
         with pytest.raises(SongBusyError), renders.song(SongId("songs/contract.yaml")).lock():
@@ -401,17 +506,17 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     with other.write_unit(KEY_A) as draft:
         draft.stem_path(0).write_bytes(b"other song")
         draft.describe(0, StemStatus.RENDERED, -6.0)
-    with other.write_record("song", Suffix(".yaml"), latest=True) as record:
+    with other.write_record("song", Suffix(".yaml"), record_key=RECORD_A, latest=True) as record:
         record.path("report.json").write_text("report", encoding="utf-8", newline="\n")
     other_unit = other.find(KEY_A)
     assert other_unit is not None
-    paths += [other_unit.stem_path(0), other.record_path(1) / "song.yaml"]
+    paths += [other_unit.stem_path(0), other.record_path(RECORD_A) / "song.yaml"]
     preview = renders.preview_path(Identifier("lead"), Identifier("song"))
     assert preview.parent.is_dir()
     paths.append(preview)
     shared = sorted({str(path) for path in paths if paths.count(path) > 1})
     assert not shared, f"two files share a path: {shared}"
-    assert unit.stem_path(0).read_bytes() == b"forced", "another song's unit replaced this one's"
+    assert unit.stem_path(0).read_bytes() == b"first stem", "another song's unit changed this one's"
 
 
 def check_mixer_contract(mixer: object) -> None:

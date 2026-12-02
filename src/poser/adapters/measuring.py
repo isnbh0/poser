@@ -5,6 +5,7 @@ It relies on the port's precondition that audio is at least `TAIL_S` long.
 
 import math
 from collections.abc import Mapping
+from importlib import metadata
 
 import numpy as np
 import pyloudnorm
@@ -44,6 +45,20 @@ def bands_db(audio: np.ndarray) -> dict[str, float]:
 
 class StandardMeasurer:
     """Measures integrated loudness with pyloudnorm and band levels with Welch's method."""
+
+    @property
+    def definition(self) -> JsonValue:
+        """The measurer's identity for the analysis definition: its fixed name, and the
+        versions of the libraries whose numbers a record keeps -- an upgrade is a new identity,
+        so no record measured by the old one is ever replayed."""
+        return {
+            "name": "standard",
+            "versions": {
+                "numpy": metadata.version("numpy"),
+                "pyloudnorm": metadata.version("pyloudnorm"),
+                "scipy": metadata.version("scipy"),
+            },
+        }
 
     def measure(self, audio: Audio) -> Levels:
         samples = audio.samples

@@ -411,6 +411,33 @@ CONFIG_ERRORS = {
     "patience-negative": (SERUM + "[render]\npatience = -2.5\n", "render.patience", "above zero"),
     "patience-nan": (SERUM + "[render]\npatience = nan\n", "render.patience", "finite number"),
     "patience-inf": (SERUM + "[render]\npatience = inf\n", "render.patience", "finite number"),
+    "store-not-a-table": ("store = 3\n" + SERUM, "store", "must be a table"),
+    "store-unknown-key": (SERUM + "[store]\nkeep = 3\n", "store.keep", "unknown key"),
+    "keep-records-a-string": (
+        SERUM + '[store]\nkeep_records = "3"\n',
+        "store.keep_records",
+        "whole number",
+    ),
+    "keep-records-a-boolean": (
+        SERUM + "[store]\nkeep_records = true\n",
+        "store.keep_records",
+        "got True",
+    ),
+    "keep-records-a-float": (
+        SERUM + "[store]\nkeep_records = 2.5\n",
+        "store.keep_records",
+        "whole number",
+    ),
+    "keep-records-zero": (
+        SERUM + "[store]\nkeep_records = 0\n",
+        "store.keep_records",
+        "at least one",
+    ),
+    "keep-records-negative": (
+        SERUM + "[store]\nkeep_records = -2\n",
+        "store.keep_records",
+        "at least one",
+    ),
     "effect-option-not-json": (
         SERUM + '[effects.drive]\nadapter = "pedalboard"\nbuiltin = "Gain"\nwhen = 1979-05-27\n',
         "effects.drive.when",
@@ -572,6 +599,16 @@ def test_render_patience_reaches_the_context_a_factory_receives_through_load(
     assert seen == adapter_context(
         tmp_path, tmp_path / "sounds", tmp_path / "renders", patience=patience
     )
+
+
+def test_store_keep_records_reads_with_its_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = adapters_module(tmp_path, monkeypatch)
+
+    assert compose(tmp_path, PATIENCE_CONFIG, module.__name__).config.keep_records == 3
+    text = PATIENCE_CONFIG + "[store]\nkeep_records = 7\n"
+    assert compose(tmp_path, text, module.__name__).config.keep_records == 7
 
 
 def test_render_patience_reaches_every_kind_of_factory(

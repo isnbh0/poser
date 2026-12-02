@@ -117,8 +117,26 @@ note end or controller change, so longer releases may be cut off.
 
 `uv run render-song <song>` writes and prints a stem path per node, caching by inputs, so only
 changed nodes render. Inputs include tempo and total length, so lengthening the song re-renders
-every node; changing a track re-renders its chain; gain-only edits render nothing. `--force`
-re-renders all nodes, and `--json` prints a machine-readable report.
+every node; changing a track re-renders its chain; gain-only edits render nothing. A run that
+renders nothing also cleans nothing: it leaves the store as it finds it, so `latest` keeps
+naming the newest record. `--force` re-renders all nodes, and `--json` prints a
+machine-readable report.
+
+Every render prints one summary line, `rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`: the
+N units it rendered this run (a unit whose stem the store already held is not counted), how long
+their audio lasts together, the render's wall time, and audio seconds per wall second. `--json`
+prints no summary line, so its stdout stays machine-readable. Each rendered unit also keeps its
+timing in its `meta.json` under `objects/`, as an optional `"timing"` object holding the unit's
+render `seconds` and its `audio_seconds`; `meta.json` written before this timing existed has no
+`timing` key.
+
+Units whose upstream stems are ready render concurrently, up to `[render] concurrency` in
+`poser.toml` at a time (the machine's CPU count, at most 4, by default; `concurrency = 1` renders
+serially). A unit starts only once the stems it reads are published, so a chain still renders in
+order, and nodes with identical render inputs render once and share their stems, so two tracks
+with the same sound and notes never race one store directory. A run leaves the store exactly as a
+serial run leaves it — the one exception is each rendered unit's own `timing` in its `meta.json`,
+that run's wall time by design — and the summary line counts the same units either way.
 
 Exit codes, for both `render-song` and `analyze-song`:
 - 0: everything passed.
@@ -131,9 +149,52 @@ Exit codes, for both `render-song` and `analyze-song`:
 
 `uv run analyze-song <song> --json` mixes leaf stems with each leaf node's `gain_db` and prints
 the report, which names the files it wrote: the mix, and a spectrogram per node and for the mix.
-Every analysis keeps a numbered record, even a failed one, holding the song as analyzed and that
-run's report, mix, and images. `latest` in the song's render directory links to the newest record
-in which every node analyzed.
+A complete analysis keeps one record under `records/`, addressed by a digest of what it holds —
+the analysis definition, the mix key, and the song snapshot — so a comment-only edit or a renamed
+song file is a new record, and re-analyzing unchanged inputs relinks `latest` to the record it
+names and prints the stored report without measuring or drawing, as `analysis unchanged (record
+<key8>)`. The analysis definition carries the analysis adapters' names and the versions of the
+libraries they measure and draw with, so upgrading one stops every old key matching and the
+song's next analysis measures and draws once more — an upgrade never replays old numbers. A
+stored record whose report cannot be read, or that does not name its own key in its bytes, is
+damaged, not a different analysis: the next analysis re-measures and replaces it. Only a
+readable record that disagrees with what the same inputs now publish is refused, which a changed
+analysis cannot disguise — it addresses a new record — so a refusal names real nondeterminism or
+tampering. An analysis that cannot complete keeps no record: its report is a `.tmp-records-<key>`
+draft, swept by the next analysis. `latest` in the song's render directory links to the current
+record, present only when the newest complete analysis is the song's. Numbered `history/` records
+of older poser versions are kept as they are.
+
+The store cleans only what a run changed. A render or an analysis that publishes nothing skips
+its cleanup walks; an analysis sweeps drafts only, never stems. When a record publishes, every
+object no keyed record names and no current plan names is collected: a stem keeps as long as any
+record analyzed it, and a record keeps until `prune-records` deletes it, while a stem only an
+abandoned edit used is reclaimed. The fresh stems of a just-rendered edit survive their own
+run's walk, and keep only while the newest store-changing plan still names them: an analysis
+pins them for good once its record publishes, but an edit that renders again before analyzing
+stops naming them, and they are collected. A record whose report cannot be read pins every
+object until the record is repaired — a damaged one heals when the next analysis publishes its
+key again. A stem only a `history/` record used may be collected — its mix audio is embedded in
+the record, so nothing user-visible is lost.
+
+Records have a lifecycle: `uv run prune-records <song>` keeps the newest `[store] keep_records`
+keyed records of the song (3 by default; `--keep N` overrides, and a count below one is
+refused), deleting the rest oldest first. Records are ordered by their directory's write time,
+ties by key — a keyed record's directory is written once, so the order is the publish order;
+healing a damaged record rewrites its directory, so a healed record counts as newly written,
+and a backup restore can scramble the order, after which pruning keeps a newest-N set by
+whatever order it reads. Pruning never deletes the record `latest` links to, a
+`.tmp-records-<key>` draft, or the frozen `history/` records. A pruned record is gone, but it
+is content-addressed and re-publishable: the next analysis of the inputs that address it
+measures and writes it again, and the stems it pinned are collected by the next store-changing
+run's cleanup. Removing a record by hand (`rm -r renders/<song>/records/<key>`) is equally safe
+for the same reason — never remove the record `latest` links to — but `prune-records` is the
+tool the studio documents.
+
+A failed run leaves the store as it began: a render or an analysis that raises, or reports
+failed nodes, and publishes no record, relinks `latest` to the record that was current when
+the run began; when that record is gone, `latest` stays absent and the run says so on its
+progress stream. A completing analysis relinks `latest` as before.
 
 The report's `status` is `complete` when every node analyzed, and only then does it have a `mix`
 and images; otherwise it is `incomplete`, with no `mix` key. Every node has `name`, `kind`,
@@ -153,7 +214,8 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 
 | Field | Meaning |
 |---|---|
-| `run` | This analysis's record number |
+| `record_key` | Digest addressing the record: the record schema version, the analysis definition, the mix key, and the song snapshot the record holds — its text digest and the song file's name — so a comment-only edit or a rename is a new record, and unchanged inputs reuse it |
+| `mix_key` | Digest of the mix's bytes: the leaf stems' unit keys in mix order and each leaf's `gain_db`; a complete report's only, since an incomplete analysis keeps no mix |
 | `song_sha256` | Digest of the loaded song as the record writer serializes it; it differs from a hash of the source file |
 | `node_key` | Digest of the node's render input: for a track, its sound and the samples and events it plays; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain_db` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
 | `sound_key` | Digest of the sound or recipe itself; it changes when a preset, saved sound file, or effect parameters change. Null for a delay or a sound that does not resolve |
@@ -187,6 +249,16 @@ out on any machine. On a slow machine, `[render] patience` in `poser.toml` multi
 
 Defects fail the analysis: `silent`, for a node or the mix; `clipping`, for mix samples beyond
 full scale; and `headroom`, for a mix peak above -1 dBFS.
+
+Renders are served by persistent workers, up to `[render] concurrency` per plugin-set key: a
+key's first job starts one worker, and more start only when jobs would wait for one, so
+poser's interpreter and imports load once per run instead of once per stem. A worker that
+dies, stops making progress within its limits, or failed a job is replaced. A cycle group's
+jobs are keyed by its members' plugin identities, so groups of different members do not share
+one. A plugin loads per render unless the instrument declares `keep = true` and passes the
+worker's restoration check, and `[render] pool = false` in `poser.toml` turns pooling off, so
+every render starts a fresh process as before. A render's limits, patience, and failure
+statuses are the same either way.
 
 ## Verified delivery
 
@@ -328,6 +400,7 @@ pins them.
 ## Commands
 
 - `uv run render-song` and `uv run analyze-song`: render and analyze a song, as above.
+- `uv run prune-records`: keep a song's newest keyed records and delete the rest, as above.
 - `uv run piano-roll`: create an authored-note PNG with required `--output`, as above.
 - `uv run read-song`: show a song's marks and read its score through the configured frameworks,
   as above.

@@ -2,7 +2,8 @@
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
+import shutil
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, override
 
@@ -24,10 +25,11 @@ from fakes import (
 )
 
 from poser.core import cache, planning, rendering
-from poser.core.analysis import AnalysisTools, analyze_song
+from poser.core.analysis import AnalysisTools, _analyze, analyze_song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
 from poser.core.cache import sound_key
 from poser.core.graph import BUFFER_SIZE, DelayNode, EffectNode, Graph, GraphNode, TrackNode, Wire
+from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.marks import Mark, Marks
 from poser.core.names import Identifier, NodeName, SongId, TrackName
@@ -58,9 +60,22 @@ from poser.core.ports import (
     SongBusyError,
     SoundFailure,
     StemMeta,
+    _finite,
+    _int,
 )
-from poser.core.rendering import NotRendered, Rendered, TrackResult, render_song
+from poser.core.ports import (
+    WorkerPool as WorkerPoolPort,
+)
+from poser.core.rendering import (
+    NotRendered,
+    Rendered,
+    TrackResult,
+    _render,
+    ignore_progress,
+    render_song,
+)
 from poser.core.report import CompleteReport, NodeRecord, Report
+from poser.core.session import song_session
 from poser.core.song import ControlChange, Note, Song, Track
 from poser.core.statuses import (
     CORE_RENDER_FAILURES,
@@ -132,7 +147,14 @@ class Setup:
             configured[self.effect.name] = self.effect
         return configured
 
-    def render(self, song: Song | Graph, *, force: bool = False) -> list[TrackResult]:
+    def render(
+        self,
+        song: Song | Graph,
+        *,
+        force: bool = False,
+        workers: WorkerPoolPort | None = None,
+        workers_factory: Callable[[], WorkerPoolPort] | None = None,
+    ) -> list[TrackResult]:
         self.song = song
         return render_song(
             LoadedSong(song),
@@ -144,6 +166,8 @@ class Setup:
             scratch=TempScratch(),
             force=force,
             notify=self.progress.append,
+            workers=workers,
+            workers_factory=workers_factory,
         )
 
     def plan(self, song: Song | Graph) -> Plan:
@@ -340,11 +364,12 @@ def test_only_changed_tracks_render_again(tmp_path: Path) -> None:
     results = by_name(setup.render(changed))
 
     assert [ok(results[LEAD]).cached, ok(results[BASS]).cached] == [True, False]
-    # Nodes render in topological order, so the pad plays before the default sound.
-    assert [request.sound.ref.name for request in setup.instrument.renders] == [
-        "pad",
-        None,
+    # The two runs render exactly the pad, the default sound, and the deep sound once each,
+    # whatever order the concurrent units start in.
+    assert sorted(request.sound.ref.name or "" for request in setup.instrument.renders) == [
+        "",
         "deep",
+        "pad",
     ]
 
 
@@ -423,6 +448,32 @@ def test_a_failed_forced_render_leaves_no_object_and_the_next_render_renders_aga
     assert [ok(again[LEAD]).cached, ok(again[BASS]).cached] == [True, False]
 
 
+def test_a_failed_forced_render_keeps_the_stems_a_record_pins(tmp_path: Path) -> None:
+    """The dangling-free law's forced-render edge: a keyed record pins its stems, so a forced
+    render that fails on a pinned unit leaves the stems, and the next analysis still reads
+    them -- while an unpinned unit's failure still deletes its stale object."""
+    setup = Setup(tmp_path)
+    song = make_song()
+    setup.render(song)
+    report = setup.analyze(song)
+    assert isinstance(report, CompleteReport)
+    record_key = report.record_key
+    failure = RenderFailure(RenderFailureStatus.CRASHED, "the worker died")
+    setup.instrument = make_instrument(pad=FakeSound("a pad", "pad", 0.2, render_failure=failure))
+
+    forced = by_name(setup.render(song, force=True))
+
+    assert failed(forced[BASS]).status is RenderFailureStatus.CRASHED
+    assert setup.has_stem(BASS), "the forced render deleted a stem the record pins"
+    assert setup.store.record_path(record_key).is_dir()
+
+    setup.instrument = make_instrument()
+    again = setup.analyze(song)
+
+    assert isinstance(again, CompleteReport)
+    assert again.record_key == record_key  # The pinned stems still answer the same analysis.
+
+
 def test_a_forced_render_renders_identical_nodes_once(tmp_path: Path) -> None:
     setup = Setup(tmp_path)
     song = Song(bpm=120, tracks=(Track("a", "fake", NOTE), Track("b", "fake", NOTE)))
@@ -469,6 +520,13 @@ def test_unresolved_sound_drops_the_earlier_object(tmp_path: Path) -> None:
     assert bass.detail == "no sound named 'gone'"
     assert not setup.has_stem(BASS)
     assert not setup.has_stem(BASS)
+    # The orphan is unplanned and no record names it: the next run that publishes collects it.
+    orphan = setup.key(make_song(), BASS)
+    assert orphan in setup.store.state.units
+    setup.instrument = make_instrument(deep=FakeSound("a deep pad", "deep", 0.3))
+    setup.render(make_song(bass="fake:deep"))
+    assert orphan not in setup.store.state.units
+    assert setup.has_stem(BASS)
 
 
 @pytest.mark.parametrize("bad", ["wrong_length", "nan", "no_file"])
@@ -682,15 +740,14 @@ def test_requests_carry_the_performance_to_a_path_that_is_gone_afterwards(tmp_pa
     statuses_seen = statuses(setup.render(song))
 
     crashed = RenderFailureStatus.CRASHED
-    # Nodes render in the graph's topological order: bass, drums, lead.
     assert same(statuses_seen, [crashed, crashed, StemStatus.RENDERED])
     requests = setup.instrument.renders
-    assert [request.sound.ref.name for request in requests] == ["pad", "dead", None]
-    assert [request.performance for request in requests] == [
-        perform(song.graph(), song.tracks[1]),
-        perform(song.graph(), song.tracks[2]),
-        perform(song.graph(), song.tracks[0]),
-    ]
+    # Every unit renders, whatever order the concurrent units start in.
+    assert sorted(request.sound.ref.name or "" for request in requests) == ["", "dead", "pad"]
+    performances = {request.sound.ref.name: request.performance for request in requests}
+    assert performances["pad"] == perform(song.graph(), song.tracks[1])
+    assert performances["dead"] == perform(song.graph(), song.tracks[2])
+    assert performances[None] == perform(song.graph(), song.tracks[0])
     assert len({request.audio_path for request in requests}) == 3
     assert not [request.audio_path for request in requests if request.audio_path.exists()]
     assert not [
@@ -717,14 +774,158 @@ def test_planning_runs_before_the_old_stem_is_discarded(
 
 def test_render_clears_latest_and_keeps_the_records(tmp_path: Path) -> None:
     setup = Setup(tmp_path)
-    with setup.store.write_record("song", setup.renders.stem_suffix, latest=True) as draft:
-        run = draft.run
-    assert setup.store.latest() == setup.store.record_path(run)
+    key = "9" * 64
+    with setup.store.write_record("song", setup.renders.stem_suffix, record_key=key, latest=True):
+        pass
+    assert setup.store.latest() == setup.store.record_path(key)
 
     setup.render(make_song())
 
     assert setup.store.latest() is None
-    assert setup.store.record_path(run).is_dir()
+    assert setup.store.record_path(key).is_dir()
+
+
+def broken_pad() -> FakeInstrument:
+    """An instrument whose pad sound fails every render."""
+    return make_instrument(
+        pad=FakeSound(
+            "a pad",
+            "pad",
+            0.2,
+            render_failure=RenderFailure(RenderFailureStatus.CRASHED, "it crashed"),
+        )
+    )
+
+
+def edited_song() -> Song:
+    """A changed song: its units' keys differ from `make_song()`'s, so a render of it changes
+    the store, where a gain edit would reuse every stem."""
+    other = (Note(beat=0, pitch=61, length=1, velocity=100),)
+    return Song(bpm=120, tracks=(Track("lead", "fake", other), Track("bass", "fake:pad", other)))
+
+
+def begun_with(setup: Setup, song: Song | Graph) -> str:
+    """Render and analyze `song`, and return the record key `latest` names."""
+    setup.render(song)
+    setup.analyze(song)
+    key = setup.store.latest_key()
+    assert key is not None, "a complete analysis left no latest record"
+    return key
+
+
+def test_a_failed_render_relinks_latest_to_the_record_the_run_began_with(tmp_path: Path) -> None:
+    """A forced render that fails and publishes no record puts `latest` back: the record
+    current when the run began is complete and was never superseded. A later successful run
+    relinks as before."""
+    setup = Setup(tmp_path)
+    first = make_song()
+    key = begun_with(setup, first)
+
+    setup.instrument = broken_pad()
+    edited = edited_song()
+    results = setup.render(edited, force=True)
+    assert any(isinstance(result, NotRendered) for result in results)
+    assert setup.store.latest_key() == key
+
+    setup.instrument = make_instrument()
+    setup.render(edited)
+    report = setup.analyze(edited)
+    assert setup.store.latest_key() == report.record_key
+    assert setup.store.latest_key() != key
+
+
+def test_a_render_that_raises_relinks_latest(tmp_path: Path) -> None:
+    """A run that raises mid-publish leaves the store as it began: the exception propagates
+    after `latest` is relinked."""
+    setup = Setup(
+        tmp_path,
+        instrument=make_instrument(pad=FakeSound("a pad", "pad", 0.2, drift=0.5)),
+    )
+    key = begun_with(setup, make_song())
+
+    with pytest.raises(ValueError, match="different bytes"):
+        setup.render(make_song(), force=True)
+
+    assert setup.store.latest_key() == key
+
+
+def test_a_failed_first_render_leaves_latest_absent(tmp_path: Path) -> None:
+    """A failed run on a store that held no latest record reports no restore and no error."""
+    setup = Setup(tmp_path)
+    setup.instrument = broken_pad()
+
+    results = setup.render(make_song(), force=True)
+
+    assert any(isinstance(result, NotRendered) for result in results)
+    assert setup.store.latest_key() is None
+    assert not any("latest" in line for line in setup.progress)
+
+
+def test_the_restore_says_so_when_the_captured_record_is_gone(tmp_path: Path) -> None:
+    """The captured record is pruned or removed before the failed run: `latest` stays absent
+    and the run reports it, instead of relinking a missing record."""
+    setup = Setup(tmp_path)
+    key = begun_with(setup, make_song())
+    shutil.rmtree(setup.store.record_path(key))
+    setup.instrument = broken_pad()
+
+    results = setup.render(edited_song(), force=True)
+
+    assert any(isinstance(result, NotRendered) for result in results)
+    assert setup.store.latest_key() is None
+    assert any("latest stays absent" in line for line in setup.progress)
+
+
+def test_a_failed_analysis_after_a_store_changing_render_relinks_latest(tmp_path: Path) -> None:
+    """Render and analysis in one session, as delivery's run is: the render clears `latest`
+    and succeeds, the analysis fails, and the record the session opened with goes back under
+    `latest` by the same captured-key restore."""
+    setup = Setup(tmp_path)
+    key = begun_with(setup, make_song())
+    loaded = LoadedSong(edited_song())
+
+    with song_session(setup.renders, SONG_ID) as store:
+        results, _ = _render(
+            loaded,
+            store,
+            setup.instruments,
+            setup.audio_files,
+            setup.effects,
+            scratch=TempScratch(),
+            force=False,
+            notify=ignore_progress,
+        )
+        assert all(isinstance(result, Rendered) for result in results)
+        assert store.latest_key() is None  # The store-changing render cleared it.
+        failing = AnalysisTools(
+            FakeMixer(), FakeMeasurer(), FakeVisualizer(raises=OSError("cannot draw"))
+        )
+        with pytest.raises(OSError, match="cannot draw"):
+            _analyze(
+                loaded,
+                "demo",
+                store,
+                setup.instruments,
+                setup.effects,
+                setup.audio_files,
+                FakeRecordWriter(),
+                failing,
+            )
+
+    assert setup.store.latest_key() == key
+
+
+def test_an_incomplete_analysis_relinks_latest(tmp_path: Path) -> None:
+    """An analysis that reports failed nodes and keeps no record also restores: it published
+    nothing, so the record current when it began is still the newest complete one."""
+    setup = Setup(tmp_path)
+    key = begun_with(setup, make_song())
+    edited = Song(bpm=120, tracks=(Track("lead", "fake", NOTE), Track("bass", "fake:nope", NOTE)))
+
+    report = setup.analyze(edited)
+
+    assert not isinstance(report, CompleteReport)
+    assert setup.store.latest_key() == key
 
 
 def test_render_refuses_to_start_while_the_song_is_locked(tmp_path: Path) -> None:
@@ -745,6 +946,26 @@ def test_mismatched_stem_suffix_raises_before_locking(tmp_path: Path) -> None:
         setup.render(make_song())
 
     assert setup.instrument.renders == []
+
+
+def test_the_port_helpers_check_positive_ints_and_finite_numbers() -> None:
+    """The request fields' numeric rules live beside `_require` and `_text`: a bool is never a
+    positive int, and a nan or an infinity is never a finite number."""
+    _int("Request", "attempt", 1)
+    _finite("Rendered", "peak_dbfs", -6.0)
+    _finite("Rendered", "peak_dbfs", 0)
+    with pytest.raises(ValueError, match="positive int"):
+        _int("Request", "attempt", 0)
+    with pytest.raises(ValueError, match="got True"):
+        _int("Request", "attempt", True)
+    with pytest.raises(ValueError, match="positive int"):
+        _int("Request", "attempt", 1.0)
+    with pytest.raises(ValueError, match="finite number"):
+        _finite("Rendered", "peak_dbfs", math.nan)
+    with pytest.raises(ValueError, match="finite number"):
+        _finite("Rendered", "peak_dbfs", math.inf)
+    with pytest.raises(ValueError, match="finite number"):
+        _finite("Rendered", "peak_dbfs", "-6.0")
 
 
 def test_track_results_keep_their_rules_through_replace() -> None:
@@ -1567,9 +1788,10 @@ def test_a_whole_pitch_song_on_a_semitone_instrument_renders_as_before(tmp_path:
     results = by_name(setup.render(song))
 
     assert same(statuses(list(results.values())), [StemStatus.RENDERED] * 2)
-    assert [request.performance for request in setup.instrument.renders] == [
-        perform(song.graph(), track) for track in song.tracks
-    ]
+    seen = [request.performance for request in setup.instrument.renders]
+    expected = [perform(song.graph(), track) for track in song.tracks]
+    # Both performances reach the instrument, whatever order the concurrent units start in.
+    assert sorted(seen, key=repr) == sorted(expected, key=repr)
 
 
 # Marks: the author's marks reach neither render key.
@@ -1769,3 +1991,61 @@ def test_a_render_removes_the_objects_outside_its_plan(tmp_path: Path) -> None:
     assert set(setup.store.state.units) == {
         setup.key(make_song(bass="fake:deep"), name) for name in (LEAD, BASS)
     }
+
+
+class RecordingPool:
+    """A WorkerPool port double: it remembers whether its owner closed it."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def run(self, target: object, key: str, job: object, watch: object) -> JsonValue:
+        result: JsonValue = {"stub": True}
+        return result
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_a_factory_registers_one_pool_and_every_request_serves_through_it(tmp_path: Path) -> None:
+    """A run given a workers factory registers the factory's product once, inside the song
+    session; every request of the run carries that pool, and the session closes it."""
+    setup = Setup(tmp_path)
+    pools: list[RecordingPool] = []
+
+    def factory() -> RecordingPool:
+        pool = RecordingPool()
+        pools.append(pool)
+        return pool
+
+    results = setup.render(make_song(), workers_factory=factory)
+
+    assert same(statuses(results), [StemStatus.RENDERED, StemStatus.RENDERED])
+    assert len(pools) == 1  # registered once per run, not once per request
+    assert pools[0].closed  # the session closed what it registered
+    assert {request.workers for request in setup.instrument.renders} == {pools[0]}
+
+
+def test_an_explicit_workers_override_wins_over_the_factory(tmp_path: Path) -> None:
+    """A caller's own pool is the run's pool as given: the factory is never asked, and the
+    session does not close what it does not own."""
+    setup = Setup(tmp_path)
+    override, from_factory = RecordingPool(), RecordingPool()
+
+    results = setup.render(make_song(), workers=override, workers_factory=lambda: from_factory)
+
+    assert same(statuses(results), [StemStatus.RENDERED, StemStatus.RENDERED])
+    assert from_factory.closed is False  # never built
+    assert override.closed is False  # the caller's pool is the caller's to close
+    assert {request.workers for request in setup.instrument.renders} == {override}
+
+
+def test_a_run_without_a_factory_or_a_pool_renders_fresh(tmp_path: Path) -> None:
+    """No factory and no pool means every request carries None, the fresh one-shot path: what
+    `check-instruments` and a `[render] pool = false` composition get."""
+    setup = Setup(tmp_path)
+
+    results = setup.render(make_song())
+
+    assert same(statuses(results), [StemStatus.RENDERED, StemStatus.RENDERED])
+    assert all(request.workers is None for request in setup.instrument.renders)

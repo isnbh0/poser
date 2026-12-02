@@ -33,6 +33,7 @@ list-sounds = "poser.cli.sounds:list_main"
 save-sound = "poser.cli.sounds:save_main"
 init-workspace = "poser.cli.init_workspace:main"
 update-guide = "poser.cli.guide:main"
+prune-records = "poser.cli.prune_records:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
@@ -41,6 +42,7 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-timeout>=2.4.0",
     "poser-scsynth",
     "distlib>=0.4.4",
 ]
@@ -90,6 +92,10 @@ addopts = [
     "not real_plugins and not real_scsynth",
     "--strict-markers",
     "--strict-config",
+    # The containment backstop for a test whose threads block past every coordinated
+    # deadline: the thread method fails the test from outside instead of hanging the suite.
+    "--timeout=300",
+    "--timeout-method=thread",
     "-ra",
 ]
 xfail_strict = true

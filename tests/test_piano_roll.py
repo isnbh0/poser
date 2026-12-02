@@ -185,7 +185,7 @@ def test_writer_clears_on_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 
 def test_builder_clears_partial_figure(monkeypatch: pytest.MonkeyPatch) -> None:
     figure = Figure()
-    monkeypatch.setattr(piano_roll, "Figure", lambda **kwargs: figure)
+    monkeypatch.setattr("matplotlib.figure.Figure", lambda **kwargs: figure)
 
     def fail(*args: object, **kwargs: object) -> None:
         raise RuntimeError("construction failed")

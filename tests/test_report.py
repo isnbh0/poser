@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from poser.core.audio import SAMPLE_RATE
+from poser.core.jsonvalue import JsonValue
 from poser.core.meter import Meter, MeterSpan
 from poser.core.report import (
     ANALYSIS_STATUSES,
@@ -20,12 +21,15 @@ from poser.core.report import (
     MeasuredNode,
     Measurements,
     MixReport,
+    RecordReport,
     Report,
     UnplannedNode,
     UnrenderedNode,
     level_spans,
     mix_defects,
+    record_report,
     report_failed,
+    report_from_data,
     report_to_data,
     silent_defects,
     span_dbfs,
@@ -35,6 +39,8 @@ from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
 
 KEY = "0" * 64
 SOUND = "1" * 64
+MIX = "2" * 64
+RECORD = "3" * 64
 SPANS = (LevelSpan(0, 4), LevelSpan(4, 8))
 BANDS_DB = dict.fromkeys(BANDS, -30.0)
 
@@ -93,13 +99,15 @@ def mix(**changes: object) -> MixReport:
 def complete(
     nodes: tuple[AnalyzedNode, ...] = (), mix_report: MixReport | None = None
 ) -> CompleteReport:
-    return CompleteReport("song", 1, KEY, SPANS, nodes or (analyzed(),), mix_report or mix())
+    return CompleteReport(
+        "song", RECORD, MIX, KEY, SPANS, nodes or (analyzed(),), mix_report or mix()
+    )
 
 
 def incomplete(
     nodes: tuple[MeasuredNode | UnrenderedNode | UnplannedNode, ...] = (),
 ) -> IncompleteReport:
-    return IncompleteReport("song", 1, KEY, SPANS, nodes or (measured(), unrendered()))
+    return IncompleteReport("song", RECORD, KEY, SPANS, nodes or (measured(), unrendered()))
 
 
 @pytest.mark.parametrize(
@@ -128,7 +136,8 @@ def test_a_complete_report_is_json_in_the_documented_shape() -> None:
     assert data == {
         "status": "complete",
         "song": "song",
-        "run": 1,
+        "record_key": RECORD,
+        "mix_key": MIX,
         "song_sha256": KEY,
         "spans": [{"beat": 0, "end": 4}, {"beat": 4, "end": 8}],
         "nodes": [
@@ -176,7 +185,7 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
     assert data == {
         "status": "incomplete",
         "song": "song",
-        "run": 1,
+        "record_key": RECORD,
         "song_sha256": KEY,
         "spans": [{"beat": 0, "end": 4}, {"beat": 4, "end": 8}],
         "nodes": [
@@ -225,17 +234,17 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
 
 def test_an_incomplete_report_needs_a_node_that_is_not_measured() -> None:
     with pytest.raises(ValueError, match="not measured"):
-        IncompleteReport("song", 1, KEY, SPANS, (measured(), measured(name="pad")))
+        IncompleteReport("song", RECORD, KEY, SPANS, (measured(), measured(name="pad")))
 
 
 def test_an_incomplete_report_refuses_analyzed_nodes() -> None:
     with pytest.raises(ValueError, match="IncompleteReport"):
-        IncompleteReport("song", 1, KEY, SPANS, (analyzed(), unrendered()))  # ty: ignore[invalid-argument-type]
+        IncompleteReport("song", RECORD, KEY, SPANS, (analyzed(), unrendered()))  # ty: ignore[invalid-argument-type]
 
 
 def test_a_complete_report_refuses_other_nodes() -> None:
     with pytest.raises(ValueError, match=r"CompleteReport\.nodes"):
-        CompleteReport("song", 1, KEY, SPANS, (measured(),), mix())  # ty: ignore[invalid-argument-type]
+        CompleteReport("song", RECORD, MIX, KEY, SPANS, (measured(),), mix())  # ty: ignore[invalid-argument-type]
 
 
 def test_every_node_status_is_listed() -> None:
@@ -249,6 +258,44 @@ def test_every_node_status_is_listed() -> None:
         "unsupported_pitch",
         "upstream_failed",
     )
+
+
+def test_the_store_reader_names_a_records_keys_and_identity() -> None:
+    """The reader the store reads records through: a record report yields the record key it
+    names, the song digest it holds, and exactly the unit keys its nodes carry."""
+    read = record_report(json.dumps(report_to_data(complete())))
+    assert read is not None
+    assert read.record_key == RECORD
+    assert read.song_sha256 == KEY
+    assert read.unit_keys == frozenset({KEY})
+    two = complete((analyzed(), analyzed(name="pad", node_key="9" * 64)))
+    read = record_report(json.dumps(report_to_data(two)))
+    assert read is not None
+    assert read.unit_keys == frozenset({KEY, "9" * 64})
+
+
+def test_the_store_reader_takes_what_a_partial_report_still_names() -> None:
+    """A report the schema would refuse can still carry what the store reads: a readable
+    record key or song digest survives, nodes that are not a report's yield no keys, and a
+    node without a key contributes none -- the store's identity check and GC liveness each
+    take what they can read."""
+    read = record_report(json.dumps({"record_key": RECORD, "song_sha256": KEY}))
+    assert read == RecordReport(RECORD, KEY, None)
+    read = record_report(json.dumps({"record_key": RECORD, "nodes": [{"node_key": KEY}]}))
+    assert read == RecordReport(RECORD, None, frozenset({KEY}))
+    read = record_report(json.dumps({"record_key": RECORD, "nodes": [{"node_key": 5}]}))
+    assert read == RecordReport(RECORD, None, frozenset())
+    read = record_report(json.dumps({"record_key": RECORD, "nodes": ["junk"]}))
+    assert read == RecordReport(RECORD, None, None)
+
+
+@pytest.mark.parametrize("text", ["", "not json", "123", "[1]", "null", '{"nodes": "junk"}'])
+def test_an_unreadable_report_reads_as_damage(text: str) -> None:
+    """The damage signal the store treats as pin-everything: the reader answers None for text
+    that cannot be a report's JSON object, and no unit keys for nodes that cannot be a
+    report's."""
+    read = record_report(text)
+    assert read is None or read.unit_keys is None
 
 
 def test_changing_report_data_leaves_the_report_unchanged() -> None:
@@ -331,13 +378,15 @@ def test_mix_defects_follow_the_ceiling_and_full_scale(
 
 @pytest.mark.parametrize(
     "changes",
-    [{"song": 1}, {"run": True}, {"run": 0}, {"song_sha256": None}],
+    [{"song": 1}, {"record_key": ""}, {"mix_key": True}, {"song_sha256": None}, {"reused": "yes"}],
 )
-def test_report_refuses_bad_scalars(changes: dict[str, object]) -> None:
+def test_a_complete_report_refuses_bad_scalars(changes: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="CompleteReport"):
         replace(complete(), **changes)
-    with pytest.raises(ValueError, match="IncompleteReport"):
-        replace(incomplete(), **changes)
+    incomplete_changes = {k: v for k, v in changes.items() if k not in {"mix_key", "reused"}}
+    if incomplete_changes:
+        with pytest.raises(ValueError, match="IncompleteReport"):
+            replace(incomplete(), **incomplete_changes)
 
 
 def ending_at(last_beat: float, *spans: MeterSpan) -> Song:
@@ -437,9 +486,74 @@ def test_report_data_gives_spans_with_numbers_only_on_bars() -> None:
     spans = (LevelSpan(0, 4), LevelSpan(4, 7.5, 1))
     data = report_to_data(replace(complete(), spans=spans))
     assert isinstance(data, dict)
-    assert list(data)[:5] == ["status", "song", "run", "song_sha256", "spans"]
+    assert list(data)[:5] == ["status", "song", "record_key", "mix_key", "song_sha256"]
     assert data["spans"] == [{"beat": 0, "end": 4}, {"beat": 4, "end": 7.5, "number": 1}]
     text = json.dumps(data)
     assert '"span_dbfs": [-12.0, -13.0]' in text
     assert "bar_dbfs" not in text
     assert "bar_dbfs" not in json.dumps(report_to_data(incomplete()))
+
+
+def test_a_report_round_trips_through_its_data() -> None:
+    """`report_from_data` is the inverse of `report_to_data`: a record's report reads back as
+    the report that was written, with `reused` left to the run that reads it."""
+    value = complete(
+        (analyzed(defects=(Defect.SILENT,)),),
+        mix(defects=(Defect.CLIPPING,)),
+    )
+    assert report_from_data(report_to_data(value)) == value
+    spans = (LevelSpan(0, 4), LevelSpan(4, 7.5, 1))
+    assert report_from_data(report_to_data(replace(value, spans=spans))) == replace(
+        value, spans=spans
+    )
+    unfinished = incomplete(
+        (
+            measured(),
+            unrendered(status=UnrenderedStatus.UNREADABLE_STEM, detail="cannot read"),
+            unplanned(),
+            unplanned(
+                name="tail",
+                upstream=("echo",),
+                sound_key=SOUND,
+                status=SkipStatus.UPSTREAM_FAILED,
+                detail="upstream 'echo' did not render",
+            ),
+        )
+    )
+    assert report_from_data(report_to_data(unfinished)) == unfinished
+    parsed = report_from_data(report_to_data(value))
+    assert isinstance(parsed, CompleteReport)
+    assert not parsed.reused
+
+
+DAMAGES: list[dict[str, JsonValue]] = [
+    {"status": "partial"},
+    {"song": None},
+    {"song_sha256": None},
+    {"spans": []},
+    {"mix": None},
+    {"extra": 1},
+]
+
+
+@pytest.mark.parametrize("damage", DAMAGES, ids=str)
+def test_report_from_data_refuses_data_a_report_cannot_hold(damage: dict[str, JsonValue]) -> None:
+    data = report_to_data(complete())
+    assert isinstance(data, dict)
+    data.update(damage)
+    with pytest.raises(ValueError, match=r"must|span_dbfs|nodes"):
+        report_from_data(data)
+    data = report_to_data(incomplete())
+    assert isinstance(data, dict)
+    rest: dict[str, JsonValue] = {k: v for k, v in damage.items() if k != "mix"}
+    data.update(rest)
+    if set(damage) != {"mix"}:
+        with pytest.raises(ValueError, match=r"must|span_dbfs|nodes"):
+            report_from_data(data)
+
+
+def test_a_report_serializes_reused_out_of_its_bytes() -> None:
+    """`reused` describes the run, not the analysis, so it is not part of a record's bytes."""
+    value = replace(complete(), reused=True)
+    assert report_to_data(value) == report_to_data(complete())
+    assert report_from_data(report_to_data(value)) == complete()

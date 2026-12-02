@@ -3,6 +3,7 @@
 import dataclasses
 import re
 import tomllib
+from importlib import resources
 from pathlib import Path
 from typing import cast
 
@@ -19,7 +20,7 @@ from poser.core.graph import Graph
 from poser.core.guide import FIRST_INSTRUMENT_PLACEHOLDER
 from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
-from poser.core.ports import ResolvedSound
+from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
 from poser.core.rules import MAX_SONG_S
 from poser.core.song import Song, SongError, parse_song
@@ -162,6 +163,140 @@ def test_commands_are_project_scripts() -> None:
     assert set(commands) <= set(scripts)
 
 
+def test_the_guide_states_the_store_cleanup_liveness() -> None:
+    """The sweep's restat skip, the drafts-only analysis sweep, and what GC keeps: the records'
+    pins, the plan's, and the frozen `history/` gap."""
+    rendering = " ".join(section("Rendering").split())
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "renders nothing also cleans nothing" in rendering
+    assert "`.tmp-records-<key>" in analysis
+    assert "sweeps drafts only, never stems" in analysis
+    assert "publishes nothing skips its cleanup walks" in analysis
+    assert "no keyed record names and no current plan names" in analysis
+    assert "a record keeps until `prune-records` deletes it" in analysis
+    assert "pins every object until the record is repaired" in analysis
+    assert "mix audio is embedded in the record" in analysis
+
+
+def test_the_guide_states_the_record_lifecycle() -> None:
+    """The prune command, its default and its protected set, the mtime order and its two
+    documented ways to move, and the manual-`rm` safety note."""
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "`uv run prune-records <song>` keeps the newest `[store] keep_records`" in analysis
+    assert "3 by default; `--keep N` overrides" in analysis
+    assert "deleting the rest oldest first" in analysis
+    assert "never deletes the record `latest` links to" in analysis
+    assert "a healed record counts as newly written" in analysis
+    assert "a backup restore can scramble the order" in analysis
+    assert "content-addressed and re-publishable" in analysis
+    assert "Removing a record by hand" in analysis
+
+
+def test_the_guide_states_the_latest_restore() -> None:
+    """A failed run that publishes no record puts back the record that was current when it
+    began, and says so when that record is gone."""
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "relinks `latest` to the record that was current when the run began" in analysis
+    assert "`latest` stays absent and the run says so" in analysis
+
+
+def test_the_guide_states_the_analysis_identity_and_record_healing() -> None:
+    """What the record key digests beyond the mix and the song: the adapters' library versions,
+    so an upgrade re-analyzes; and a stored record that is damaged, which the next analysis
+    replaces instead of refusing."""
+    analysis = " ".join(section("Reading the analysis").split())
+    assert "versions of the libraries they measure and draw with" in analysis
+    assert "an upgrade never replays old numbers" in analysis
+    assert "the next analysis re-measures and replaces it" in analysis
+    assert "nondeterminism or tampering" in analysis
+
+
+def test_concurrent_rendering_is_documented() -> None:
+    """`[render] concurrency`, the dependency order it keeps, the identical-input dedup, and
+    the determinism carve-out: what a parallel render changes for a studio's reading."""
+    rendering = " ".join(section("Rendering").split())
+    assert "`[render] concurrency`" in rendering
+    assert "`concurrency = 1` renders serially" in rendering
+    assert "once the stems it reads are published" in rendering
+    assert "identical render inputs render once" in rendering
+    assert "exactly as a serial run leaves it" in rendering
+    assert "unit's own `timing` in its `meta.json`" in rendering
+    assert "wall time by design" in rendering
+
+
+def test_pooling_is_documented_as_one_request_carried_channel() -> None:
+    """The pooling paragraph states the true mechanism: workers serve a run up to
+    `[render] concurrency` per plugin-set key -- not one per plugin -- and `[render] pool =
+    false` renders fresh."""
+    guide = " ".join(GUIDE.split())
+    assert "up to `[render] concurrency` per plugin-set key" in guide
+    assert "`[render] pool = false`" in guide
+    assert "every render starts a fresh process" in guide
+    assert "one per plugin by default" not in guide
+
+
+def pedalboard_guide() -> str:
+    """The pedalboard adapter's own guide, which reads package data only."""
+    return (
+        resources.files("poser.adapters.pedalboard")
+        .joinpath("guide.md")
+        .read_text(encoding="utf-8")
+    )
+
+
+def test_the_pool_grows_lazily_and_retires_a_failed_worker() -> None:
+    """Both guides' pool paragraphs state lazy growth to the width, the derived cycle-group
+    key, and retire-on-error: what the mechanism does, not the eager pre-warm it replaced."""
+    core = " ".join(GUIDE.split())
+    assert "a key's first job starts one worker" in core
+    assert "more start only when jobs would wait" in core
+    assert "failed a job is replaced" in core
+    assert "keyed by its members' plugin identities" in core
+    adapter = " ".join(pedalboard_guide().split())
+    assert "a plugin's first render starts one worker" in adapter
+    assert "more start only when renders of the same plugin would wait" in adapter
+    assert "keyed by its members' plugin identities" in adapter
+    assert "never asked to serve another render" in adapter
+    assert "starts that many workers" not in adapter
+
+
+def test_the_concurrency_cap_claims_what_it_bounds() -> None:
+    """`default_concurrency`'s docstring states the true bound: units rendering at once, not
+    the pooled workers' idle interpreter memory, which only `[render] pool = false` removes.
+    The guide repeats no memory claim to pin."""
+    doc = " ".join((default_concurrency.__doc__ or "").split())
+    assert "bounds how many units render at once" in doc
+    assert "cost interpreter memory even while idle" in doc
+    assert "`[render] pool = false` removes even that" in doc
+    assert "memory holds" not in doc
+    assert "memory" not in " ".join(section("Rendering").split())
+
+
+def test_the_pool_crosses_the_boundary_as_a_request_value() -> None:
+    """The docstrings state the one channel: the composition builds the pool factory, the
+    render use case registers its product inside the session that closes it, and a caller
+    outside the commands passes its own pool explicitly. The adapter-facing offer is gone."""
+    from poser.adapters.pedalboard.instrument import pooled
+    from poser.core import session
+
+    module = " ".join((session.__doc__ or "").split())
+    accessor = " ".join((session.run_workers.__doc__ or "").split())
+    register = " ".join((session.register_workers.__doc__ or "").split())
+    context = " ".join((AdapterContext.__doc__ or "").split())
+    assert not hasattr(session, "offer_workers")
+    assert "the composition root builds the factory" in module
+    assert "passes its own pool to the use case explicitly" in module
+    assert "core-internal accessor" in accessor
+    assert "fresh one-shot path" in accessor
+    assert "None outside a session" in register
+    assert "closes it when the session exits" in register
+    assert "the workspace's pool factory reads it" in context
+    assert "a factory does not need it" not in context
+    factory = " ".join((pooled.__doc__ or "").split())
+    assert "offer" not in factory
+    assert "registers the factory's product" in factory
+
+
 def section(heading: str) -> str:
     """Return the text under a `##` heading, up to the next one."""
     start = LINES.index(f"## {heading}")
@@ -207,7 +342,8 @@ def test_report_fields_exist() -> None:
     names = set(first_column("Reading the analysis"))
     assert names <= fields
     assert {
-        "run",
+        "record_key",
+        "mix_key",
         "song_sha256",
         "node_key",
         "sound_key",

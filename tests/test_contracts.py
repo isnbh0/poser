@@ -121,9 +121,9 @@ class LeakingSongStore(FakeSongStore):
 
     @override
     @contextmanager
-    def write_unit(self, key: str, *, replace: bool = False) -> Generator[FakeUnitDraft]:
+    def write_unit(self, key: str) -> Generator[FakeUnitDraft]:
         error: Exception | None = None
-        with super().write_unit(key, replace=replace) as draft:
+        with super().write_unit(key) as draft:
             try:
                 yield draft
             except Exception as raised:  # noqa: BLE001 -- the broken behavior under test.
@@ -133,11 +133,11 @@ class LeakingSongStore(FakeSongStore):
 
 
 class HoardingSongStore(FakeSongStore):
-    """Keeps every unit."""
+    """Keeps every unit: its sweep ignores the plan keys it is given."""
 
     @override
-    def keep_units(self, keys: Collection[str]) -> None:
-        pass
+    def sweep(self, plan_keys: Collection[str] | None = None) -> None:
+        super().sweep()
 
 
 def broken_store(kind: type[FakeSongStore]) -> Callable[[Path], FakeRenderStore]:
@@ -166,6 +166,10 @@ class BandlessLevels:
 
 
 class BandlessMeasurer:
+    @property
+    def definition(self) -> object:
+        return {"name": "bandless", "versions": {}}
+
     def measure(self, audio: Audio) -> Levels:
         assert audio.frames
         return cast("Levels", BandlessLevels())
@@ -204,7 +208,7 @@ def test_contracts_can_fail(tmp_path: Path) -> None:
         )
     cases = [
         (LeakingSongStore, "an exception left a unit"),
-        (HoardingSongStore, "kept a unit outside the keys"),
+        (HoardingSongStore, "kept a unit outside the records and the plan"),
     ]
     for index, (kind, message) in enumerate(cases):
         with pytest.raises(AssertionError, match=message):

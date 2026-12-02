@@ -6,7 +6,7 @@ Only schema-owned artifact locations are portable.
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -25,6 +25,7 @@ from poser.core.ports import (
     Scratch,
     SongBusyError,
     SongFormat,
+    WorkerPool,
 )
 from poser.core.rendering import (
     Notify,
@@ -245,12 +246,12 @@ class PublishedDelivery:
         if not manifest.is_file() or sha256(manifest.read_bytes()) != self.manifest_sha256:
             raise ValueError("published delivery requires its verified manifest")
         data = json.loads(manifest.read_bytes())
-        if not isinstance(data, dict) or data.get("schema_version") != 2:
-            raise ValueError("published delivery requires schema version 2")
+        if not isinstance(data, dict) or data.get("schema_version") != 3:
+            raise ValueError("published delivery requires schema version 3")
         required_fields = {
             "schema_version",
             "song_id",
-            "run",
+            "record_key",
             "song_sha256",
             "sources",
             "artifacts",
@@ -265,7 +266,10 @@ class PublishedDelivery:
         artifacts, sources = data.get("artifacts"), data.get("sources")
         if not isinstance(artifacts, dict) or not isinstance(sources, dict) or not sources:
             raise ValueError("published delivery requires source and artifact hashes")
-        if data.get("run") != self.report.run or data.get("song_sha256") != self.report.song_sha256:
+        if (
+            data.get("record_key") != self.report.record_key
+            or data.get("song_sha256") != self.report.song_sha256
+        ):
             raise ValueError("published delivery analysis identity does not match")
         song_id = data.get("song_id")
         if not isinstance(song_id, str) or f"source/{song_id}" not in sources:
@@ -334,9 +338,9 @@ def _bundle(
     if configuration_bytes is None:
         raise ValueError("configuration snapshot has no bytes")
     manifest: dict[str, JsonValue] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "song_id": str(song_id),
-        "run": report.run,
+        "record_key": report.record_key,
         "song_sha256": report.song_sha256,
         "sources": sources,
         "artifacts": {path.as_posix(): sha256(data) for path, data in files.items()},
@@ -375,10 +379,13 @@ def export_song(
     scratch: Scratch,
     force: bool,
     notify: Notify = ignore_progress,
+    workers_factory: Callable[[], WorkerPool] | None = None,
 ) -> DeliveryResult:
     """Load once inside one session, render/analyze it, then stage and publish its evidence.
 
-    Each rendering of a track again after a late start is reported to `notify` as one line."""
+    The render's pool comes from `workers_factory`, registered once per run inside the song
+    session exactly as `render_song` registers one. Each rendering of a track again after a
+    late start is reported to `notify` as one line."""
     try:
         if not any(inputs.song.path.suffix in fmt.suffixes for fmt in formats):
             return InvalidInput(f"unsupported song suffix: {inputs.song.path.suffix}")
@@ -387,7 +394,7 @@ def export_song(
             if changed := inputs.changed():
                 return InputsChanged(f"inputs changed: {', '.join(map(str, changed))}")
             loaded = load_song(inputs.song.path, formats)
-            results = _render(
+            results, _ = _render(
                 loaded,
                 store,
                 instruments,
@@ -396,6 +403,7 @@ def export_song(
                 scratch=scratch,
                 force=force,
                 notify=notify,
+                workers_factory=workers_factory,
             )
             # A silent stem fails export as well as a node without one.
             failed = [
@@ -420,10 +428,12 @@ def export_song(
                 audio_files,
                 record_writer,
                 tools,
+                workers_factory=workers_factory,
+                notify=notify,
             )
             if not isinstance(report, CompleteReport) or report_failed(report):
-                return AnalysisFailed(f"analysis run {report.run} failed")
-            record = store.record_path(report.run)
+                return AnalysisFailed(f"analysis record {report.record_key[:8]} failed")
+            record = store.record_path(report.record_key)
             if not (record / report.mix.path).is_file():
                 return AnalysisFailed(f"reported mix is missing: {record / report.mix.path}")
             files = _bundle(inputs, report, record, poser_version, song_id)

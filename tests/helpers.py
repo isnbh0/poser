@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 from pedalboard.io import ReadableAudioFile
 
-from poser.adapters import isolation
 from poser.adapters.pedalboard import worker as pedalboard_worker
 from poser.adapters.pedalboard.formats import PRESET_FORMATS
 from poser.adapters.pedalboard.instrument import PedalboardInstrument
@@ -27,6 +26,7 @@ from poser.core.graph import Graph
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.names import SongId
+from poser.core.ports import WorkerReport
 from poser.core.rendering import TrackResult, render_song
 from poser.core.report import Report
 from poser.core.song import Song
@@ -215,7 +215,7 @@ def assert_sine_saw_pair(sine: HarmonicMetrics, saw: HarmonicMetrics) -> None:
     assert saw.h2_db > -15, f"harmonic class: expected saw H2 > -15 dB, got {saw.h2_db:.2f}"
 
 
-def render_without_restoring_state(job: JsonValue, report: isolation.Report) -> JsonValue:
+def render_without_restoring_state(job: JsonValue, report: WorkerReport) -> JsonValue:
     """Child-only counterfactual: omit raw_state assignment, retaining the original render job.
 
     Import this target via inherited PYTHONPATH. Keeping nonempty state in render_job preserves

@@ -3,6 +3,8 @@
 import hashlib
 import json
 import math
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -13,7 +15,7 @@ from workspaces import CommandWorkspace, make_workspace, write_script_song, writ
 
 from poser.adapters.song_formats import SONG_FORMATS
 from poser.adapters.wav import WavAudioFiles
-from poser.cli import analyze, check, guide, init_workspace, render, sounds
+from poser.cli import analyze, check, guide, init_workspace, prune_records, render, sounds
 from poser.cli.common import (
     EXIT_ALL_PASS,
     EXIT_BAD_CONFIG,
@@ -68,7 +70,11 @@ def test_render_prints_the_table(
         ("bass", "rendered", "-", "-6.0", str(stem(workspace, "bass"))),
         ("lead", "rendered", "-", "-6.0", str(stem(workspace, "lead"))),
     ]
-    assert out(capsys) == "\n".join(align_rows(rows)) + "\n"
+    lines = out(capsys).splitlines()
+    assert re.fullmatch(
+        r"rendered 2 units \(5\.0s audio\) in \d+\.\ds \(\d+\.\dx realtime\)", lines[0]
+    )
+    assert lines[1 : 1 + len(rows)] == align_rows(rows)
     assert stem(workspace, "lead").is_file()
 
 
@@ -130,7 +136,7 @@ def test_render_caches_then_force_renders_again(
     capsys.readouterr()
 
     assert render.main([SONG]) == EXIT_ALL_PASS
-    assert out(capsys).splitlines()[1].split()[:3] == ["lead", "rendered", "yes"]
+    assert out(capsys).splitlines()[2].split()[:3] == ["lead", "rendered", "yes"]
     render.main([SONG, "--json"])
     assert [result["cached"] for result in json.loads(out(capsys))] == [True]
     render.main([SONG, "--json", "--force"])
@@ -158,8 +164,8 @@ def test_render_failure_exits_one_with_its_detail(
     assert render.main([SONG]) == EXIT_SOME_FAILED
 
     lines = out(capsys).splitlines()
-    assert lines[1].split() == ["lead", "crashed", "-", "-", "-"]
-    assert lines[2] == "lead: it crashed"
+    assert lines[2].split() == ["lead", "crashed", "-", "-", "-"]
+    assert lines[3] == "lead: it crashed"
 
 
 def test_render_prints_a_line_for_each_retry_of_a_late_start(
@@ -289,11 +295,13 @@ def test_analyze_prints_the_report_and_keeps_a_record(
 
     report = json.loads(out(capsys))
     assert report["song"] == "tune"
-    assert report["run"] == 1
+    assert len(report["record_key"]) == 64
+    assert report["record_key"] != report["mix_key"]
+    assert "run" not in report
     (node,) = report["nodes"]
     assert node["status"] == "analyzed"
     assert report["mix"] is not None
-    record = workspace.renders / SONG / "history" / "1"
+    record = workspace.renders / SONG / "records" / report["record_key"]
     song_bytes = (record / "song.yaml").read_bytes()
     assert b"\r" not in song_bytes
     assert hashlib.sha256(song_bytes).hexdigest() == report["song_sha256"]
@@ -322,8 +330,26 @@ def test_analyze_table_has_a_mix_row(
     ]
     assert lines[1].split()[:3] == ["lead", "analyzed", "0.0"]
     assert lines[2].split()[:3] == ["[mix]", "written", "-"]
-    assert lines[3] == f"record: {workspace.renders / SONG / 'history' / '1'}"
+    (record,) = (workspace.renders / SONG / "records").iterdir()
+    assert lines[3] == f"record: {record}"
     assert len(lines) == 4
+
+
+def test_an_unchanged_song_prints_the_stored_report_unchanged(
+    workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_song(workspace.root / SONG, ("lead", "synth:lead"))
+    render.main([SONG])
+    assert analyze.main([SONG, "--json"]) == EXIT_ALL_PASS
+    capsys.readouterr()
+
+    assert analyze.main([SONG]) == EXIT_ALL_PASS
+
+    lines = out(capsys).splitlines()
+    (record,) = (workspace.renders / SONG / "records").iterdir()
+    assert lines[-2] == f"record: {record}"
+    assert lines[-1] == f"analysis unchanged (record {record.name[:8]})"
+    assert len(lines) == 5
 
 
 def test_an_unrendered_node_fails_the_analysis(
@@ -332,12 +358,12 @@ def test_an_unrendered_node_fails_the_analysis(
     write_song(workspace.root / SONG, ("lead", "synth:lead"))
 
     assert analyze.main([SONG]) == EXIT_SOME_FAILED
-
     lines = out(capsys).splitlines()
     assert lines[1].split() == ["lead", "not_rendered", "0.0", "-", "-", "-", "-"]
     assert lines[2].split() == ["[mix]", "not_written", "-", "-", "-", "-", "-"]
     assert lines[3] == "lead: render-song has not rendered this node's current inputs"
-    assert lines[4] == f"record: {workspace.renders / SONG / 'history' / '1'}"
+    (draft,) = (workspace.renders / SONG / "records").glob(".tmp-records-*")
+    assert lines[4] == f"record: draft {draft.name[13:21]} (swept by the next analysis)"
     assert len(lines) == 5
 
 
@@ -355,6 +381,114 @@ def test_an_unplannable_node_reports_render_songs_status(
     assert lines[2].split() == ["pad", "unknown_sound", "0.0", "-", "-", "-", "-"]
     assert lines[3].split()[:2] == ["[mix]", "not_written"]
     assert lines[4] == "pad: no instrument 'nowhere' in poser.toml"
+
+
+# prune-records
+
+
+def published_records(workspace: CommandWorkspace) -> list[Path]:
+    """The song's published record directories, not the drafts."""
+    return sorted(
+        path
+        for path in (workspace.renders / SONG / "records").iterdir()
+        if not path.name.startswith(".")
+    )
+
+
+def make_records(workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]) -> list[str]:
+    """Render and analyze three song variants, giving the store three complete records, and
+    fix their mtimes ascending in publish order so prune's order is deterministic."""
+    keys = []
+    for index, velocity in enumerate((100, 90, 80)):
+        write_song(workspace.root / SONG, ("lead", "synth:lead"), velocity=velocity)
+        assert render.main([SONG]) == EXIT_ALL_PASS
+        capsys.readouterr()
+        assert analyze.main([SONG, "--json"]) == EXIT_ALL_PASS
+        key = json.loads(out(capsys))["record_key"]
+        keys.append(key)
+        os.utime(records_of(workspace) / key, (1_000_000_000 + index, 1_000_000_000 + index))
+    capsys.readouterr()
+    return keys
+
+
+def records_of(workspace: CommandWorkspace) -> Path:
+    return workspace.renders / SONG / "records"
+
+
+def test_prune_records_keeps_the_newest_and_names_what_it_kept_and_pruned(
+    workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keys = make_records(workspace, capsys)
+
+    assert prune_records.main([SONG, "--keep", "1"]) == EXIT_ALL_PASS
+
+    lines = out(capsys).splitlines()
+    # `--keep 1` keeps the newest record alone, and it is the one `latest` names; the other
+    # two are pruned, oldest first.
+    assert lines == [f"kept {keys[2]}", f"pruned {keys[0]}", f"pruned {keys[1]}"]
+    assert not (records_of(workspace) / keys[0]).is_dir()
+    assert not (records_of(workspace) / keys[1]).is_dir()
+    assert (records_of(workspace) / keys[2]).is_dir()
+
+
+def test_prune_records_defaults_to_the_config_s_keep_records(
+    workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keys = make_records(workspace, capsys)
+    workspace.write_config(
+        """
+        [instruments.synth]
+        adapter = "{module}:instrument"
+        presets = ["lead", "pad"]
+
+        [store]
+        keep_records = 2
+        """
+    )
+
+    assert prune_records.main([SONG]) == EXIT_ALL_PASS
+
+    lines = out(capsys).splitlines()
+    assert sum(line.startswith("kept ") for line in lines) == 2
+    assert sum(line.startswith("pruned ") for line in lines) == 1
+    assert len(published_records(workspace)) == 2
+    assert f"pruned {keys[0]}" in lines
+
+
+def test_prune_records_refuses_a_keep_below_one(
+    workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_records(workspace, capsys)
+
+    assert prune_records.main([SONG, "--keep", "0"]) == EXIT_BAD_CONFIG
+
+    assert "--keep must be a whole number of at least one" in capsys.readouterr().err
+    assert len(published_records(workspace)) == 3
+
+
+def test_prune_records_says_when_a_song_holds_no_records(
+    workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_song(workspace.root / SONG, ("lead", "synth:lead"))
+    assert render.main([SONG]) == EXIT_ALL_PASS
+    capsys.readouterr()
+
+    assert prune_records.main([SONG]) == EXIT_ALL_PASS
+
+    assert out(capsys).splitlines() == ["nothing to prune: the song holds no records"]
+
+
+def test_prune_records_errors_cleanly_for_a_song_outside_the_workspace(
+    workspace: CommandWorkspace,
+    tmp_path_factory: pytest.TempPathFactory,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    song = write_song(elsewhere / "tune.yaml", ("lead", "synth:lead"))
+
+    assert prune_records.main([str(song)]) == EXIT_BAD_CONFIG
+
+    assert capsys.readouterr().err.startswith("prune-records: ")
 
 
 # check-instruments

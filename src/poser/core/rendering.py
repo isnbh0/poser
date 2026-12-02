@@ -12,14 +12,21 @@ nothing. A track whose sound begins late after its first note is rendered again,
 `RENDER_ATTEMPTS` times, because a plugin that loads its samples in the background can miss notes
 played before they arrive. If every attempt starts late by the same amount, the start is the
 sound's own and the track renders; if by different amounts, the track fails as `late_start`.
-Units render in plan order, every upstream unit first, so every upstream stem a unit reads was
-published or found in the same run. A feedback graph's cycle groups render one job per group,
-stepped through fixed blocks with previous-block feedback buffers that live in the job.
+Units whose inputs are ready render concurrently, up to the run's concurrency, and every unit
+waits for its upstream units first, so every upstream stem a unit reads was published or found in
+the same run before the unit starts. Units with the same key — identical render inputs — render
+once under a per-key lock, and every unit of them consumes the published key. A feedback graph's
+cycle groups render one job per group, stepped through fixed blocks with previous-block feedback
+buffers that live in the job.
 """
 
+import threading
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -42,6 +49,7 @@ from poser.core.planning import (
     EffectUnit,
     GroupUnit,
     Plan,
+    Planned,
     ResolvedEffectNode,
     TrackUnit,
     Unit,
@@ -65,9 +73,17 @@ from poser.core.ports import (
     Scratch,
     SongStore,
     StoredUnit,
+    WorkerPool,
+    _finite,
+    _require,
+    default_concurrency,
 )
-from poser.core.session import song_session
-from poser.core.song import is_number
+from poser.core.session import (
+    register_workers,
+    restore_latest,
+    run_workers,
+    song_session,
+)
 from poser.core.statuses import RenderFailureStatus, SkipStatus, SoundFailureStatus, StemStatus
 
 # How many times a track is rendered when its first note comes out silent.
@@ -81,6 +97,36 @@ type Notify = Callable[[str], None]
 
 def ignore_progress(_: str) -> None:
     """Drop a progress line."""
+
+
+@dataclass(frozen=True)
+class RenderTiming:
+    """What one render measured of itself: the units it rendered, how long their audio lasts
+    together, and its own wall time."""
+
+    published: int
+    audio_seconds: float
+    wall_seconds: float
+
+
+def render_summary(timing: RenderTiming) -> str:
+    """The one line a render prints about its timing: `rendered N units (X.Xs audio) in Y.Ys
+    (Z.Zx realtime)`."""
+    ratio = timing.audio_seconds / timing.wall_seconds if timing.wall_seconds > 0.0 else 0.0
+    return (
+        f"rendered {timing.published} units ({timing.audio_seconds:.1f}s audio) "
+        f"in {timing.wall_seconds:.1f}s ({ratio:.1f}x realtime)"
+    )
+
+
+def unit_seconds(unit: Planned) -> float:
+    """How long one of the unit's renders lasts, in seconds: every output of a unit is as long
+    as the unit's input."""
+    match unit:
+        case TrackUnit():
+            return unit.input.performance.samples / SAMPLE_RATE
+        case _:
+            return unit.input.frames / SAMPLE_RATE
 
 
 def late_start_s(samples: np.ndarray, performance: Performance) -> float | None:
@@ -112,16 +158,11 @@ class Rendered:
     cached: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.track, NodeName):
-            raise ValueError(f"Rendered.track must be a NodeName, got {self.track!r}")
-        if not isinstance(self.status, StemStatus):
-            raise ValueError(f"Rendered.status must be a StemStatus, got {self.status!r}")
-        if not is_number(self.peak_dbfs):
-            raise ValueError(f"Rendered.peak_dbfs must be a finite number, got {self.peak_dbfs!r}")
-        if not isinstance(self.stem, Path):
-            raise ValueError(f"Rendered.stem must be a Path, got {self.stem!r}")
-        if not isinstance(self.cached, bool):
-            raise ValueError(f"Rendered.cached must be a bool, got {self.cached!r}")
+        _require("Rendered", "track", self.track, NodeName)
+        _require("Rendered", "status", self.status, StemStatus)
+        _finite("Rendered", "peak_dbfs", self.peak_dbfs)
+        _require("Rendered", "stem", self.stem, Path)
+        _require("Rendered", "cached", self.cached, bool)
 
 
 @dataclass(frozen=True)
@@ -203,9 +244,28 @@ class _RenderRun:
     notify: Notify
     scratch: Scratch
     results: dict[NodeName, TrackResult] = field(default_factory=dict[NodeName, TrackResult])
+    workers: WorkerPool | None = None
+    """The run's resolved pool: the caller's explicit one, else the registered factory's
+    product, else None for the fresh one-shot path."""
     published: set[str] = field(default_factory=set[str])
     """Keys published by this run, which a unit with an identical input reuses even when
     forced."""
+    removed: set[str] = field(default_factory=set[str])
+    """Keys this run deleted, as a failed forced render does; the store changed, so its
+    cleanup walks are due however few publishes it made."""
+    finds: dict[str, StoredUnit | None] = field(default_factory=dict[str, StoredUnit | None])
+    """The store's answers to `find`, memoized for the run. A publish overwrites the entry with
+    a fresh lookup, so a memoized miss never outlives the write that answers it."""
+    locks: dict[str, threading.Lock] = field(default_factory=dict[str, threading.Lock])
+    """One lock per unit key, made on first use: identical-input units render one after the
+    other under it, so only the first renders and the rest find its unit."""
+
+
+def _find(run: _RenderRun, key: str) -> StoredUnit | None:
+    """The published unit with this key, asked of the store once per run."""
+    if key not in run.finds:
+        run.finds[key] = run.store.find(key)
+    return run.finds[key]
 
 
 def render_song(
@@ -219,23 +279,39 @@ def render_song(
     scratch: Scratch,
     force: bool,
     notify: Notify = ignore_progress,
+    print_summary: bool = True,
+    concurrency: int | None = None,
+    workers: WorkerPool | None = None,
+    workers_factory: Callable[[], WorkerPool] | None = None,
 ) -> list[TrackResult]:
     """Render each unit whose key the store does not hold, or every unit if forced.
 
-    The song's effect references are checked against the configured recipes first. Units render
-    in plan order, every upstream unit first, so a unit reads stems its run just wrote or found
-    current. A feedback graph's cycle group renders as one job, stepped through fixed blocks,
+    The run's renders are served through `workers`, the caller's own pool, when given; else
+    the pool `workers_factory` builds is registered once per run inside the song session,
+    which closes it; with neither, they are served through any pool already registered, and
+    none takes the fresh one-shot path. `[render] pool = false` reaches this use case as no
+    factory at all, so the decision lives at the composition boundary.
+
+    The song's effect references are checked against the configured recipes first. Units whose
+    upstream stems are ready render concurrently, up to `concurrency` at a time, or the
+    machine's CPU count capped at four when None; a unit starts only after every unit it reads
+    stems from has finished, so a unit reads stems its run just wrote or found current. Units
+    with the same key render once, and every node of them consumes the published key. A
+    feedback graph's cycle group renders as one job, stepped through fixed blocks,
     under its adapter's time limits for the whole job. Every adapter sets its own limits. A node
     whose upstream did not produce a stem is not rendered, and a group none of whose external
     inputs are met fails whole. Each rendering of a track again after a
-    late start is reported to `notify` as one line. Raises SongError for a track or node naming
+    late start is reported to `notify` as one line. Unless `print_summary` is false, one summary
+    line, `rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`, is printed for the units this
+    run rendered; `render-song --json` passes false, so its stdout stays machine-readable.
+    Raises SongError for a track or node naming
     an unknown effect recipe, SongBusyError when another run holds the song's lock, and
     ValueError when the store's stem suffix differs from the audio files' or a node's inputs do
     not sum to finite audio.
     """
     require_stem_format(renders, audio_files)
     with song_session(renders, song_id) as store:
-        return _render(
+        results, timing = _render(
             loaded,
             store,
             instruments,
@@ -244,7 +320,13 @@ def render_song(
             scratch=scratch,
             force=force,
             notify=notify,
+            concurrency=concurrency,
+            workers=workers,
+            workers_factory=workers_factory,
         )
+    if print_summary:
+        print(render_summary(timing))
+    return results
 
 
 def _render(
@@ -257,34 +339,157 @@ def _render(
     scratch: Scratch,
     force: bool,
     notify: Notify,
-) -> list[TrackResult]:
-    """Render inside a caller-owned song session; never acquire a second lock."""
+    concurrency: int | None = None,
+    workers: WorkerPool | None = None,
+    workers_factory: Callable[[], WorkerPool] | None = None,
+) -> tuple[list[TrackResult], RenderTiming]:
+    """Render inside a caller-owned song session; never acquire a second lock. Returns the
+    results with the run's timing: the units it published, their audio's total length, and the
+    run's wall time. A run that raises, or reports failed nodes, and publishes nothing relinks
+    `latest` to the record the session opened with, so the store is left as it began."""
+    if concurrency is None:
+        concurrency = default_concurrency()
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise ValueError(f"concurrency must be a whole number of at least one, got {concurrency!r}")
+    # One pool decision per run: the caller's explicit pool wins; else the factory's product
+    # is registered with the session, which owns and closes it; else whatever is registered
+    # already -- normally None, the fresh one-shot path.
+    if workers is not None:
+        pool = workers
+    elif workers_factory is not None:
+        pool = register_workers(workers_factory)
+    else:
+        pool = run_workers()
+    began = perf_counter()
     loaded.check_effects([*effects])
     graph = loaded.graph
     planned = plan(graph, resolve_all(graph, instruments, effects))
     store.sweep()
-    # Results from older stems must not survive a render.
-    store.clear_latest()
-    run = _RenderRun(planned, store, audio_files, force, notify, scratch)
-    for unit in planned.units:
-        for result in _render_unit(run, unit):
-            run.results[result.track] = result
-    store.keep_units(planned.keys())
-    return list(run.results.values())
+    run = _RenderRun(planned, store, audio_files, force, notify, scratch, workers=pool)
+    # Restat: a run whose every planned unit the store already holds whole is a no-op — it
+    # publishes nothing and changes nothing, so the record `latest` names is still current and
+    # the cleanup walks wait for a run that changes the store. Any other run may supersede
+    # stems, so `latest` is cleared before any of them render. The session captured its key
+    # when it opened, so a run that then fails or reports failures and publishes nothing
+    # relinks it, leaving the store as it began.
+    all_current = all(
+        (stored := _find(run, unit.key)) is not None and len(stored.stems()) == len(unit.nodes)
+        for unit in planned.units
+        if not isinstance(unit, Unplanned)
+    )
+    if run.force or not all_current:
+        store.clear_latest()
+    try:
+        timed = _render_all(run, concurrency)
+        if run.published or run.removed:
+            # The store's keys changed: collect every object neither a keyed record nor this
+            # plan names. The records pin the stems they analyzed; the plan pins the fresh
+            # ones. Every unit has joined by here, so no unit's draft is in flight while the
+            # store walks.
+            store.sweep(planned.keys())
+    except BaseException:
+        restore_latest(store, notify)
+        raise
+    wall_seconds = perf_counter() - began
+    rendered = [
+        unit for unit, _ in timed if not isinstance(unit, Unplanned) and unit.key in run.published
+    ]
+    timing = RenderTiming(len(rendered), sum(unit_seconds(unit) for unit in rendered), wall_seconds)
+    # The results come back in the plan's order, not completion order, so a run's report reads
+    # the same whichever units finished first.
+    ordered = [run.results[name] for unit in planned.units for name in unit.nodes]
+    if any(isinstance(result, NotRendered) for result in ordered):
+        restore_latest(store, notify)
+    return ordered, timing
+
+
+def _render_all(run: _RenderRun, concurrency: int) -> list[tuple[Unit, float]]:
+    """Render the plan's units on an executor of `concurrency` threads, every unit only after
+    the units it reads stems from, and return one wall time per unit.
+
+    The plan's units are already in dependency order, so the scheduler counts each unit's
+    unfinished upstream units and submits it when its count reaches zero; a finished unit frees
+    the units that read from it. A unit whose upstream failed still runs and reports the
+    failure under its own names, and a unit whose key another unit of this run is rendering
+    waits on their shared lock, re-checks the store, and reports the published unit as found.
+    A unit that raises propagates here after the executor's in-flight jobs have finished, and
+    the units it left unsubmitted never ran, as a serial run's exception leaves them.
+    """
+    pending = [0] * len(run.plan.units)
+    dependents: dict[int, list[int]] = {}
+    unit_at = {id(unit): index for index, unit in enumerate(run.plan.units)}
+    for index, unit in enumerate(run.plan.units):
+        for name in unit.nodes:
+            for source in run.plan.upstream[name]:
+                upstream, _ = run.plan.place(source)
+                if upstream is unit:
+                    # A cycle group reads its own members' blocks, not their units' results.
+                    continue
+                pending[index] += 1
+                dependents.setdefault(unit_at[id(upstream)], []).append(index)
+    ready = deque(index for index, count in enumerate(pending) if count == 0)
+    timed: list[tuple[Unit, float]] = []
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        running: dict[Future[tuple[tuple[TrackResult, ...], float]], int] = {}
+        while ready or running:
+            while ready:
+                index = ready.popleft()
+                job = executor.submit(_timed_unit, run, run.plan.units[index])
+                running[job] = index
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            # Applied in plan order, so the run's own bookkeeping reads the same whichever job
+            # finished first; each unit's results name its own nodes only.
+            for future in sorted(done, key=lambda item: running[item]):
+                index = running.pop(future)
+                results, seconds = future.result()
+                timed.append((run.plan.units[index], seconds))
+                for result in results:
+                    run.results[result.track] = result
+                for follower in dependents.pop(index, ()):
+                    pending[follower] -= 1
+                    if pending[follower] == 0:
+                        ready.append(follower)
+    return timed
+
+
+def _timed_unit(run: _RenderRun, unit: Unit) -> tuple[tuple[TrackResult, ...], float]:
+    """One unit's job: its results, and the job's wall time. A sleeping retry of a late start
+    holds this unit's executor slot, as it holds one worker; the run goes on without it."""
+    began = perf_counter()
+    results = _render_unit(run, unit)
+    return results, perf_counter() - began
 
 
 def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
-    """Return one result per node of the unit, in the unit's node order."""
+    """Return one result per node of the unit, in the unit's node order.
+
+    Safe beside any other unit's job: a planned unit renders under its key's lock, so units
+    with identical inputs — the same key — render one after the other and only the first
+    renders; the rest find its unit published and report it as found, exactly as a serial
+    run's second identical unit does. The lock also keeps two same-key units from drafting one
+    `objects/<key>/` directory at once, which the store's immutability refusal would make loud
+    but wasteful.
+    """
     if (skipped := _upstream_skips(run, unit)) is not None:
         # An upstream left no stem, so this unit's inputs cannot be met this run.
         return skipped
     if isinstance(unit, Unplanned):
         failures = ((name, *unit.failure_of(name)) for name in unit.nodes)
         return tuple(NotRendered(name, status, detail) for name, status, detail in failures)
-    stored = run.store.find(unit.key)
+    with run.locks.setdefault(  # `dict.setdefault` is atomic: concurrent first-comers share
+        unit.key,
+        threading.Lock(),  # one lock, and the lock outlives every waiter's need.
+    ):
+        return _render_input(run, unit)
+
+
+def _render_input(run: _RenderRun, unit: Planned) -> tuple[TrackResult, ...]:
+    """Render one planned unit whose upstream stems are ready, under its key's lock."""
+    stored = _find(run, unit.key)
     current = not run.force or unit.key in run.published
     if current and stored is not None and len(stored.stems()) == len(unit.nodes):
         return _cached(unit.nodes, stored)
+    began = perf_counter()
     rendered: tuple[Audio, ...] | _Failed
     match unit:
         case GroupUnit():
@@ -296,12 +501,27 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
         case DelayUnit():
             rendered = _one(_render_delay_node(run, unit))
     if isinstance(rendered, _Failed):
-        # A failed unit leaves nothing under its key, even a unit a forced render meant to
-        # replace, so a later run renders it again.
+        # A failed unit leaves nothing under its key, so a unit a forced render meant to
+        # measure again is removed, and a later run renders it again -- unless the store
+        # refuses, because a keyed record pins the key: the record's stems must not dangle,
+        # so the unit keeps them and the next analysis reads them from the store. An
+        # unreadable report pins every key, as the sweep's liveness does. Each node's
+        # failure is already reported below.
         if stored is not None:
-            run.store.remove_unit(unit.key)
+            try:
+                run.store.remove_unit(unit.key)
+            except ValueError:
+                pass  # A pinned stem keeps: the store, not the caller, upholds the law.
+            else:
+                run.removed.add(unit.key)
         return tuple(NotRendered(name, rendered.status, rendered.detail) for name in unit.nodes)
-    return _publish(run, unit.key, unit.nodes, rendered, replace=stored is not None)
+    return _publish(
+        run,
+        unit.key,
+        unit.nodes,
+        rendered,
+        seconds=perf_counter() - began,
+    )
 
 
 @dataclass(frozen=True)
@@ -322,14 +542,17 @@ def _publish(
     nodes: tuple[NodeName, ...],
     outputs: tuple[Audio, ...],
     *,
-    replace: bool,
+    seconds: float,
 ) -> tuple[TrackResult, ...]:
     """Write a unit's finished renders as its stems, publish them under its key, and report them.
 
-    `replace` swaps out a unit the store already holds under the key, which a forced render or an
-    incomplete stored unit needs.
+    Bytes under a key never change: identical stems are a no-op and different ones are refused by
+    the store. `seconds` is the unit's render wall time, kept with its audio's duration in the
+    published unit's metadata. The find after publishing refreshes the run's memo with a fresh
+    lookup and raises on a miss, so a memoized pre-publish miss never survives a publish.
     """
-    with run.store.write_unit(key, replace=replace) as draft:
+    with run.store.write_unit(key) as draft:
+        draft.time(seconds, outputs[0].frames / SAMPLE_RATE)
         for index, audio in enumerate(outputs):
             run.audio_files.write(draft.stem_path(index), audio)
             peak = measure_peak_dbfs(audio.samples)
@@ -338,6 +561,7 @@ def _publish(
     stored = run.store.find(key)
     if stored is None:
         raise RuntimeError(f"the store did not publish unit {key}")
+    run.finds[key] = stored
     run.published.add(key)
     return tuple(
         Rendered(name, meta.status, meta.peak_dbfs, stored.stem_path(index))
@@ -467,6 +691,7 @@ def _run_group(
             members=tuple(members),
             wires=unit.input.wires,
             outputs=tuple((name, Path(directory) / f"{name}.npy") for name in unit.nodes),
+            workers=run.workers,
         )
         failure = runner.render_group(request)
         if failure is not None:
@@ -488,7 +713,7 @@ def _read_stem(run: _RenderRun, ref: StemRef, frames: int) -> Audio:
 
     Units render after their upstream units, so the upstream unit exists; a missing one is a bug.
     """
-    stored = run.store.find(ref.unit_key)
+    stored = _find(run, ref.unit_key)
     if stored is None:
         raise RuntimeError(f"upstream unit {ref.unit_key} is not in the store")
     return run.audio_files.read(stored.stem_path(ref.index), frames)
@@ -545,7 +770,7 @@ def _render_track_node(run: _RenderRun, unit: TrackUnit) -> Audio | _Failed:
         lateness: list[float] = []
         while True:
             path = Path(directory) / f"audio-{attempt}.npy"
-            request = RenderRequest(sound, performance, path, attempt=attempt)
+            request = RenderRequest(sound, performance, path, attempt=attempt, workers=run.workers)
             failure = adapter.render(request)
             if isinstance(failure, RenderFailure):
                 return _Failed(failure.status, failure.detail)
@@ -597,7 +822,9 @@ def _render_effect_node(run: _RenderRun, unit: EffectUnit) -> Audio | _Failed:
     except AudioFileError as error:
         return _Failed(RenderFailureStatus.CRASHED, f"upstream wrote unusable audio: {error}")
     with run.scratch.directory() as directory:
-        request = EffectRenderRequest(audio, recipe, Path(directory) / "audio.npy", control=control)
+        request = EffectRenderRequest(
+            audio, recipe, Path(directory) / "audio.npy", control=control, workers=run.workers
+        )
         failure = adapter.render(request)
         if isinstance(failure, RenderFailure):
             return _Failed(failure.status, failure.detail)

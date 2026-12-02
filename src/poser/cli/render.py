@@ -116,8 +116,12 @@ def main(argv: list[str] | None = None) -> int:
             audio_files,
             effects=effects,
             scratch=composition.context.scratch,
+            concurrency=composition.context.concurrency,
+            workers_factory=composition.workers_factory(),
             force=args.force,
             notify=progress(PROG),
+            # `--json` keeps stdout machine-readable, so it prints no summary line.
+            print_summary=not args.json,
         )
     except SongError as error:
         fail(PROG, error)

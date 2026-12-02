@@ -4,21 +4,23 @@ Every request and result type here is a frozen dataclass that checks its rules i
 so a value that crosses a port is checked once, when it is built. Audio crosses as `Audio`,
 adapter-owned payloads as `Json`, names as name types, and failure statuses as exact enums, and
 every collection is a tuple, so nothing a receiver does to a value can change what another sees.
+
+`Audio`, `Performance`, and `Levels` are imported under `TYPE_CHECKING` and in the constructors
+that check for them, so a plugin-free command can import the ports without loading numpy.
 """
 
 import math
+import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
-from poser.core.audio import Audio
 from poser.core.evidence import PitchTally
 from poser.core.graph import Graph, Wire
-from poser.core.jsonvalue import Json
+from poser.core.jsonvalue import Json, JsonValue
 from poser.core.names import Identifier, NodeName, SongId, Suffix
-from poser.core.performance import Performance, PitchSupport
 from poser.core.piano_roll import PianoRoll
 from poser.core.reading import (
     Agrees,
@@ -29,8 +31,7 @@ from poser.core.reading import (
     ScoreRequest,
     Unchecked,
 )
-from poser.core.report import Levels
-from poser.core.song import Song, is_int, is_number
+from poser.core.song import Song, is_number
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import (
     CORE_RENDER_FAILURES,
@@ -38,6 +39,12 @@ from poser.core.statuses import (
     SoundFailureStatus,
     StemStatus,
 )
+from poser.core.watching import Watch
+
+if TYPE_CHECKING:
+    from poser.core.audio import Audio
+    from poser.core.performance import Performance, PitchSupport
+    from poser.core.report import Levels
 
 
 def _require(
@@ -51,6 +58,18 @@ def _require(
 def _text(owner: str, field: str, value: object) -> None:
     if not (isinstance(value, str) and value):
         raise ValueError(f"{owner}.{field} must be non-empty text, got {value!r}")
+
+
+def _int(owner: str, field: str, value: object) -> None:
+    """Check a positive-int field: a whole number of at least one, and a bool never."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{owner}.{field} must be a positive int, got {value!r}")
+
+
+def _finite(owner: str, field: str, value: object) -> None:
+    """Check a finite-number field, so a nan or an infinity cannot pass for a measurement."""
+    if not is_number(value):
+        raise ValueError(f"{owner}.{field} must be a finite number, got {value!r}")
 
 
 def _tuple_of[T](owner: str, field: str, value: object, kind: type[T]) -> tuple[T, ...]:
@@ -142,7 +161,7 @@ class AudioFiles(Protocol):
         """Stems are named `<track><suffix>`."""
         ...
 
-    def read(self, path: Path, frames: int) -> Audio:
+    def read(self, path: Path, frames: int) -> "Audio":
         """Read stem-format audio of `frames` frames.
 
         Raises AudioFileError when the file is missing, unreadable, at another sample rate or
@@ -150,7 +169,7 @@ class AudioFiles(Protocol):
         """
         ...
 
-    def write(self, path: Path, audio: Audio) -> None:
+    def write(self, path: Path, audio: "Audio") -> None:
         """Write audio in the stem format.
 
         Writes through a temporary file with a unique name in the same directory, then replaces
@@ -201,13 +220,28 @@ class Scratch(Protocol):
         ...
 
 
+def default_concurrency() -> int:
+    """The default `[render] concurrency`: the machine's CPU count, capped at four.
+
+    The cap bounds how many units render at once, since more units at once than CPUs mostly
+    adds waiting. It is not the memory bound it was once described as: the pooled workers
+    each plugin-set key keeps cost interpreter memory even while idle, and
+    `[render] pool = false` removes even that.
+    """
+    return min(os.cpu_count() or 1, 4)
+
+
 @dataclass(frozen=True)
 class AdapterContext:
     """What a factory may know about the workspace it builds an adapter for.
 
     A factory may keep `scratch` for the adapter's temporary directories; building the adapter
     still creates none. Commands build contexts through `poser.compose.adapter_context`, and a
-    `Composition` hands its factories the context with the workspace's `[render] patience`.
+    `Composition` hands its factories the context with the workspace's `[render] patience`,
+    `[render] pool`, and `[render] concurrency`. A command passes `concurrency` on to the
+    render use case, which bounds its executor with it, and the workspace's pool factory
+    reads it to size the pools it builds; the composition passes no factory when
+    `[render] pool` is false.
     """
 
     root: Path  # The directory holding poser.toml. Relative option paths resolve against it.
@@ -216,6 +250,12 @@ class AdapterContext:
     scratch: Scratch = field(compare=False, repr=False)  # A service, not part of the workspace.
     # Multiplies every time limit an adapter sets on its renders; above 1 on a slow machine.
     patience: float = 1.0
+    # Whether renders may serve through the run's pooled persistent workers; `[render] pool`,
+    # which the composition honours at build: it hands the render use case a pool factory, or
+    # none.
+    pool: bool = True
+    # How many units the render use case may render at once; `[render] concurrency`.
+    concurrency: int = field(default_factory=default_concurrency)
 
     def __post_init__(self) -> None:
         for name in ("root", "sounds_dir", "renders_dir"):
@@ -232,6 +272,61 @@ class AdapterContext:
                 f"AdapterContext.patience must be a finite number above zero, got {patience!r}"
             )
         object.__setattr__(self, "patience", float(patience))
+        if not isinstance(self.pool, bool):
+            raise ValueError(f"AdapterContext.pool must be a boolean, got {self.pool!r}")
+        concurrency = self.concurrency
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError(
+                f"AdapterContext.concurrency must be a whole number of at least one, "
+                f"got {concurrency!r}"
+            )
+
+
+@runtime_checkable
+class WorkerReport(Protocol):
+    """Reports a worker's progress: the phase it is in, and how much of that phase is done."""
+
+    def __call__(self, phase: str, done: int = 0, total: int | None = None) -> None: ...
+
+
+type WorkerTarget = Callable[[JsonValue, WorkerReport], JsonValue]
+"""A function a child process runs for one job: the job's data in, its JSON result out.
+
+The function must live at a module's top level, so a child can import it by name; it reports
+its progress through the report it is given, which the watching policy applies.
+"""
+
+
+@runtime_checkable
+class WorkerPool(Protocol):
+    """A run's persistent plugin workers, owned by the song session that renders.
+
+    A render submits its job through the pool instead of a fresh process, so interpreter
+    startup, imports, and a plugin's load are paid once per worker instead of once per job.
+    The pool serves one plugin-set key through workers it grows up to its width -- the key's
+    first job starts one, and a job that would wait starts another -- and a job at the width
+    waits for one. It holds the fresh one-shot path's contract: the
+    job's watch bounds every wait, a worker that stops progressing is stopped, and a worker
+    that dies mid-job is replaced while its job re-runs once through the fresh path. The pool
+    is the song session's to close, and nothing it starts outlives the session. A None pool
+    renders through the fresh one-shot path, as does an adapter that keeps no persistent
+    workers, such as one whose engine already amortizes its own process.
+    """
+
+    def run(self, target: WorkerTarget, key: str, job: JsonValue, watch: Watch | None) -> JsonValue:
+        """Run one job on a worker serving `key`, and return its JSON result.
+
+        `target` is importable by a child process and `watch` is the job's watching policy,
+        exactly as the fresh path's `run_isolated` takes them; `key` names the plugin set the
+        job renders for, without the preset state, so one worker serves every preset of one
+        plugin.
+        """
+        ...
+
+    def close(self) -> None:
+        """Terminate every worker the pool started. Idempotent; the song session's exit calls
+        it."""
+        ...
 
 
 @runtime_checkable
@@ -315,16 +410,21 @@ class RenderRequest:
     """One render: a sound, what to play on it, and where to write the result."""
 
     sound: ResolvedSound  # From this instrument's own `resolve`.
-    performance: Performance
+    performance: "Performance"
     audio_path: Path  # Where to write the result with write_raw_audio.
     attempt: int = 1  # Which render of this performance in one run, counting from 1.
+    # The run's pooled workers, passed per render call; None renders through the fresh path.
+    workers: WorkerPool | None = None
 
     def __post_init__(self) -> None:
+        from poser.core.performance import Performance
+
         _require("RenderRequest", "sound", self.sound, ResolvedSound)
         _require("RenderRequest", "performance", self.performance, Performance)
         _require("RenderRequest", "audio_path", self.audio_path, Path)
-        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 1:
-            raise ValueError(f"RenderRequest.attempt must be a positive int, got {self.attempt!r}")
+        _int("RenderRequest", "attempt", self.attempt)
+        if self.workers is not None:
+            _require("RenderRequest", "workers", self.workers, WorkerPool)
 
 
 @dataclass(frozen=True)
@@ -379,7 +479,7 @@ class Instrument(Protocol):
         ...
 
     @property
-    def pitches(self) -> PitchSupport:
+    def pitches(self) -> "PitchSupport":
         """Which pitches the instrument plays. Declaring it reads nothing and starts nothing."""
         ...
 
@@ -440,12 +540,16 @@ class EffectRenderRequest:
     """One effect render: the summed upstream audio, the one control wire's stem when the node is
     fed one, the resolved recipe, and where to write."""
 
-    audio: Audio
+    audio: "Audio"
     recipe: ResolvedEffect  # From this adapter's own `resolve`.
     audio_path: Path  # Where to write the result with write_raw_audio.
-    control: Audio | None = None  # The control wire's stem; frames match `audio` or it is None.
+    control: "Audio | None" = None  # The control wire's stem; frames match `audio` or it is None.
+    # The run's pooled workers, passed per render call; None renders through the fresh path.
+    workers: WorkerPool | None = None
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("EffectRenderRequest", "audio", self.audio, Audio)
         _require("EffectRenderRequest", "recipe", self.recipe, ResolvedEffect)
         _require("EffectRenderRequest", "audio_path", self.audio_path, Path)
@@ -456,6 +560,8 @@ class EffectRenderRequest:
                     f"EffectRenderRequest.control must hold the audio's {self.audio.frames} "
                     f"frames, got {self.control.frames}"
                 )
+        if self.workers is not None:
+            _require("EffectRenderRequest", "workers", self.workers, WorkerPool)
 
 
 @runtime_checkable
@@ -523,10 +629,12 @@ class EffectMember:
 
     name: NodeName
     recipe: ResolvedEffect
-    audio: Audio  # The member's summed external audio, whole horizon; silence when it has none.
-    control: Audio | None = None  # The member's one external control stem, or None.
+    audio: "Audio"  # The member's summed external audio, whole horizon; silence when it has none.
+    control: "Audio | None" = None  # The member's one external control stem, or None.
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("EffectMember", "name", self.name, NodeName)
         _require("EffectMember", "recipe", self.recipe, ResolvedEffect)
         _require("EffectMember", "audio", self.audio, Audio)
@@ -541,15 +649,14 @@ class DelayMember:
 
     name: NodeName
     delay_samples: int
-    audio: Audio  # The member's summed external audio, whole horizon; silence when it has none.
-    control: Audio | None = None  # The member's one external control stem, or None.
+    audio: "Audio"  # The member's summed external audio, whole horizon; silence when it has none.
+    control: "Audio | None" = None  # The member's one external control stem, or None.
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("DelayMember", "name", self.name, NodeName)
-        if not (is_int(self.delay_samples) and self.delay_samples > 0):
-            raise ValueError(
-                f"DelayMember.delay_samples must be a positive integer, got {self.delay_samples!r}"
-            )
+        _int("DelayMember", "delay_samples", self.delay_samples)
         _require("DelayMember", "audio", self.audio, Audio)
         if self.control is not None:
             _require("DelayMember", "control", self.control, Audio)
@@ -568,12 +675,11 @@ class GroupRenderRequest:
     members: tuple[EffectMember | DelayMember, ...]
     wires: tuple[Wire, ...]  # Wires whose ends are both members; nothing else.
     outputs: tuple[tuple[NodeName, Path], ...]  # One output path per member.
+    # The run's pooled workers, passed per render call; None renders through the fresh path.
+    workers: WorkerPool | None = None
 
     def __post_init__(self) -> None:
-        if not (is_int(self.frames) and self.frames >= 1):
-            raise ValueError(
-                f"GroupRenderRequest.frames must be a positive integer, got {self.frames!r}"
-            )
+        _int("GroupRenderRequest", "frames", self.frames)
         if not isinstance(self.members, Sequence) or isinstance(self.members, str):
             raise ValueError(f"GroupRenderRequest.members must be a sequence, got {self.members!r}")
         members: list[EffectMember | DelayMember] = []
@@ -616,6 +722,8 @@ class GroupRenderRequest:
         if {name for name, _ in outputs} != set(names):
             raise ValueError("GroupRenderRequest.outputs must hold exactly one path per member")
         object.__setattr__(self, "outputs", outputs)
+        if self.workers is not None:
+            _require("GroupRenderRequest", "workers", self.workers, WorkerPool)
 
 
 @runtime_checkable
@@ -659,10 +767,12 @@ class CaptureRequest:
 
     name: Identifier  # The new sound's name, already accepted by check_name.
     start: ResolvedSound | None  # The sound to open on, from this instrument; None for default.
-    preview: Performance  # Played on the captured sound to make the preview.
+    preview: "Performance"  # Played on the captured sound to make the preview.
     preview_path: Path  # Where to write the preview with write_raw_audio.
 
     def __post_init__(self) -> None:
+        from poser.core.performance import Performance
+
         _require("CaptureRequest", "name", self.name, Identifier)
         if self.start is not None:
             _require("CaptureRequest", "start", self.start, ResolvedSound)
@@ -731,10 +841,12 @@ class MixInput:
     """One stem going into the mix, and the gain to apply to it."""
 
     track: NodeName  # The stem's node; a leaf, so its name may hold dots.
-    audio: Audio
+    audio: "Audio"
     gain_db: float  # Finite.
 
     def __post_init__(self) -> None:
+        from poser.core.audio import Audio
+
         _require("MixInput", "track", self.track, NodeName)
         _require("MixInput", "audio", self.audio, Audio)
         if not is_number(self.gain_db):
@@ -745,7 +857,13 @@ class MixInput:
 class Mixer(Protocol):
     """Mixes stems into one audio."""
 
-    def mix(self, stems: Sequence[MixInput], frames: int) -> Audio:
+    @property
+    def definition(self) -> JsonValue:
+        """The mixer's part of the analysis definition every record key digests: its fixed
+        name and the versions of the libraries whose arithmetic a record keeps."""
+        ...
+
+    def mix(self, stems: Sequence[MixInput], frames: int) -> "Audio":
         """Return the mix of the stems.
 
         Every stem has `frames` frames, and so does the result. A mix that overflows to a
@@ -758,7 +876,13 @@ class Mixer(Protocol):
 class Measurer(Protocol):
     """Measures loudness and band levels."""
 
-    def measure(self, audio: Audio) -> Levels:
+    @property
+    def definition(self) -> JsonValue:
+        """The measurer's part of the analysis definition every record key digests: its fixed
+        name and the versions of the libraries whose numbers a record keeps."""
+        ...
+
+    def measure(self, audio: "Audio") -> "Levels":
         """Return the audio's levels. Precondition: `audio` is at least TAIL_S long, as every
         stem and mix is."""
         ...
@@ -773,7 +897,13 @@ class Visualizer(Protocol):
         """The image file's suffix, such as `.png`."""
         ...
 
-    def draw(self, audio: Audio, path: Path, title: str) -> None:
+    @property
+    def definition(self) -> JsonValue:
+        """The visualizer's part of the analysis definition every record key digests: its
+        fixed name and the versions of the libraries whose images a record keeps."""
+        ...
+
+    def draw(self, audio: "Audio", path: Path, title: str) -> None:
         """Write an image of the audio to `path`, whose parent exists. Precondition: `audio` is
         at least TAIL_S long, as every stem and mix is."""
         ...
@@ -942,15 +1072,16 @@ class UnitDraft(Protocol):
         """Record what the render measured of the stem at `index`."""
         ...
 
+    def time(self, seconds: float, audio_seconds: float) -> None:
+        """Record how long the unit's render took and how long its audio lasts, kept in the
+        published unit's metadata. Raises ValueError when either is not a finite number of
+        seconds."""
+        ...
+
 
 @runtime_checkable
 class RecordDraft(Protocol):
     """An analysis record being written, invisible until it publishes."""
-
-    @property
-    def run(self) -> int:
-        """The number the record publishes under: 1 for the first, then one above the highest."""
-        ...
 
     def path(self, relative: str) -> Path:
         """Where the record's file at the relative path `relative` goes, inside the draft. `/`
@@ -978,43 +1109,72 @@ class SongStore(Protocol):
         holds it. Released when the process dies."""
         ...
 
-    def sweep(self) -> None:
-        """Delete the drafts an interrupted run left. The caller holds the lock."""
+    def sweep(self, plan_keys: Collection[str] | None = None) -> None:
+        """Delete the drafts an interrupted run left, and published units neither a keyed
+        record nor `plan_keys` reference. The caller holds the lock."""
         ...
 
     def find(self, key: str) -> StoredUnit | None:
         """The published unit with this key, or None."""
         ...
 
-    def write_unit(self, key: str, *, replace: bool = False) -> AbstractContextManager[UnitDraft]:
+    def write_unit(self, key: str) -> AbstractContextManager[UnitDraft]:
         """Write a unit, publishing it under `key` when the context exits cleanly and deleting
-        it when the context raises. Every index from 0 up must be described. An existing unit
-        under the key is kept unless `replace` is true."""
-        ...
-
-    def keep_units(self, keys: Collection[str]) -> None:
-        """Delete every published unit whose key is not in `keys`."""
+        it when the context raises. Every index from 0 up must be described. Bytes under a key
+        never change: an existing unit is kept when its stems are byte-identical and refused
+        otherwise."""
         ...
 
     def remove_unit(self, key: str) -> None:
-        """Delete the published unit with this key, if there is one."""
+        """Delete the published unit with this key, if there is one. The store upholds the
+        liveness law itself: it raises ValueError naming the key when a keyed record pins it,
+        or when a keyed record's report cannot be read, so no caller can dangle a record's
+        stems."""
         ...
 
     def write_record(
-        self, song_text: str, suffix: Suffix, *, latest: bool
+        self, song_text: str, suffix: Suffix, *, record_key: str, latest: bool
     ) -> AbstractContextManager[RecordDraft]:
-        """Write the next record, holding the song text as `song<suffix>`, publishing it when
-        the context exits cleanly and deleting it when the context raises. On publishing, the
-        latest record becomes this one if `latest` is true, and none otherwise. A latest record,
-        when there is one, is the newest record and is complete."""
+        """Write the record addressed by `record_key`, holding the song text as `song<suffix>`,
+        publishing it when the context exits cleanly and leaving it as a swept draft when the
+        context raises. With `latest`, the record publishes at its key address and becomes the
+        latest record; without, it stays a draft and no key address is written. A latest record,
+        when there is one, is the current record and is complete."""
         ...
 
-    def record_path(self, run: int) -> Path:
-        """The directory of the published record numbered `run`."""
+    def record_path(self, record_key: str) -> Path:
+        """The directory of the published record with this key."""
+        ...
+
+    def record_keys(self) -> tuple[str, ...]:
+        """The published keyed records' keys, sorted. Drafts are none of them."""
+        ...
+
+    def latest_key(self) -> str | None:
+        """The key of the record `latest` links to, or None when there is none.
+
+        The store reads its own link, so no caller parses one: on Windows a junction holds an
+        absolute path, which a link's target string alone does not name.
+        """
+        ...
+
+    def point_latest(self, record_key: str) -> None:
+        """Make `latest` link to the published record with this key. The caller holds the lock."""
         ...
 
     def clear_latest(self) -> None:
         """Leave no latest record. Records themselves are kept."""
+        ...
+
+    def prune_records(self, keep: int, protected: str | None = None) -> list[str]:
+        """Delete all but the newest `keep` keyed records, oldest first, and return their keys.
+
+        Records are ordered by their directory's mtime, ties broken by key. `protected` names
+        a key that survives even when oldest, normally the current `latest` target, and is not
+        counted in `keep`; drafts and legacy `history/` are never touched, and a pruned
+        record's stems are the next store-changing walk's collection. Raises ValueError for a
+        `keep` below one. The caller holds the lock.
+        """
         ...
 
 

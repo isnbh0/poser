@@ -48,6 +48,8 @@ from poser.core.statuses import (
 )
 
 KEY = "0123456789abcdef" * 4
+MIX = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+RECORD = "23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"[:64]
 BANDS_DB = dict.fromkeys(BANDS, -20.0)
 SPANS = (LevelSpan(0, 4), LevelSpan(4, 8))
 
@@ -548,15 +550,15 @@ def test_mix_report() -> None:
 def test_reports() -> None:
     node = _make(AnalyzedNode, **_analyzed())
     mix = _make(MixReport, **_mix())
-    report = _make(CompleteReport, "demo", 1, KEY, SPANS, [node], mix)
+    report = _make(CompleteReport, "demo", RECORD, MIX, KEY, SPANS, [node], mix)
     assert report.nodes == (node,)
-    _bad(CompleteReport, "demo", 1, KEY, SPANS, [node, "lead"], mix)
-    _bad(CompleteReport, "demo", 1, KEY, SPANS, "lead", mix)
-    _bad(CompleteReport, "demo", 1, KEY, SPANS, (node,), None)
-    _bad(CompleteReport, "demo", 1, KEY, SPANS, (node,), {"path": "mix.wav"})
-    _bad(CompleteReport, "demo", 1, KEY, SPANS[:1], (node,), mix)
-    _bad(CompleteReport, "demo", 1, KEY, [(0, 4), (4, 8)], (node,), mix)
-    _bad(CompleteReport, "demo", 1, KEY, None, (node,), mix)
+    _bad(CompleteReport, "demo", RECORD, MIX, KEY, SPANS, [node, "lead"], mix)
+    _bad(CompleteReport, "demo", RECORD, MIX, KEY, SPANS, "lead", mix)
+    _bad(CompleteReport, "demo", RECORD, MIX, KEY, SPANS, (node,), None)
+    _bad(CompleteReport, "demo", RECORD, MIX, KEY, SPANS, (node,), {"path": "mix.wav"})
+    _bad(CompleteReport, "demo", RECORD, MIX, KEY, SPANS[:1], (node,), mix)
+    _bad(CompleteReport, "demo", RECORD, MIX, KEY, [(0, 4), (4, 8)], (node,), mix)
+    _bad(CompleteReport, "demo", RECORD, MIX, KEY, None, (node,), mix)
     failed = _make(
         UnplannedNode,
         **_node(),
@@ -564,10 +566,10 @@ def test_reports() -> None:
         status=SkipStatus.UPSTREAM_FAILED,
         detail="upstream 'a' did not render",
     )
-    assert _make(IncompleteReport, "demo", 1, KEY, SPANS, [failed]).nodes == (failed,)
-    _bad(IncompleteReport, "demo", 1, KEY, SPANS, [failed, "lead"])
-    _bad(IncompleteReport, "demo", 1, KEY, SPANS, [failed, node])
-    _bad(IncompleteReport, "demo", 1, KEY, SPANS, ())
+    assert _make(IncompleteReport, "demo", RECORD, KEY, SPANS, [failed]).nodes == (failed,)
+    _bad(IncompleteReport, "demo", RECORD, KEY, SPANS, [failed, "lead"])
+    _bad(IncompleteReport, "demo", RECORD, KEY, SPANS, [failed, node])
+    _bad(IncompleteReport, "demo", RECORD, KEY, SPANS, ())
 
 
 def test_collections_are_immutable_copies() -> None:
@@ -587,7 +589,7 @@ def test_collections_are_immutable_copies() -> None:
     node = _make(AnalyzedNode, **_analyzed(upstream=upstream, defects=defects))
     mix = _make(MixReport, **_mix(defects=defects))
     nodes = [node]
-    report = _make(CompleteReport, "demo", 1, KEY, SPANS, nodes, mix)
+    report = _make(CompleteReport, "demo", RECORD, MIX, KEY, SPANS, nodes, mix)
     defects.append(Defect.CLIPPING)
     upstream.append("drums")
     nodes.append(node)
@@ -595,7 +597,7 @@ def test_collections_are_immutable_copies() -> None:
     assert node.defects == (Defect.SILENT,)
     assert mix.defects == (Defect.SILENT,)
     assert report.nodes == (node,)
-    assert _make(CompleteReport, "demo", 1, KEY, list(SPANS), (node,), mix).spans == SPANS
+    assert _make(CompleteReport, "demo", RECORD, MIX, KEY, list(SPANS), (node,), mix).spans == SPANS
     for value in (node, mix):
         assert isinstance(value.defects, tuple)
 

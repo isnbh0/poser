@@ -51,6 +51,9 @@ def test_passing_sound_passes() -> None:
     assert [request.performance for request in instrument.renders] == [check_pattern()] * 2
     assert len({request.audio_path for request in instrument.renders}) == 2
     assert not [request.audio_path for request in instrument.renders if request.audio_path.exists()]
+    # The field is populated now, and outside a song session nothing registers a pool: the
+    # check renders through the fresh one-shot path.
+    assert all(request.workers is None for request in instrument.renders)
 
 
 def test_silent_sound_is_silent() -> None:

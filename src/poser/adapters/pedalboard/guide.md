@@ -30,6 +30,30 @@ adapter waits 1 s, then 4 s, after restoring the sound before it plays. A `save-
 renders once with no wait, so a preview of such a sound can start late while the saved sound is
 whole.
 
+A run's renders are served by persistent worker processes: a plugin's first render starts one
+worker, and more start only when renders of the same plugin would wait for one, up to the
+workspace's `[render] concurrency`, so interpreter startup and poser's imports are paid once
+per worker instead of once per stem, and several renders of one plugin run side by side.
+Effect renders share that kind of worker process, and a cycle group's workers are keyed by
+its members' plugin identities, so groups of different members do not share one. A worker
+that dies mid-render, or stops making progress within its limits, is replaced, and the
+interrupted render is retried once through a fresh process; a worker whose render failed is
+replaced too, so a plugin instance that raised is never asked to serve another render.
+`save-sound` never pools: it opens the plugin's window in a process of its own.
+`[render] pool = false` in `poser.toml` turns pooling off, so every render starts a fresh
+process again.
+
+By default the worker also loads the plugin fresh for each render, so a pooled render's bytes
+are a fresh process's by construction. `keep = true` on the instrument declares that its
+plugin may stay loaded between renders: the worker then restores each render's full preset
+state onto the kept plugin, and probes the restoration once per run -- the same short render
+on a fresh load and on the kept plugin -- keeping the plugin only when the bytes agree.
+Declare `keep` only after your plugin has passed that vetting with your own ears or a byte
+comparison: several synths carry per-instance state (an oscillator phase, a filter's past)
+that no preset restore reaches, and their kept-instance renders differ from fresh ones in the
+first moments of a stem. `keep` is part of a sound's identity, so turning it on re-renders
+the instrument's stems once.
+
 Song BPM schedules authored notes and controllers only; plugins get no host tempo or transport,
 so a preset's tempo-synced LFOs, sequences, or delays may not follow it.
 

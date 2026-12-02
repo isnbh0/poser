@@ -75,6 +75,7 @@ def _run(args: argparse.Namespace) -> DeliveryResult:
         scratch=context.scratch,
         force=args.force,
         notify=progress(PROG),
+        workers_factory=composition.workers_factory(),
     )
 
 

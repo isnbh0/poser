@@ -34,10 +34,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol, cast, get_protocol_members
+from typing import TYPE_CHECKING, Protocol, cast, get_protocol_members
 
 from poser.adapters.loading import load_object
-from poser.core.analysis import AnalysisTools
 from poser.core.guide import FrameworkListing, GuideBlock, InstrumentNote
 from poser.core.jsonvalue import JsonValue, is_json_value
 from poser.core.marks import LAYER_PATTERN
@@ -64,9 +63,14 @@ from poser.core.ports import (
     UnsupportedPlatformError,
     Visualizer,
     Vocabulary,
+    WorkerPool,
     WorkspaceInitializer,
+    default_concurrency,
 )
 from poser.core.text import AUTHORED_ENCODING
+
+if TYPE_CHECKING:
+    from poser.core.analysis import AnalysisTools
 
 
 def _poser_part[T](target: str, port: type[T], *args: object) -> T:
@@ -126,6 +130,7 @@ FIXED: Mapping[str, str] = MappingProxyType(
         "record_writer": "poser.adapters.song_formats:create_yaml",
         "audio_files": "poser.adapters.wav:create",
         "render_store": "poser.adapters.filestore:create",
+        "worker_pool": "poser.adapters.isolation:create_pool",
         "mixer": "poser.adapters.mixing:create",
         "measurer": "poser.adapters.measuring:create",
         "visualizer": "poser.adapters.spectrogram:create",
@@ -151,7 +156,7 @@ PRESETS: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType(
     }
 )
 DEFAULT_PRESET = "western"
-TOP_LEVEL_KEYS = frozenset({"instruments", "effects", "adapters", "guidance", "render"})
+TOP_LEVEL_KEYS = frozenset({"instruments", "effects", "adapters", "guidance", "render", "store"})
 ADAPTER_KEY = "adapter"  # An instrument table's spelling of `use`.
 GUIDE_KEY = "guide"  # An instrument table's note for the guide; compose's, not the adapter's.
 USE_KEY = "use"
@@ -223,6 +228,12 @@ class WorkspaceConfig:
     vocabulary_preset: str | None = None
     # `[render] patience`: multiplies every time limit an adapter sets on its renders.
     patience: float = 1.0
+    # `[render] pool`: whether renders may serve through the run's pooled workers.
+    pool: bool = True
+    # `[render] concurrency`: how many units one render renders at once.
+    concurrency: int = field(default_factory=default_concurrency)
+    # `[store] keep_records`: how many keyed records a song keeps when prune-records runs.
+    keep_records: int = 3
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "adapters", MappingProxyType(dict(self.adapters)))
@@ -380,14 +391,18 @@ def _guidance(path: Path, value: object) -> GuidanceConfig:
     return GuidanceConfig(advice)
 
 
-def _patience(path: Path, value: object) -> float:
-    """Read the optional `[render]` table, whose one key is `patience`."""
+def _render_options(path: Path, value: object) -> tuple[float, bool, int]:
+    """Read the optional `[render]` table: `patience`, whether pooling is on, and how many
+    units render at once."""
     table = _table(value)
     if table is None:
         raise ConfigError(f"{path}: render: must be a table holding render.patience")
     for key in table:
-        if key != "patience":
-            raise ConfigError(f"{path}: render.{key}: unknown key; use render.patience")
+        if key not in ("patience", "pool", "concurrency"):
+            raise ConfigError(
+                f"{path}: render.{key}: unknown key; "
+                "use render.patience, render.pool, and render.concurrency"
+            )
     patience = table.get("patience", 1.0)
     if (
         isinstance(patience, bool)
@@ -398,7 +413,34 @@ def _patience(path: Path, value: object) -> float:
         raise ConfigError(
             f"{path}: render.patience: must be a finite number above zero, got {patience!r}"
         )
-    return float(patience)
+    pool = table.get("pool", True)
+    if not isinstance(pool, bool):
+        raise ConfigError(f"{path}: render.pool: must be a boolean, got {pool!r}")
+    concurrency = table.get("concurrency", default_concurrency())
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise ConfigError(
+            f"{path}: render.concurrency: must be a whole number of at least one, "
+            f"got {concurrency!r}"
+        )
+    return float(patience), pool, concurrency
+
+
+def _store_options(path: Path, value: object) -> int:
+    """Read the optional `[store]` table: how many keyed records a song keeps when
+    prune-records runs."""
+    table = _table(value)
+    if table is None:
+        raise ConfigError(f"{path}: store: must be a table holding store.keep_records")
+    for key in table:
+        if key != "keep_records":
+            raise ConfigError(f"{path}: store.{key}: unknown key; use store.keep_records")
+    keep_records = table.get("keep_records", 3)
+    if isinstance(keep_records, bool) or not isinstance(keep_records, int) or keep_records < 1:
+        raise ConfigError(
+            f"{path}: store.keep_records: must be a whole number of at least one, "
+            f"got {keep_records!r}"
+        )
+    return keep_records
 
 
 def read_config(path: Path) -> WorkspaceConfig:
@@ -423,13 +465,15 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         if key not in TOP_LEVEL_KEYS:
             raise ConfigError(
                 f"{path}: {key}: unknown key; "
-                "use `instruments`, `effects`, `adapters`, `guidance`, and `render`"
+                "use `instruments`, `effects`, `adapters`, `guidance`, `render`, and `store`"
             )
     if "instruments" not in data:
         raise ConfigError(f"{path}: instruments: missing; name at least one instrument")
     instruments = _instruments(path, data["instruments"])
     effects = _effects(path, data.get("effects", {}))
     adapters, presets = _adapters(path, data.get("adapters", {}))
+    patience, pool, concurrency = _render_options(path, data.get("render", {}))
+    keep_records = _store_options(path, data.get("store", {}))
     return WorkspaceConfig(
         path,
         instruments,
@@ -438,7 +482,10 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
         _guidance(path, data.get("guidance", {})),
         preset=presets[FRAMEWORKS],
         vocabulary_preset=presets[VOCABULARIES],
-        patience=_patience(path, data.get("render", {})),
+        patience=patience,
+        pool=pool,
+        concurrency=concurrency,
+        keep_records=keep_records,
     )
 
 
@@ -448,13 +495,18 @@ def parse_config(text: str, path: Path) -> WorkspaceConfig:
 class Composition:
     """A workspace's adapters, each built on first use and kept.
 
-    Every factory receives the given context with its `patience` replaced by the config's, so a
-    command that builds its own context still honours `[render] patience`.
+    Every factory receives the given context with its `patience`, `pool`, and `concurrency`
+    replaced by the config's, so a command that builds its own context still honours `[render]`.
     """
 
     def __init__(self, config: WorkspaceConfig, context: AdapterContext) -> None:
         self._config = config
-        self._context = replace(context, patience=config.patience)
+        self._context = replace(
+            context,
+            patience=config.patience,
+            pool=config.pool,
+            concurrency=config.concurrency,
+        )
         self._built: dict[str, object] = {}
 
     @property
@@ -657,6 +709,22 @@ class Composition:
     def render_store(self) -> RenderStore:
         return self._fixed("render_store", RenderStore, self.audio_files().suffix)
 
+    def workers_factory(self) -> Callable[[], WorkerPool] | None:
+        """The run's pooled-worker factory, or None when `[render] pool` is false: no factory
+        means nothing registers a pool, and every render takes the fresh one-shot path -- the
+        flag is enforced here, at the composition boundary, and the core never reads it. The
+        factory builds pools of the workspace's `[render] concurrency` warm workers per
+        plugin-set key; building it builds no pool and starts no process.
+        """
+        if not self._config.pool:
+            return None
+        return self._cached(
+            "worker_pool",
+            lambda: self._make(
+                "worker_pool", FIXED["worker_pool"], Callable, _read_only({}), self._context
+            ),
+        )
+
     def mixer(self) -> Mixer:
         return self._fixed("mixer", Mixer)
 
@@ -681,7 +749,10 @@ class Composition:
             vocabulary_default=vocabulary_preset == DEFAULT_PRESET,
         )
 
-    def analysis_tools(self) -> AnalysisTools:
+    def analysis_tools(self) -> "AnalysisTools":
+        # Imported here, not at the top, so plugin-free commands load no numpy.
+        from poser.core.analysis import AnalysisTools
+
         return self._cached(
             "analysis_tools",
             lambda: AnalysisTools(self.mixer(), self.measurer(), self.visualizer()),
