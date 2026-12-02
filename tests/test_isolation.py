@@ -553,6 +553,7 @@ def group_exists(pgid: int) -> bool:
     """Whether any live process still belongs to the group `pgid` names. macOS refuses
     `killpg` with EPERM when every member is a zombie, which, like ESRCH, means nothing is
     left -- the same suppression `_end_worker` applies."""
+    assert sys.platform != "win32"  # Narrows the platform for type checkers.
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
