@@ -233,6 +233,7 @@ def test_pooling_is_documented_as_one_request_carried_channel() -> None:
     assert "`[render] pool = false`" in guide
     assert "every render starts a fresh process" in guide
     assert "one per plugin by default" not in guide
+    assert "Idle workers hold a full interpreter's memory each" in guide
 
 
 def pedalboard_guide() -> str:
@@ -266,7 +267,7 @@ def test_the_concurrency_cap_claims_what_it_bounds() -> None:
     The guide repeats no memory claim to pin."""
     doc = " ".join((default_concurrency.__doc__ or "").split())
     assert "bounds how many units render at once" in doc
-    assert "cost interpreter memory even while idle" in doc
+    assert "cost interpreter memory per plugin-set key even while idle" in doc
     assert "`[render] pool = false` removes even that" in doc
     assert "memory holds" not in doc
     assert "memory" not in " ".join(section("Rendering").split())

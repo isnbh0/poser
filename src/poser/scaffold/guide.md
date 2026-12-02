@@ -256,9 +256,10 @@ poser's interpreter and imports load once per run instead of once per stem. A wo
 dies, stops making progress within its limits, or failed a job is replaced. A cycle group's
 jobs are keyed by its members' plugin identities, so groups of different members do not share
 one. A plugin loads per render unless the instrument declares `keep = true` and passes the
-worker's restoration check, and `[render] pool = false` in `poser.toml` turns pooling off, so
-every render starts a fresh process as before. A render's limits, patience, and failure
-statuses are the same either way.
+worker's restoration check. Idle workers hold a full interpreter's memory each, so on a
+memory-limited machine `[render] pool = false` in `poser.toml` turns pooling off and trades
+that memory back for slower renders: every render starts a fresh process as before. A
+render's limits, patience, and failure statuses are the same either way.
 
 ## Verified delivery
 

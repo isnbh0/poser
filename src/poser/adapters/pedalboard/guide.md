@@ -39,9 +39,10 @@ its members' plugin identities, so groups of different members do not share one.
 that dies mid-render, or stops making progress within its limits, is replaced, and the
 interrupted render is retried once through a fresh process; a worker whose render failed is
 replaced too, so a plugin instance that raised is never asked to serve another render.
-`save-sound` never pools: it opens the plugin's window in a process of its own.
-`[render] pool = false` in `poser.toml` turns pooling off, so every render starts a fresh
-process again.
+`save-sound` never pools: it opens the plugin's window in a process of its own. Idle workers
+hold a full interpreter's memory each, so on a memory-limited machine `[render] pool = false`
+in `poser.toml` turns pooling off and trades that memory back for slower renders: every
+render starts a fresh process again.
 
 By default the worker also loads the plugin fresh for each render, so a pooled render's bytes
 are a fresh process's by construction. `keep = true` on the instrument declares that its

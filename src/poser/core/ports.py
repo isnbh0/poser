@@ -224,9 +224,9 @@ def default_concurrency() -> int:
     """The default `[render] concurrency`: the machine's CPU count, capped at four.
 
     The cap bounds how many units render at once, since more units at once than CPUs mostly
-    adds waiting. It is not the memory bound it was once described as: the pooled workers
-    each plugin-set key keeps cost interpreter memory even while idle, and
-    `[render] pool = false` removes even that.
+    adds waiting. It is not the memory bound it was once described as: idle pooled workers
+    cost interpreter memory per plugin-set key even while idle, and `[render] pool = false`
+    removes even that.
     """
     return min(os.cpu_count() or 1, 4)
 
