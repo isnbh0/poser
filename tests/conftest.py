@@ -1,11 +1,17 @@
 """Fixtures shared by every test file."""
 
+import sysconfig
 from pathlib import Path
 
 import pytest
 from hosts import isolated_host
 
 from poser.reference_setups.host import Host
+
+# sysconfig builds its configuration on first use from the module named for `sys.platform`. Build
+# it now, under the real platform, so a test that fakes `win32` gets the real configuration in
+# every order and every xdist worker, as a real process would.
+sysconfig.get_config_vars()
 
 
 @pytest.fixture(autouse=True)
