@@ -162,16 +162,16 @@ jobs:
           }
 
   windows-pedalboard:
-    name: Windows Surge XT through Pedalboard (Python ${{ matrix.python }})
+    name: Windows Surge XT through Pedalboard (Python ${{ matrix.python }}, ${{ matrix.shard }})
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - python: "3.13"
-            primary: true
-          - python: "3.14"
-            primary: false
+          - { python: "3.13", primary: true, shard: presets }
+          - { python: "3.13", primary: true, shard: renders }
+          - { python: "3.14", primary: false, shard: presets }
+          - { python: "3.14", primary: false, shard: renders }
     env:
       UV_LOCKED: "1"
       UV_PYTHON: ${{ matrix.python }}
@@ -199,10 +199,16 @@ jobs:
           Get-Content (Join-Path $scratch poser.toml)
           Copy-Item (Join-Path $scratch poser.toml) (Join-Path $env:GITHUB_WORKSPACE poser.toml)
       # The Effects bundle the Surge XT installer adds joins the studio's configuration as an
-      # effect recipe, so the effect test renders a Windows effect plugin; a skip fails.
+      # effect recipe, so the effect test renders a Windows effect plugin; a skip fails. Each
+      # runner's CPUs bound how fast the plugin workers go, so the matrix splits the required
+      # nodes into two shards of about equal serial time measured on CI, and the tests run in
+      # parallel within a shard. tests/test_release.py checks that the shards cover every
+      # required node exactly once.
       - name: Surge XT and Surge XT Effects through Pedalboard (required)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           $effects = Join-Path $env:CommonProgramFiles "VST3\Surge Synth Team\Surge XT Effects.vst3"
           $binary = Join-Path $effects "Contents\x86_64-win\Surge XT Effects.vst3"
@@ -210,24 +216,32 @@ jobs:
           $recipe = "`n[effects.surge_effects]`nadapter = `"pedalboard`"`npath = '$effects'`n"
           Add-Content -Encoding utf8 -NoNewline -Path poser.toml -Value $recipe
           Get-Content poser.toml
-          # The tests run in parallel, one plugin worker per test. -rP prints each passing test's
-          # captured preset/control metrics to the native evidence log; --durations times each.
-          uv run pytest -m real_plugins -n auto --dist worksteal -v -rs -rP --durations=0 `
-            "tests/test_pedalboard_real.py::test_each_instrument_meets_the_instrument_contract" `
-            "tests/test_pedalboard_real.py::test_a_render_has_exactly_the_performance_s_frames" `
-            "tests/test_pedalboard_real.py::test_a_windows_plugin_loads_from_its_binary_as_from_its_bundle" `
-            "tests/test_pedalboard_real.py::test_surge_restored_preset_keeps_its_first_note" `
-            "tests/test_pedalboard_real.py::test_surge_factory_presets_take_effect_headlessly" `
-            "tests/test_pedalboard_real.py::test_each_effect_renders_as_many_frames_as_it_is_given" `
-            "tests/test_render_real.py::test_demo_song_renders_aligned_audible_stems" `
-            "tests/test_analyze_real.py::test_demo_song_mixes_and_analyzes" `
-            "tests/test_checking_real.py::test_each_instrument_returns_a_known_status_with_finite_numbers" `
-            "tests/test_songs_real.py::test_song_renders_without_defects[demo.yaml]" `
-            "tests/test_render_real.py::test_demo_song_renders_from_a_non_ascii_directory" `
-            "tests/test_pedalboard_real.py::test_a_plugin_loads_from_a_non_ascii_path" `
-            "tests/test_pedalboard_real.py::test_a_captured_state_reaches_the_render" `
-            "tests/test_render_real.py::test_mod_wheel_changes_a_preset_that_maps_it" `
-            "tests/test_render_real.py::test_controller_change_lands_within_a_block_of_its_time" 2>&1 |
+          $shards = @{
+            presets = @(
+              "tests/test_pedalboard_real.py::test_surge_factory_presets_take_effect_headlessly"
+              "tests/test_pedalboard_real.py::test_a_captured_state_reaches_the_render"
+              "tests/test_pedalboard_real.py::test_surge_restored_preset_keeps_its_first_note"
+              "tests/test_pedalboard_real.py::test_a_windows_plugin_loads_from_its_binary_as_from_its_bundle"
+              "tests/test_pedalboard_real.py::test_each_effect_renders_as_many_frames_as_it_is_given"
+            )
+            renders = @(
+              "tests/test_render_real.py::test_controller_change_lands_within_a_block_of_its_time"
+              "tests/test_render_real.py::test_mod_wheel_changes_a_preset_that_maps_it"
+              "tests/test_pedalboard_real.py::test_a_render_has_exactly_the_performance_s_frames"
+              "tests/test_checking_real.py::test_each_instrument_returns_a_known_status_with_finite_numbers"
+              "tests/test_analyze_real.py::test_demo_song_mixes_and_analyzes"
+              "tests/test_pedalboard_real.py::test_each_instrument_meets_the_instrument_contract"
+              "tests/test_songs_real.py::test_song_renders_without_defects[demo.yaml]"
+              "tests/test_render_real.py::test_demo_song_renders_aligned_audible_stems"
+              "tests/test_render_real.py::test_demo_song_renders_from_a_non_ascii_directory"
+              "tests/test_pedalboard_real.py::test_a_plugin_loads_from_a_non_ascii_path"
+            )
+          }
+          $nodes = $shards[$env:SHARD]
+          if (-not $nodes) { throw "no real-plugin nodes for shard '$env:SHARD'" }
+          # One plugin worker per test. -rP prints each passing test's captured preset/control
+          # metrics to the native evidence log; --durations times each.
+          uv run pytest -m real_plugins -n auto --dist worksteal -v -rs -rP --durations=0 @nodes 2>&1 |
             Tee-Object -Variable output
           $status = $LASTEXITCODE
           if ($status -ne 0) { throw "the real-plugin tests failed" }

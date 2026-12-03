@@ -256,21 +256,24 @@ REQUIRED_REAL_NODES = [
 ]
 
 
-def test_windows_pedalboard_runs_every_required_real_plugin_node() -> None:
-    """The Pedalboard job runs every required real-plugin node; none drops out silently."""
+def test_windows_pedalboard_shards_run_every_required_real_plugin_node_once() -> None:
+    """The Pedalboard shards together run every required real-plugin node, each exactly once."""
     workflow = yaml.safe_load(
         (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
     )
+    job = workflow["jobs"]["windows-pedalboard"]
+    (step,) = [
+        step
+        for step in job["steps"]
+        if step.get("name") == "Surge XT and Surge XT Effects through Pedalboard (required)"
+    ]
+    block = re.compile(r"^\s*(\w+) = @\(\n(.*?)^\s*\)$", re.MULTILINE | re.DOTALL)
     node = re.compile(r'"(tests/test_\w+_real\.py::[\w\[\].]+)"')
-    # The real-plugin step is the one that lists the most nodes; others name one or two.
-    listed = max(
-        (
-            set(node.findall(step.get("run", "")))
-            for step in workflow["jobs"]["windows-pedalboard"]["steps"]
-        ),
-        key=len,
-    )
-    assert listed == set(REQUIRED_REAL_NODES)
+    shards = {name: node.findall(body) for name, body in block.findall(step["run"])}
+    assert set(shards) == {entry["shard"] for entry in job["strategy"]["matrix"]["include"]}
+    listed = [name for nodes in shards.values() for name in nodes]
+    assert len(listed) == len(set(listed))
+    assert set(listed) == set(REQUIRED_REAL_NODES)
 
 
 def test_windows_matrix_jobs_cover_the_repository_python_and_3_14() -> None:
@@ -279,12 +282,18 @@ def test_windows_matrix_jobs_cover_the_repository_python_and_3_14() -> None:
     workflow = yaml.safe_load(
         (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
     )
-    for name in ["windows-suite", "windows-pedalboard"]:
-        job = workflow["jobs"][name]
-        assert job["strategy"]["matrix"]["include"] == [
-            {"python": python_version, "primary": True},
-            {"python": "3.14", "primary": False},
-        ]
+    pythons = [
+        {"python": python_version, "primary": True},
+        {"python": "3.14", "primary": False},
+    ]
+    suite = workflow["jobs"]["windows-suite"]
+    assert suite["strategy"]["matrix"]["include"] == pythons
+    pedalboard = workflow["jobs"]["windows-pedalboard"]
+    entries = pedalboard["strategy"]["matrix"]["include"]
+    shards = {entry["shard"] for entry in entries}
+    expected = [python | {"shard": shard} for python in pythons for shard in sorted(shards)]
+    assert sorted(entries, key=str) == sorted(expected, key=str)
+    for job in [suite, pedalboard]:
         assert job["env"]["UV_PYTHON"] == "${{ matrix.python }}"
     once = {
         "Format, lint, and types (required)",
