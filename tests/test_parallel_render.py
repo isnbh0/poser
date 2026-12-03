@@ -215,13 +215,16 @@ def test_four_units_of_one_plugin_key_take_about_one_unit_not_the_sum_of_four(
     tmp_path: Path, stub_workers: ModuleType
 ) -> None:
     """The wall-clock proof on the production pooled path: four units that share one plugin-set
-    key render through the run's registered workers in well under two units' time, so a
-    regression to one warm worker per key -- which queued same-key units one at a time --
+    key render through the run's registered workers in well under the four units' serial time,
+    so a regression to one warm worker per key -- which queued same-key units one at a time --
     fails the threshold. The pool comes from the factory the use case is given, as the
     composition hands one to a command."""
+    # A unit long enough that starting four worker processes on a loaded runner stays well
+    # inside the gap between one unit's time and four.
+    delay = 1.0
     instrument = PooledFakeInstrument(
         "fake",
-        {sound: FakeSound(f"sound {sound}", identity=sound, delay_s=0.4) for sound in SOUNDS},
+        {sound: FakeSound(f"sound {sound}", identity=sound, delay_s=delay) for sound in SOUNDS},
         target=cast("WorkerTarget", stub_workers.job),
         concurrency=4,
     )
@@ -239,9 +242,9 @@ def test_four_units_of_one_plugin_key_take_about_one_unit_not_the_sum_of_four(
     assert all_rendered(results)
     assert len(instrument.renders) == 4
     assert all(request.workers is not None for request in instrument.renders)
-    # Serially -- one warm worker for the shared key -- these units take at least 1.6 s;
-    # four warm workers of the one key serve them side by side in clearly less.
-    assert wall < 1.2
+    # Serially -- one warm worker for the shared key -- these units take at least four delays;
+    # four warm workers of the one key serve them side by side in one delay plus startup.
+    assert wall < 2.5 * delay
 
 
 def test_serial_and_parallel_runs_leave_identical_stores(tmp_path: Path) -> None:
