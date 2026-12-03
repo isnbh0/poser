@@ -4,7 +4,7 @@ check:
 	uv run ruff format --check .
 	uv run ruff check .
 	uv run ty check
-	uv run pytest
+	uv run pytest -n auto
 
 test-real:
 	uv run pytest -m "real_plugins or real_scsynth"

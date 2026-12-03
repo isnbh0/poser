@@ -119,7 +119,7 @@ jobs:
       - name: Plugin-free suite (required)
         if: ${{ !cancelled() }}
         timeout-minutes: 30
-        run: uv run pytest -q -rs
+        run: uv run pytest -n auto -q -rs
       - name: UTF-8 output through the documented PowerShell setting (required)
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -536,7 +536,7 @@ jobs:
       - name: Plugin-free suite (required)
         if: ${{ !cancelled() }}
         timeout-minutes: 30
-        run: uv run pytest -q -rs
+        run: uv run pytest -n auto -q -rs
       # The root configuration comes from init-workspace in a scratch studio, as in the windows
       # job, so the real-plugin tests load the installed Surge XT.
       - name: Root configuration from init-workspace (required)
