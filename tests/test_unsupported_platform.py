@@ -2,7 +2,7 @@
 or plugin worker isolation.
 
 `tests/test_init_workspace.py` shows the same refusal by simulating a platform on macOS. This file
-runs without simulation, so it skips where nothing is missing and runs in CI's Windows job.
+runs without simulation, so it skips where nothing is missing and runs in CI's Windows suite.
 """
 
 import sys

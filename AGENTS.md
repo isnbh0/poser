@@ -64,9 +64,9 @@ advice when `[guidance] advice` is enabled.
   rewrites; its macOS paths are not a working configuration elsewhere.
 - `make check-instruments` checks that each instrument in the root `poser.toml` loads and sounds.
 - Without `make`, as on Windows, run the `Makefile`'s commands directly: `make check` is
-  `uv run ruff format --check .`, `uv run ruff check .`, `uv run ty check`, and `uv run pytest`;
-  `make test-real` is `uv run pytest -m "real_plugins or real_scsynth"`; and
-  `make check-instruments` is `uv run check-instruments`.
+  `uv run ruff format --check .`, `uv run ruff check .`, `uv run ty check`, and
+  `uv run pytest -n auto`; `make test-real` is `uv run pytest -m "real_plugins or real_scsynth"`;
+  and `make check-instruments` is `uv run check-instruments`.
 - To try the commands, run `uv --project <this repo> run init-workspace --setup surge` in a
   scratch directory outside the repo, then run the other commands there the same way.
 - To run an existing studio's commands against this checkout instead of the poser its

@@ -1691,7 +1691,7 @@ def test_create_effect_refuses_a_platform_without_worker_isolation(
 
 def test_create_effect_builds_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # An instrument also needs `native()`, which imports `msvcrt` under a simulated `win32`; CI's
-    # Windows job builds instruments for real.
+    # Windows Pedalboard job builds instruments for real.
     monkeypatch.setattr(sys, "platform", "win32")
 
     assert isinstance(make_effect(tmp_path), PedalboardEffect)

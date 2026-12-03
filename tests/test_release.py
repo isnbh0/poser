@@ -256,19 +256,77 @@ REQUIRED_REAL_NODES = [
 ]
 
 
-@pytest.mark.parametrize("job", ["windows", "windows-py314"])
-def test_windows_jobs_require_the_same_real_plugin_nodes(job: str) -> None:
-    """Both Windows jobs run every required real-plugin node; none drops out of a list silently."""
+def test_windows_pedalboard_runs_every_required_real_plugin_node() -> None:
+    """The Pedalboard job runs every required real-plugin node; none drops out silently."""
     workflow = yaml.safe_load(
         (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
     )
     node = re.compile(r'"(tests/test_\w+_real\.py::[\w\[\].]+)"')
     # The real-plugin step is the one that lists the most nodes; others name one or two.
     listed = max(
-        (set(node.findall(step.get("run", ""))) for step in workflow["jobs"][job]["steps"]),
+        (
+            set(node.findall(step.get("run", "")))
+            for step in workflow["jobs"]["windows-pedalboard"]["steps"]
+        ),
         key=len,
     )
     assert listed == set(REQUIRED_REAL_NODES)
+
+
+def test_windows_matrix_jobs_cover_the_repository_python_and_3_14() -> None:
+    """The primary matrix entry is the pinned interpreter, and once-only steps run only there."""
+    python_version = (REPO_DIR / ".python-version").read_text(encoding="utf-8").strip()
+    workflow = yaml.safe_load(
+        (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
+    )
+    for name in ["windows-suite", "windows-pedalboard"]:
+        job = workflow["jobs"][name]
+        assert job["strategy"]["matrix"]["include"] == [
+            {"python": python_version, "primary": True},
+            {"python": "3.14", "primary": False},
+        ]
+        assert job["env"]["UV_PYTHON"] == "${{ matrix.python }}"
+    once = {
+        "Format, lint, and types (required)",
+        "UTF-8 output through the documented PowerShell setting (required)",
+    }
+    steps = [
+        step for step in workflow["jobs"]["windows-suite"]["steps"] if step.get("name") in once
+    ]
+    assert {step["name"] for step in steps} == once
+    for step in steps:
+        assert step["if"] == "${{ !cancelled() && matrix.primary }}"
+
+
+def test_the_plugin_free_suite_runs_after_surge_xt_is_installed() -> None:
+    """The suite proves that it ignores an installed Surge XT only if Surge is installed first."""
+    workflow = yaml.safe_load(
+        (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["windows-suite"]["steps"]
+    (install,) = [
+        index
+        for index, step in enumerate(steps)
+        if step.get("uses") == "./.github/actions/install-surge-xt"
+    ]
+    (suite,) = [
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Plugin-free suite (required)"
+    ]
+    assert install < suite
+
+
+def test_the_surge_xt_action_runs_its_steps_in_pwsh() -> None:
+    """A composite run step without a shell fails only at run time, and actionlint skips it."""
+    action = yaml.safe_load(
+        (REPO_DIR / ".github/actions/install-surge-xt/action.yml").read_text(encoding="utf-8")
+    )
+    assert action["runs"]["using"] == "composite"
+    run_steps = [step for step in action["runs"]["steps"] if "run" in step]
+    assert run_steps
+    for step in run_steps:
+        assert step["shell"] == "pwsh"
 
 
 def test_windows_long_paths_command_matches_the_documented_command() -> None:
@@ -280,7 +338,7 @@ def test_windows_long_paths_command_matches_the_documented_command() -> None:
     )
     (step,) = [
         step
-        for step in workflow["jobs"]["windows"]["steps"]
+        for step in workflow["jobs"]["windows-studio"]["steps"]
         if step.get("name") == "Long paths off and on (required)"
     ]
     (enable,) = re.findall(
