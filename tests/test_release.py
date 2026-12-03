@@ -268,8 +268,15 @@ def test_windows_pedalboard_shards_run_every_required_real_plugin_node_once() ->
         if step.get("name") == "Surge XT and Surge XT Effects through Pedalboard (required)"
     ]
     block = re.compile(r"^\s*(\w+) = @\(\n(.*?)^\s*\)$", re.MULTILINE | re.DOTALL)
-    node = re.compile(r'"(tests/test_\w+_real\.py::[\w\[\].]+)"')
-    shards = {name: node.findall(body) for name, body in block.findall(step["run"])}
+    # Every line of a block is one quoted node, so a comment or a broader path cannot hide a
+    # node from this check while PowerShell runs something else.
+    node = re.compile(r'\s*"(tests/test_\w+_real\.py::[\w\[\].]+)"\s*')
+    shards: dict[str, list[str]] = {}
+    for name, body in block.findall(step["run"]):
+        lines = [line for line in body.splitlines() if line.strip()]
+        matches = [node.fullmatch(line) for line in lines]
+        assert all(matches), (name, lines)
+        shards[name] = [match.group(1) for match in matches if match]
     assert set(shards) == {entry["shard"] for entry in job["strategy"]["matrix"]["include"]}
     listed = [name for nodes in shards.values() for name in nodes]
     assert len(listed) == len(set(listed))
