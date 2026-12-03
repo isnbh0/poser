@@ -1,8 +1,10 @@
-"""Paths of an exact length, and the longest path a system lets this process create."""
+"""Paths of an exact length, and whether a system lets this process create one."""
 
 import shutil
 from collections.abc import Callable
 from pathlib import Path
+
+from poser.core.paths import PathUnit
 
 
 def path_of_length(base: Path, total: int, fill: str = "d") -> Path:
@@ -29,26 +31,36 @@ def make_file(path: Path) -> None:
     path.write_bytes(b"")
 
 
-def longest_created(base: Path, create: Callable[[Path], None], below: int, fill: str = "d") -> int:
-    """The length, in characters, of the longest `path_of_length(base, length, fill)` shorter
-    than `below` that `create` makes, found by bisection; a system that makes one makes every
-    shorter. Each attempt starts from an empty `base`, so no earlier attempt's file stands where
-    a folder must go, or its folder where the file must. The system refuses with an OSError, or,
-    on Windows past 32,767 characters, Python refuses with a ValueError."""
-
-    def attempt(length: int) -> None:
-        if base.exists():
-            shutil.rmtree(base)
+def creates(base: Path, create: Callable[[Path], None], length: int, fill: str = "d") -> bool:
+    """Whether `create` makes `path_of_length(base, length, fill)`. Each attempt starts from an
+    empty `base`, so no earlier attempt's file stands where a folder must go, or its folder where
+    the file must. The system refuses with an OSError, or, on Windows past 32,767 characters,
+    Python refuses with a ValueError."""
+    if base.exists():
+        shutil.rmtree(base)
+    try:
         create(path_of_length(base, length, fill))
+    except (OSError, ValueError):
+        return False
+    return True
 
-    low, high = len(str(base.absolute())) + 2, below
-    attempt(low)
+
+def longest_within(base: Path, most: int, unit: PathUnit, fill: str = "d") -> int:
+    """The length, in characters, of the longest `path_of_length(base, length, fill)` that holds
+    at most `most` of `unit`, found by bisection without touching the file system."""
+
+    def size(length: int) -> int:
+        return unit.length(str(path_of_length(base, length, fill)))
+
+    low = len(str(base.absolute())) + 2
+    assert size(low) <= most, f"{base} is too long to stay within {most} {unit.value}"
+    high = low + 1
+    while size(high) <= most:
+        low, high = high, 2 * high
     while high - low > 1:
         middle = (low + high) // 2
-        try:
-            attempt(middle)
-        except (OSError, ValueError):
-            high = middle
-        else:
+        if size(middle) <= most:
             low = middle
+        else:
+            high = middle
     return low

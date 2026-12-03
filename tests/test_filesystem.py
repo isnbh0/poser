@@ -15,7 +15,7 @@ import pytest
 from helpers import assert_mode
 from interpreter import start_python
 from links import LINK_KINDS, make_link
-from paths import longest_created, make_directory, make_file, path_of_length
+from paths import creates, longest_within, make_directory, make_file, path_of_length
 
 from poser.adapters import filesystem
 from poser.adapters.filesystem import LINK_PROBE_PREFIX, FileSystem, native, require_workspace_links
@@ -767,10 +767,11 @@ def test_remove_tree_of_nothing_raises_file_not_found(fs: FileSystem, tmp_path: 
 def test_the_path_limit_is_where_the_system_refuses(
     fs: FileSystem, tmp_path: Path, fill: str
 ) -> None:
-    """The longest directory and file paths this process creates, of `fill` characters, reach
-    the reported limit, and for an exact limit one character more passes it. `d` is one byte and
-    one UTF-16 unit, `€` three bytes and one unit, and `𝄞` four bytes and two units, so a limit
-    counted in the wrong unit fails. The Windows workflow sets POSER_EXPECT_LONG_PATHS to the
+    """The process creates directory and file paths of `fill` characters as long as the reported
+    limit, and for an exact limit refuses one character more. `d` is one byte and one UTF-16
+    unit, `€` three bytes and one unit, and `𝄞` four bytes and two units, so a limit counted in
+    the wrong unit fails. A system that makes a path makes every shorter one, so the paths at the
+    limit stand for every length. The Windows workflow sets POSER_EXPECT_LONG_PATHS to the
     long-paths switch it set."""
     limit = fs.path_limit()
     if (expected := os.environ.get("POSER_EXPECT_LONG_PATHS")) is not None:
@@ -780,10 +781,12 @@ def test_the_path_limit_is_where_the_system_refuses(
         ("f", make_file, limit.file),
     ):
         base = tmp_path / name
-        longest = longest_created(base, create, most + 100, fill)
-        lengths = [
-            limit.unit.length(str(path_of_length(base, length, fill)))
-            for length in (longest, longest + 1)
-        ]
-        fits = lengths[0] <= most < lengths[1] if limit.exact else most <= lengths[0]
-        assert fits, (name, lengths, most, limit.exact)
+        within = longest_within(base, most, limit.unit, fill)
+        if limit.exact:
+            assert creates(base, create, within, fill), (name, within, most)
+            assert not creates(base, create, within + 1, fill), (name, within + 1, most)
+        else:
+            # The shortest path that reaches the limit, which the system must make.
+            at_most = limit.unit.length(str(path_of_length(base, within, fill)))
+            reach = within if at_most == most else within + 1
+            assert creates(base, create, reach, fill), (name, reach, most)
