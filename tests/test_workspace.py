@@ -2,13 +2,15 @@
 
 import json
 import sys
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from helpers import REPO_DIR
 from workspaces import make_workspace, stored_stems, write_song
 
-from poser.cli import analyze, check, guide, render, sounds
+from poser.cli import analyze, check, export, guide, piano_roll, prune_records, read, render, sounds
 from poser.cli.common import EXIT_ALL_PASS, EXIT_BAD_CONFIG
 from poser.cli.workspace import (
     InvalidSongPathError,
@@ -82,10 +84,21 @@ COMMANDS: list[tuple[str, Callable[[list[str]], int], list[str]]] = [
     ("check-instruments", check.main, []),
     ("render-song", render.main, ["song.yaml"]),
     ("analyze-song", analyze.main, ["song.yaml"]),
+    ("export-song", export.main, ["song.yaml", "--destination", "out"]),
+    ("piano-roll", piano_roll.main, ["song.yaml", "--output", "out.png"]),
+    ("read-song", read.main, ["song.yaml"]),
     ("list-sounds", sounds.list_main, []),
     ("save-sound", sounds.save_main, ["synth", "x", "--description", "d"]),
     ("update-guide", guide.main, []),
+    ("prune-records", prune_records.main, ["song.yaml"]),
 ]
+
+
+def test_workspace_commands_cover_all_project_scripts_except_init() -> None:
+    scripts = tomllib.loads((REPO_DIR / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "scripts"
+    ]
+    assert {prog for prog, _, _ in COMMANDS} == set(scripts) - {"init-workspace"}
 
 
 @pytest.mark.parametrize(("prog", "main", "argv"), COMMANDS, ids=[prog for prog, _, _ in COMMANDS])

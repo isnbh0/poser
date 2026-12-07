@@ -614,6 +614,9 @@ def test_packaged_reference_and_neutral_resources() -> None:
 
 def test_package_is_marked_typed() -> None:
     assert (REPO_DIR / "src" / "poser" / "py.typed").is_file()
+    assert (
+        REPO_DIR / "packages" / "poser-scsynth" / "src" / "poser_scsynth" / "py.typed"
+    ).is_file()
 
 
 def test_scsynth_distribution_declares_its_host_and_runtime_libraries() -> None:

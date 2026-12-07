@@ -8,7 +8,10 @@ This is the check that fails when an eager import sneaks back into a module thes
 import subprocess
 import sys
 
-COMMANDS = "poser.cli.init_workspace, poser.cli.read, poser.cli.sounds, poser.cli.guide"
+COMMANDS = (
+    "poser.cli.init_workspace, poser.cli.read, poser.cli.sounds, "
+    "poser.cli.guide, poser.cli.piano_roll, poser.cli.prune_records"
+)
 
 COMMANDS_FREE_OF_NUMPY_AND_MATPLOTLIB = (
     f"import {COMMANDS}, sys; assert 'numpy' not in sys.modules and 'matplotlib' not in sys.modules"

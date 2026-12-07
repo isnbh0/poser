@@ -768,7 +768,7 @@ def _source_paths() -> list[Path]:
     root = (
         Path(__file__).resolve().parents[1] / "packages" / "poser-scsynth" / "src" / "poser_scsynth"
     )
-    return sorted(root.glob("*.py"))
+    return sorted(root.rglob("*.py"))
 
 
 def _imported_modules(path: Path) -> set[str]:
@@ -776,7 +776,9 @@ def _imported_modules(path: Path) -> set[str]:
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or node.module is None:
+                pytest.fail(f"{path}:{node.lineno} uses a relative import")
             modules.add(node.module)
             modules.update(f"{node.module}.{alias.name}" for alias in node.names)
     return modules
@@ -818,6 +820,13 @@ def test_boundary_catches_an_adapter_import(tmp_path: Path) -> None:
         f"{smuggled.name}: poser.adapters",
         f"{smuggled.name}: poser.adapters.loading",
     ]
+
+
+def test_boundary_catches_a_relative_import(tmp_path: Path) -> None:
+    relative = tmp_path / "relative.py"
+    relative.write_text("from . import x\n", encoding="utf-8", newline="\n")
+    with pytest.raises(pytest.fail.Exception):
+        _boundary_violations([relative])
 
 
 # The shipped voice's bytes are part of every identity it feeds, so they are pinned.

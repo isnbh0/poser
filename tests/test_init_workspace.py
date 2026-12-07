@@ -280,6 +280,7 @@ def test_an_unsupported_platform_is_named_and_writes_nothing(
     diagnostic = capsys.readouterr().err
     assert diagnostic.startswith("init-workspace: ")
     assert "freebsd14" in diagnostic
+    assert "file-system support" in diagnostic
     assert "docs/setup.md#prerequisites" in diagnostic
     assert "poser.toml:" not in diagnostic
     for name in ("AGENTS.md", "POSER.md", "CLAUDE.md", "poser.toml", "songs/demo.yaml"):

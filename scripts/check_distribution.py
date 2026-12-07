@@ -4,7 +4,9 @@ Run with a freshly installed environment's Python -I, from outside the checkout.
 The empty VST3 directory is only a path fixture; no command loads a plugin.
 """
 
+import argparse
 import importlib
+import importlib.util
 import os
 import subprocess
 import sys
@@ -48,21 +50,29 @@ def run(name: str, *args: str, cwd: Path) -> str:
     return result.stdout
 
 
-def main() -> None:
-    checkout = Path(__file__).resolve().parents[1]
-    require(bool(sys.flags.isolated), "Run this script with Python -I")
-    require(sys.prefix != sys.base_prefix, "Use a fresh virtual environment")
-    require(not Path.cwd().resolve().is_relative_to(checkout), "Run outside the checkout")
-    module = importlib.import_module("poser")
+def verify_installed(package: str, checkout: Path) -> Path:
+    """Verify `package` imports from the virtual environment and not from `checkout`."""
+    module = importlib.import_module(package)
     origin = module.__file__
     if origin is None:
-        raise RuntimeError("Missing poser module file")
+        raise RuntimeError(f"Missing {package} module file")
     installed = Path(origin).resolve()
-    require(installed.is_relative_to(Path(sys.prefix).resolve()), "poser is outside the venv")
-    require(not installed.is_relative_to(checkout), "poser imported from the checkout")
+    require(installed.is_relative_to(Path(sys.prefix).resolve()), f"{package} is outside the venv")
+    require(not installed.is_relative_to(checkout), f"{package} imported from the checkout")
+    return installed
+
+
+def check_standalone(checkout: Path) -> None:
+    """Verify the standalone `poser` distribution without `poser-scsynth`."""
+    installed = verify_installed("poser", checkout)
     print(f"Plugin-free packaging smoke (not audio acceptance): {installed}", flush=True)
+    require(
+        importlib.util.find_spec("poser_scsynth") is None,
+        "poser_scsynth should not be installed in standalone mode",
+    )
 
     resources = files("poser")
+    require(resources.joinpath("py.typed").is_file(), "Missing resource: py.typed")
     for resource in (
         "scaffold/agents.md",
         "scaffold/claude.md",
@@ -118,6 +128,52 @@ def main() -> None:
             guides[advice] = (studio / "POSER.md").read_text(encoding="utf-8")
         require(guides["off"] != guides["on"], "Advice did not change the guide")
     print("Plugin-free distribution smoke passed; no plugin or audio was tested.")
+
+
+def check_scsynth(checkout: Path) -> None:
+    """Verify the `poser-scsynth` distribution installed alongside `poser`."""
+    installed = verify_installed("poser_scsynth", checkout)
+    print(f"Plugin-free scsynth packaging smoke (not audio acceptance): {installed}", flush=True)
+
+    resources = files("poser_scsynth")
+    require(resources.joinpath("py.typed").is_file(), "Missing resource: poser_scsynth/py.typed")
+    guide_bytes = resources.joinpath("guide.md").read_bytes()
+    require(bool(guide_bytes), "Missing resource: poser_scsynth/guide.md")
+    guide_text = resources.joinpath("guide.md").read_text(encoding="utf-8").strip()
+
+    with TemporaryDirectory(prefix="poser-scsynth-distribution-") as directory:
+        studio = Path(directory)
+        (studio / "poser.toml").write_text(
+            '[instruments.sc]\nadapter = "poser_scsynth.instrument:create"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        run("update-guide", cwd=studio)
+        poser_md = (studio / "POSER.md").read_text(encoding="utf-8")
+        require(guide_text in poser_md, "POSER.md missing poser_scsynth guide")
+        run("update-guide", "--check", cwd=studio)
+        listing = run("list-sounds", cwd=studio)
+        require("sc:builtin/additive-voice" in listing, "scsynth built-in sound missing")
+    print("Plugin-free scsynth distribution smoke passed; no engine or audio was tested.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--scsynth-only",
+        action="store_true",
+        help="Verify poser-scsynth packaging without repeating base poser smoke checks.",
+    )
+    args = parser.parse_args()
+
+    checkout = Path(__file__).resolve().parents[1]
+    require(bool(sys.flags.isolated), "Run this script with Python -I")
+    require(sys.prefix != sys.base_prefix, "Use a fresh virtual environment")
+    require(not Path.cwd().resolve().is_relative_to(checkout), "Run outside the checkout")
+    if args.scsynth_only:
+        check_scsynth(checkout)
+    else:
+        check_standalone(checkout)
 
 
 if __name__ == "__main__":

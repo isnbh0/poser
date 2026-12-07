@@ -35,26 +35,40 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3
-      - name: Build and install a clean distribution
+      - name: Build clean distributions and virtual environment
         env:
           ARTIFACT: ${{ matrix.artifact }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $dist = Join-Path $env:RUNNER_TEMP "poser-dist"
           $venv = Join-Path $env:RUNNER_TEMP "poser-venv"
-          uv build --out-dir $dist
+          uv build --all-packages --out-dir $dist
           uv venv --python 3.13 $venv
           $python = Join-Path $venv ($IsWindows ? "Scripts/python.exe" : "bin/python")
           $suffix = if ($env:ARTIFACT -eq "wheel") { "*.whl" } else { "*.tar.gz" }
-          $artifact = @(Get-ChildItem -Path $dist -Filter $suffix)
-          if ($artifact.Count -ne 1) { throw "expected one $suffix in $dist, found $($artifact.Count)" }
-          uv pip install --python $python $artifact[0].FullName
+          $artifacts = @(Get-ChildItem -Path $dist -Filter $suffix)
+          if ($artifacts.Count -ne 2) { throw "expected two $suffix in $dist, found $($artifacts.Count)" }
+          $poser = @($artifacts | Where-Object { $_.Name -like "poser-$suffix" })
+          $scsynth = @($artifacts | Where-Object { $_.Name -like "poser_scsynth-$suffix" })
+          if ($poser.Count -ne 1) { throw "expected one poser-$suffix in $dist, found $($poser.Count)" }
+          if ($scsynth.Count -ne 1) { throw "expected one poser_scsynth-$suffix in $dist, found $($scsynth.Count)" }
           "POSER_PYTHON=$python" >> $env:GITHUB_ENV
-      - name: Smoke packaging only (no real plugin or audio acceptance)
+          "POSER_ARTIFACT=$($poser[0].FullName)" >> $env:GITHUB_ENV
+          "SCSYNTH_ARTIFACT=$($scsynth[0].FullName)" >> $env:GITHUB_ENV
+      - name: Smoke standalone poser packaging (no real plugin or audio acceptance)
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          uv pip install --python $env:POSER_PYTHON $env:POSER_ARTIFACT
           Set-Location $env:RUNNER_TEMP
-          & $env:POSER_PYTHON -I (Join-Path $env:GITHUB_WORKSPACE "scripts/check_distribution.py")
+          $script = Join-Path $env:GITHUB_WORKSPACE "scripts/check_distribution.py"
+          & $env:POSER_PYTHON -I $script
+      - name: Smoke poser-scsynth packaging (no engine or audio acceptance)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          uv pip install --python $env:POSER_PYTHON $env:POSER_ARTIFACT $env:SCSYNTH_ARTIFACT
+          Set-Location $env:RUNNER_TEMP
+          $script = Join-Path $env:GITHUB_WORKSPACE "scripts/check_distribution.py"
+          & $env:POSER_PYTHON -I $script --scsynth-only
 
   windows-suite:
     name: Windows suite (Python ${{ matrix.python }})

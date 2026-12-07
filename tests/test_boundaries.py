@@ -45,9 +45,11 @@ FILE_SYSTEM_FACILITY = {
     "poser/adapters/filesystem_windows.py",
 }
 SCSYNTH = Path(__file__).resolve().parent.parent / "packages" / "poser-scsynth" / "src"
+SCSYNTH_PKG = SCSYNTH / "poser_scsynth"
+PACKAGE_ROOTS = ((SRC, POSER), (SCSYNTH, SCSYNTH_PKG))
 LIBRARY_HOMES = {
     "pyloudnorm": {"poser/adapters/measuring.py"},
-    "scipy": {"poser/adapters/measuring.py"},
+    "scipy": {"poser/adapters/measuring.py", "poser_scsynth/instrument.py"},
     "matplotlib": {"poser/adapters/spectrogram.py", "poser/adapters/piano_roll.py"},
 }
 
@@ -56,9 +58,9 @@ def source_files(root: Path = POSER) -> list[Path]:
     return sorted(path for path in root.rglob("*.py") if "__pycache__" not in path.parts)
 
 
-def module_name(path: Path) -> str:
-    """Return the dotted name of a module file under `src/`."""
-    parts = list(path.relative_to(SRC).with_suffix("").parts)
+def module_name(path: Path, root: Path = SRC) -> str:
+    """Return the dotted name of a module file under `root`."""
+    parts = list(path.relative_to(root).with_suffix("").parts)
     if parts[-1] == "__init__":
         parts.pop()
     return ".".join(parts)
@@ -88,12 +90,14 @@ def imports(path: Path) -> set[str]:
     return {module for module, _ in _import_targets(path)}
 
 
-def edges(path: Path, modules: set[str] = MODULES) -> set[str]:
-    """Return the `poser` modules the file loads: `from a.b import c` loads `a.b.c` when that is a
-    module, and `a.b` otherwise."""
+def edges(
+    path: Path, modules: set[str] = MODULES, packages: tuple[str, ...] = ("poser",)
+) -> set[str]:
+    """Return the modules in `packages` the file loads: `from a.b import c` loads `a.b.c` when
+    that is a module, and `a.b` otherwise."""
     loaded: set[str] = set()
     for module, names in _import_targets(path):
-        if module.split(".", 1)[0] != "poser":
+        if module.split(".", 1)[0] not in packages:
             continue
         submodules = {f"{module}.{name}" for name in names} & modules
         loaded |= submodules
@@ -228,15 +232,26 @@ def test_the_tally_and_the_readings_import_no_port() -> None:
 
 
 def test_no_import_cycles() -> None:
-    graph = {module_name(path): edges(path) for path in source_files()}
+    all_modules = {
+        module_name(path, root) for root, pkg in PACKAGE_ROOTS for path in source_files(pkg)
+    }
+    graph = {
+        module_name(path, root): edges(path, all_modules, ("poser", "poser_scsynth"))
+        for root, pkg in PACKAGE_ROOTS
+        for path in source_files(pkg)
+    }
     cycle = find_cycle(graph)
     assert cycle is None, " -> ".join(cycle)
 
 
 def test_package_inits_hold_no_imports() -> None:
-    for path in source_files():
-        if path.name == "__init__.py" and path.parent != POSER:
-            assert not _import_targets(path), f"{path} imports"
+    all_modules = {
+        module_name(path, root) for root, pkg in PACKAGE_ROOTS for path in source_files(pkg)
+    }
+    for _, pkg in PACKAGE_ROOTS:
+        for path in source_files(pkg):
+            if path.name == "__init__.py" and path.parent != POSER:
+                assert not _import_targets(path), f"{path} imports"
     api_edges = edges(POSER / "__init__.py")
     assert api_edges
     for target in api_edges:
@@ -245,13 +260,23 @@ def test_package_inits_hold_no_imports() -> None:
     # The packaged showcase is editable user song code, not a library implementation.
     showcase = POSER / "reference_setups" / "surge" / "showcase.py"
     assert edges(showcase) == {"poser"}
-    for path in source_files():
-        if path != showcase:
-            assert "poser" not in edges(path), f"{module_name(path)} imports poser itself"
+    for root, pkg in PACKAGE_ROOTS:
+        for path in source_files(pkg):
+            if path != showcase:
+                loaded = edges(path, all_modules, ("poser", "poser_scsynth"))
+                assert "poser" not in loaded, f"{module_name(path, root)} imports poser itself"
+                assert "poser_scsynth" not in loaded, (
+                    f"{module_name(path, root)} imports poser_scsynth itself"
+                )
 
 
 def test_dynamic_imports_only_in_loaders() -> None:
-    found = {module_name(path) for path in source_files() if has_dynamic_import(path)}
+    found = {
+        module_name(path, root)
+        for root, pkg in PACKAGE_ROOTS
+        for path in source_files(pkg)
+        if has_dynamic_import(path)
+    }
     assert found <= DYNAMIC_IMPORT_LOADERS
 
 
@@ -338,9 +363,11 @@ def adapter_edges(path: Path) -> set[str]:
 
 
 def test_adapters_never_import_commands_or_composition() -> None:
+    adapter_roots = ((SRC, ADAPTERS), (SCSYNTH, SCSYNTH_PKG))
     refused = [
-        f"{module_name(path)} imports {name}"
-        for path in source_files(ADAPTERS)
+        f"{module_name(path, root)} imports {name}"
+        for root, pkg in adapter_roots
+        for path in source_files(pkg)
         for name in sorted(adapter_edges(path))
         if adapter_refuses(name)
     ]
@@ -360,8 +387,9 @@ def is_plugin_code(module: str) -> bool:
 
 def files_importing(test: Callable[[str], bool]) -> set[str]:
     return {
-        path.relative_to(SRC).as_posix()
-        for path in source_files()
+        path.relative_to(root).as_posix()
+        for root, pkg in PACKAGE_ROOTS
+        for path in source_files(pkg)
         if any(test(name) for name in imports(path))
     }
 
@@ -463,14 +491,19 @@ def calls_to(names: set[str], root: Path = POSER) -> set[str]:
 
 def test_only_the_link_predicate_asks_about_symlinks_or_junctions() -> None:
     """`is_symlink` alone misses a junction, so every link check goes through `is_link`."""
-    assert calls_to({"is_symlink", "is_junction", "islink", "isjunction"}) == LINK_PREDICATE
+    found = {
+        file
+        for _, pkg in PACKAGE_ROOTS
+        for file in calls_to({"is_symlink", "is_junction", "islink", "isjunction"}, pkg)
+    }
+    assert found == LINK_PREDICATE
 
 
 def test_no_code_reads_a_link_s_target() -> None:
     """On Windows a junction's target reads back as a `\\\\?\\` path, which differs from the
     plain paths poser compares it with; poser follows links only through `resolve()`."""
-    assert calls_to({"readlink"}) == set()
-    assert calls_to({"readlink"}, SCSYNTH / "poser_scsynth") == set()
+    for _, pkg in PACKAGE_ROOTS:
+        assert calls_to({"readlink"}, pkg) == set()
 
 
 def test_the_call_check_can_fail(tmp_path: Path) -> None:
@@ -512,7 +545,7 @@ def test_only_the_file_system_facility_renames_replaces_or_removes_files() -> No
     facility's Windows backend clears the mark and waits briefly, so every call goes through
     the facility. `write_file` is the one way to publish a file whole."""
     assert file_changes() == FILE_SYSTEM_FACILITY
-    assert file_changes(SCSYNTH) == set()
+    assert file_changes(SCSYNTH_PKG) == set()
 
 
 @pytest.mark.parametrize(
@@ -544,8 +577,9 @@ def test_the_file_change_check_passes_other_calls(tmp_path: Path, call: str) -> 
 
 def test_only_the_wav_adapter_reads_audio_files() -> None:
     readers = {
-        path.relative_to(SRC).as_posix()
-        for path in source_files()
+        path.relative_to(root).as_posix()
+        for root, pkg in PACKAGE_ROOTS
+        for path in source_files(pkg)
         for module, names in _import_targets(path)
         if module == "pedalboard.io"
         or module.startswith("pedalboard.io.")
