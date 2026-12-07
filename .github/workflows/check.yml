@@ -21,14 +21,43 @@ jobs:
       - run: uv sync --locked
       - run: make check
 
+  linux-check:
+    name: Linux suite (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.13"
+            primary: true
+          - python: "3.14"
+            primary: false
+    env:
+      UV_LOCKED: "1"
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Python (required)
+        run: uv run python -c "import sys; print(sys.version); print(sys.executable); print(sys._base_executable); assert '%d.%d' % sys.version_info[:2] == sys.argv[1]" ${{ matrix.python }}
+      - name: Format, lint, types, and plugin-free suite (required)
+        if: ${{ !cancelled() && matrix.primary }}
+        run: make check
+      - name: Plugin-free suite (required)
+        if: ${{ !cancelled() && !matrix.primary }}
+        run: uv run pytest -n auto -q -rs
+
   distribution:
     name: Plugin-free packaging (${{ matrix.os }}, ${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
         artifact: [wheel, sdist]
-    # PowerShell on both, so one script handles Windows paths and the venv's Scripts\python.exe.
+    # PowerShell on every OS, so one script handles Windows paths and the venv's Scripts\python.exe.
     defaults:
       run:
         shell: pwsh

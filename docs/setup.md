@@ -13,7 +13,7 @@ To have an agent help, paste the one-line prompt from the
 
 You need Git and [uv](https://docs.astral.sh/uv/). Git is required because poser installs from a
 Git URL. uv finds or downloads Python itself, so Python needs no separate install. The studio pins
-Python 3.13 in `.python-version`, the version poser's Windows CI tests, and uv downloads it if it is
+Python 3.13 in `.python-version`, the primary version poser's CI tests, and uv downloads it if it is
 missing. On Windows, `winget install --id Git.Git -e --source winget` and
 `winget install --id=astral-sh.uv -e` install Git and uv; without winget, use the
 [Git for Windows installer](https://git-scm.com/downloads/win) and
@@ -22,13 +22,14 @@ PowerShell window afterwards so it finds them. Install or locate Surge XT before
 [Surge guide](../src/poser/reference_setups/surge/README.md) covers installation, searched
 locations, and custom paths.
 
-CI runs poser's tests on macOS and on Windows x64 (Windows Server), and its real-plugin and
-real-SuperCollider tests on Windows x64; on macOS those run locally. Windows on Arm is not
-supported: Pedalboard, which plays VST3 instruments, publishes no build for it, and poser refuses to
-run there even with x64 Python under emulation. Linux has the file-system support poser needs but is
-untested, and the Surge reference setup searches only macOS and Windows locations, so on Linux pass
-`--plugin-path` and `--presets-path` to `init-workspace`. Rendering is offline, so it needs no audio
-interface, ASIO driver, or other audio driver.
+CI runs poser's plugin-free tests and packaging checks on macOS, Linux, and Windows x64 (Windows
+Server), and its real-plugin and real-SuperCollider tests on Windows x64; on macOS those run
+locally. Windows on Arm is not supported: Pedalboard, which plays VST3 instruments, publishes no
+build for it, and poser refuses to run there even with x64 Python under emulation. Linux's
+plugin-free suite and packaging run in CI; real-plugin rendering on Linux is untested, and the Surge
+reference setup searches only macOS and Windows locations, so on Linux pass `--plugin-path` and
+`--presets-path` to `init-workspace`. Rendering is offline, so it needs no audio interface, ASIO
+driver, or other audio driver.
 
 On Windows, pedalboard needs the Microsoft Visual C++ Redistributable (x64), which most machines
 already have; if it is missing, poser names it and how to install it.

@@ -4,8 +4,9 @@ Inspect my environment first, starting with my platform. On Windows x64, run the
 commands in PowerShell, because those are the ones Windows CI executes; its bash commands are
 written for macOS and Linux shells, so if your shell tool is bash on Windows, still run the
 PowerShell commands, through PowerShell. On Windows on Arm, stop and tell me that poser does not
-support it, even with x64 Python under emulation. On Linux, tell me that poser is untested there and
-that the Surge setup needs explicit paths, then ask before continuing. Preserve existing work, and
+support it, even with x64 Python under emulation. On Linux, tell me that real-plugin rendering is
+untested there and that the Surge setup needs explicit paths (`--plugin-path` and `--presets-path`),
+then ask before continuing. Preserve existing work, and
 ask before actions that need permission. On Windows, if Surge XT is not installed, prefer its
 portable zip, which needs no administrator approval.
 If I already have a poser studio, upgrade it instead by following

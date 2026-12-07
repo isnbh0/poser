@@ -362,16 +362,21 @@ def test_windows_pedalboard_shards_run_every_required_real_plugin_node_once() ->
     )
 
 
-def test_windows_matrix_jobs_cover_the_repository_python_and_3_14() -> None:
-    """The primary matrix entry is the pinned interpreter, and once-only steps run only there."""
+def _python_matrix() -> list[dict[str, str | bool]]:
+    """Return the CI Python matrix entries anchored to the pinned repository interpreter."""
     python_version = (REPO_DIR / ".python-version").read_text(encoding="utf-8").strip()
-    workflow = yaml.safe_load(
-        (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
-    )
-    pythons = [
+    return [
         {"python": python_version, "primary": True},
         {"python": "3.14", "primary": False},
     ]
+
+
+def test_windows_matrix_jobs_cover_the_repository_python_and_3_14() -> None:
+    """The primary matrix entry is the pinned interpreter, and once-only steps run only there."""
+    workflow = yaml.safe_load(
+        (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
+    )
+    pythons = _python_matrix()
     suite = workflow["jobs"]["windows-suite"]
     assert suite["strategy"]["matrix"]["include"] == pythons
     pedalboard = workflow["jobs"]["windows-pedalboard"]
@@ -391,6 +396,49 @@ def test_windows_matrix_jobs_cover_the_repository_python_and_3_14() -> None:
     assert {step["name"] for step in steps} == once
     for step in steps:
         assert step["if"] == "${{ !cancelled() && matrix.primary }}"
+
+
+def test_linux_matrix_job_covers_the_repository_python_and_3_14() -> None:
+    """The Linux job covers the pinned interpreter and 3.14, gating checks on primary."""
+    workflow = yaml.safe_load(
+        (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
+    )
+    pythons = _python_matrix()
+    linux = workflow["jobs"]["linux-check"]
+    assert linux["runs-on"] == "ubuntu-latest"
+    assert linux["strategy"]["fail-fast"] is False
+    assert linux["strategy"]["matrix"]["include"] == pythons
+    assert linux["env"]["UV_LOCKED"] == "1"
+    assert linux["env"]["UV_PYTHON"] == "${{ matrix.python }}"
+
+    (python_step,) = [step for step in linux["steps"] if step.get("name") == "Python (required)"]
+    (windows_python_step,) = [
+        step
+        for step in workflow["jobs"]["windows-suite"]["steps"]
+        if step.get("name") == "Python (required)"
+    ]
+    assert "if" not in python_step
+    assert python_step["run"] == windows_python_step["run"]
+
+    (primary_step,) = [step for step in linux["steps"] if step.get("run") == "make check"]
+    assert primary_step["if"] == "${{ !cancelled() && matrix.primary }}"
+
+    (secondary_step,) = [
+        step for step in linux["steps"] if step.get("run") == "uv run pytest -n auto -q -rs"
+    ]
+    assert secondary_step["if"] == "${{ !cancelled() && !matrix.primary }}"
+
+
+def test_distribution_matrix_covers_macos_linux_and_windows() -> None:
+    """The plugin-free packaging smoke job runs on macOS, Linux, and Windows."""
+    workflow = yaml.safe_load(
+        (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
+    )
+    assert workflow["jobs"]["distribution"]["strategy"]["matrix"]["os"] == [
+        "macos-latest",
+        "ubuntu-latest",
+        "windows-latest",
+    ]
 
 
 def test_the_plugin_free_suite_runs_after_surge_xt_is_installed() -> None:
