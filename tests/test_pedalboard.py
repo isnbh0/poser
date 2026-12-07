@@ -21,7 +21,7 @@ from typing import NoReturn, cast
 import numpy as np
 import pytest
 from contracts import check_instrument_contract, check_sound_capture_contract
-from fakes import TempScratch, adapter_context
+from fakes import FakeInstrument, FakeRenderStore, FakeSound, TempScratch, adapter_context
 from helpers import (
     assert_sine_saw_pair,
     fxp_bytes,
@@ -78,10 +78,12 @@ from poser.adapters.pedalboard.worker import (
     render_job,
     render_spans,
 )
+from poser.adapters.wav import WavAudioFiles
 from poser.core.audio import SAMPLE_RATE, Audio, read_raw_audio, write_raw_audio
-from poser.core.graph import Wire
+from poser.core.graph import DelayNode, EffectNode, Graph, TrackNode, Wire
 from poser.core.jsonvalue import Json, JsonValue
-from poser.core.names import Identifier, NodeName, Suffix
+from poser.core.loading import LoadedSong
+from poser.core.names import Identifier, NodeName, SongId, Suffix
 from poser.core.performance import (
     Control,
     NoteOff,
@@ -106,10 +108,10 @@ from poser.core.ports import (
     SoundFailure,
     UnsupportedPlatformError,
 )
-from poser.core.rendering import RENDER_ATTEMPTS
+from poser.core.rendering import RENDER_ATTEMPTS, Rendered, render_song
 from poser.core.song import ControlChange, Note
 from poser.core.sounds import SoundRef
-from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
+from poser.core.statuses import RenderFailureStatus, SoundFailureStatus, StemStatus
 from poser.core.watching import TimedOut, Watch, Watcher, timed_out_detail
 
 SERUM = Identifier("serum")
@@ -2633,13 +2635,14 @@ def make_effect(
     options: dict[str, JsonValue] | None = None,
     scratch: TempScratch | None = None,
     limits: PedalboardLimits | None = None,
+    name: str = "drive",
 ) -> PedalboardEffect:
     options = options or {"builtin": "Gain", "parameters": {"gain_db": -6}}
     if limits is not None:
-        config = effect_from_options("drive", options, tmp_path)
+        config = effect_from_options(name, options, tmp_path)
         return PedalboardEffect(config, scratch or TempScratch(), limits, 1.0)
     context = adapter_context(tmp_path, tmp_path / "sounds", tmp_path / "renders", scratch)
-    return instrument_module.create_effect(Identifier("drive"), options, context)
+    return instrument_module.create_effect(Identifier(name), options, context)
 
 
 def test_the_effect_adapter_renders_headlessly_through_the_worker(tmp_path: Path) -> None:
@@ -2964,6 +2967,48 @@ def test_the_effect_adapter_renders_a_cycle_group_through_the_worker(tmp_path: P
         audio = read_raw_audio(tmp_path / name, request.frames)
         assert isinstance(audio, Audio)
         assert np.array_equal(audio.samples[0], expected[reference]), name
+
+
+def test_render_song_renders_a_feedback_graph_with_pedalboard_builtins_and_wav(
+    tmp_path: Path,
+) -> None:
+    """End-to-end plugin-free feedback render through real Pedalboard builtins and WavAudioFiles."""
+    notes = (Note(beat=0, pitch=60, length=1, velocity=100),)
+    nodes = (
+        TrackNode("track", sound="fake", notes=notes),
+        EffectNode("loop", effect="sum"),
+        DelayNode("late", delay_samples=BUFFER_SIZE),
+        EffectNode("loop.drive", effect="drive"),
+        EffectNode("out", effect="sum"),
+    )
+    wires = (
+        Wire("track", "loop", "audio"),
+        Wire("loop", "late", "audio"),
+        Wire("late", "loop.drive", "audio"),
+        Wire("loop.drive", "loop", "audio", gain_db=-12),
+        Wire("loop", "out", "audio"),
+    )
+    graph = Graph(120, nodes, wires, "feedback")
+    instrument = FakeInstrument("fake", {None: FakeSound()})
+    effects = {
+        Identifier("sum"): make_effect(tmp_path, {"builtin": "sum"}, name="sum"),
+        Identifier("drive"): make_effect(tmp_path),
+    }
+
+    results = render_song(
+        LoadedSong(graph),
+        FakeRenderStore(tmp_path / "renders", stem_suffix=".wav"),
+        SongId("songs/feedback.yaml"),
+        {instrument.name: instrument},
+        WavAudioFiles(native()),
+        effects=effects,
+        scratch=TempScratch(),
+        force=False,
+    )
+
+    assert len(results) == len(nodes)
+    assert all(result.status is StemStatus.RENDERED for result in results)
+    assert all(isinstance(result, Rendered) and result.stem.suffix == ".wav" for result in results)
 
 
 def test_the_group_job_the_adapter_sends_carries_every_member_and_path(

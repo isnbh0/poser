@@ -18,7 +18,7 @@ import numpy as np
 from poser.core.audio import Audio, AudioProblem, read_raw_audio, write_raw_audio
 from poser.core.graph import BUFFER_SIZE, Graph, instantaneous_order
 from poser.core.jsonvalue import Json, JsonValue, json_object
-from poser.core.names import Identifier, SongId, Suffix
+from poser.core.names import Identifier, NodeName, SongId, Suffix
 from poser.core.performance import NoteOff, PitchSupport
 from poser.core.ports import (
     AdapterContext,
@@ -420,8 +420,24 @@ class FakeEffect:
                         out = out * max(0.0, 1.0 - peak)
                     out = np.asarray(out, dtype=np.float32)
                 buffers[name][:, start:end] = out
+        bad_target: NodeName | None = None
+        if self._bad_output is not None and request.outputs:
+            output_names = {name for name, _ in request.outputs}
+            bad_target = next(
+                (
+                    member.name
+                    for member in request.members
+                    if isinstance(member, EffectMember)
+                    and member.recipe.recipe == self.name
+                    and member.name in output_names
+                ),
+                request.outputs[0][0],
+            )
         for name, path in request.outputs:
-            write_raw_audio(path, buffers[str(name)])
+            if name == bad_target:
+                write_constant(path, request.frames, 0.0, bad=self._bad_output)
+            else:
+                write_raw_audio(path, buffers[str(name)])
         return None
 
 

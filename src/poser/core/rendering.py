@@ -696,15 +696,15 @@ def _run_group(
         failure = runner.render_group(request)
         if failure is not None:
             return {}, failure
-        try:
-            outputs = {
-                name: run.audio_files.read(Path(directory) / f"{name}.npy", frames)
-                for name in unit.nodes
-            }
-        except AudioFileError as error:
-            return {}, RenderFailure(
-                RenderFailureStatus.CRASHED, f"the group's worker wrote unusable audio: {error}"
-            )
+        outputs: dict[NodeName, Audio] = {}
+        for name, path in request.outputs:
+            audio = read_raw_audio(path, frames)
+            if isinstance(audio, AudioProblem):
+                return {}, RenderFailure(
+                    RenderFailureStatus.CRASHED,
+                    f"the group's worker wrote unusable audio: {audio.message}",
+                )
+            outputs[name] = audio
     return outputs, None
 
 

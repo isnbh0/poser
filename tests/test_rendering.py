@@ -24,6 +24,8 @@ from fakes import (
     TempScratch,
 )
 
+from poser.adapters.filesystem import native
+from poser.adapters.wav import WavAudioFiles
 from poser.core import cache, planning, rendering
 from poser.core.analysis import AnalysisTools, _analyze, analyze_song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
@@ -51,6 +53,7 @@ from poser.core.planning import (
     resolve_node,
 )
 from poser.core.ports import (
+    AudioFiles,
     Effect,
     EffectRenderRequest,
     GroupRenderRequest,
@@ -120,6 +123,7 @@ class Setup:
         instrument: FakeInstrument | None = None,
         effect: NamedEffect | None = None,
         effects: NamedEffect | Sequence[NamedEffect] | None = None,
+        audio_files: AudioFiles | None = None,
     ) -> None:
         self.instrument = instrument or make_instrument()
         self.effect = effect
@@ -129,9 +133,9 @@ class Setup:
             self.extra = tuple(effects)
         else:
             self.extra = (effects,)
-        self.renders = FakeRenderStore(tmp_path / "renders")
+        self.audio_files: AudioFiles = audio_files or NpyAudioFiles()
+        self.renders = FakeRenderStore(tmp_path / "renders", stem_suffix=self.audio_files.suffix)
         self.store: FakeSongStore = self.renders.song(SONG_ID)
-        self.audio_files = NpyAudioFiles()
         self.progress: list[str] = []
         self.song: Song | Graph | None = None
 
@@ -1442,11 +1446,17 @@ def loop_graph(*, delay_samples: int = BUFFER_SIZE, notes: tuple[Note, ...] = NO
     return Graph(120, nodes, wires, "feedback")
 
 
-def loop_setup(tmp_path: Path) -> tuple[Setup, FakeEffect, FakeEffect]:
+def loop_setup(
+    tmp_path: Path, *, audio_files: AudioFiles | None = None
+) -> tuple[Setup, FakeEffect, FakeEffect]:
     """A setup with the loop's two recipes, handed back so tests can read their counters."""
     sum_effect = FakeEffect("sum", identity="sum", amount=1.0)
     drive_effect = FakeEffect("drive", identity="drive", amount=2.0)
-    return Setup(tmp_path, effects=(sum_effect, drive_effect)), sum_effect, drive_effect
+    return (
+        Setup(tmp_path, effects=(sum_effect, drive_effect), audio_files=audio_files),
+        sum_effect,
+        drive_effect,
+    )
 
 
 def stem_of(setup: Setup, name: NodeName, frames: int) -> Audio:
@@ -1491,6 +1501,49 @@ def test_the_loop_matches_a_per_sample_reference_and_holds_silence_before_fill(
         stem_of(setup, LATE, FRAMES).samples[0][:BUFFER_SIZE], np.zeros(BUFFER_SIZE, np.float32)
     )
     assert not np.any(stem_of(setup, LATE, FRAMES).samples[0][:BUFFER_SIZE])
+
+
+def test_feedback_graph_renders_through_wav_audio_files(tmp_path: Path) -> None:
+    audio_files = WavAudioFiles(native())
+    setup, _, _ = loop_setup(tmp_path, audio_files=audio_files)
+    graph = loop_graph()
+
+    results = by_name(setup.render(graph))
+
+    assert len(results) == 6
+    assert all(result.status is StemStatus.RENDERED for result in results.values())
+    for result in results.values():
+        assert ok(result).stem.suffix == ".wav"
+    expected = reference_loop(FRAMES, 0.5, 2.0, BUFFER_SIZE, return_gain_db=-12)
+    for name, reference in ((LOOP_SUM, "sum"), (LATE, "delay"), (LOOP_DRIVE, "drive")):
+        stem = audio_files.read(ok(results[name]).stem, FRAMES).samples[0]
+        assert np.array_equal(stem, expected[reference]), name
+
+
+@pytest.mark.parametrize("bad", ["wrong_length", "nan", "no_file"])
+def test_unusable_raw_group_output_fails_every_member_and_publishes_nothing(
+    tmp_path: Path, bad: BadOutput
+) -> None:
+    sum_effect = FakeEffect("sum", identity="sum", amount=1.0, bad_output=bad)
+    drive_effect = FakeEffect("drive", identity="drive", amount=2.0)
+    setup = Setup(
+        tmp_path,
+        effects=(sum_effect, drive_effect),
+        audio_files=WavAudioFiles(native()),
+    )
+    graph = loop_graph()
+
+    results = by_name(setup.render(graph))
+
+    assert sum_effect.group_renders
+    for name in (LOOP_SUM, LOOP_DRIVE, LATE):
+        assert results[name].status is RenderFailureStatus.CRASHED
+        detail = failed(results[name]).detail
+        assert detail is not None
+        assert detail.startswith("the group's worker wrote unusable audio: ")
+        assert not setup.has_stem(name)
+    assert results[NodeName("out")].status is SkipStatus.UPSTREAM_FAILED
+    assert setup.key(graph, LOOP_SUM) not in setup.store.state.units
 
 
 def test_a_feedback_render_is_deterministic(tmp_path: Path) -> None:
