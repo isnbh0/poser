@@ -797,7 +797,7 @@ def test_four_tracks_render_concurrently_byte_identically_and_faster(
         pytest.skip(f"the 'surge' instrument's path {config.path} is not a plugin bundle")
     paths = [config.path]
     for index in range(1, 4):
-        copy = tmp_path / f"surge-copy-{index}.vst3"
+        copy = tmp_path / f"surge-copy-{index}" / config.path.name
         shutil.copytree(config.path, copy, symlinks=True)
         paths.append(copy)
     voices = {

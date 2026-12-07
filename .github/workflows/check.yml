@@ -170,8 +170,10 @@ jobs:
         include:
           - { python: "3.13", primary: true, shard: presets }
           - { python: "3.13", primary: true, shard: renders }
+          - { python: "3.13", primary: true, shard: performance }
           - { python: "3.14", primary: false, shard: presets }
           - { python: "3.14", primary: false, shard: renders }
+          - { python: "3.14", primary: false, shard: performance }
     env:
       UV_LOCKED: "1"
       UV_PYTHON: ${{ matrix.python }}
@@ -201,7 +203,7 @@ jobs:
       # The Effects bundle the Surge XT installer adds joins the studio's configuration as an
       # effect recipe, so the effect test renders a Windows effect plugin; a skip fails. Each
       # runner's CPUs bound how fast the plugin workers go, so the matrix splits the required
-      # nodes into two shards of about equal serial time measured on CI, and the tests run in
+      # nodes into three shards of about equal serial time measured on CI, and the tests run in
       # parallel within a shard. tests/test_release.py checks that the shards cover every
       # required node exactly once.
       - name: Surge XT and Surge XT Effects through Pedalboard (required)
@@ -223,6 +225,8 @@ jobs:
               "tests/test_pedalboard_real.py::test_surge_restored_preset_keeps_its_first_note"
               "tests/test_pedalboard_real.py::test_a_windows_plugin_loads_from_its_binary_as_from_its_bundle"
               "tests/test_pedalboard_real.py::test_each_effect_renders_as_many_frames_as_it_is_given"
+              "tests/test_guide.py::test_sound_names_resolve"
+              "tests/test_guide.py::test_python_example_renders_without_defects"
             )
             renders = @(
               "tests/test_render_real.py::test_controller_change_lands_within_a_block_of_its_time"
@@ -230,11 +234,19 @@ jobs:
               "tests/test_pedalboard_real.py::test_a_render_has_exactly_the_performance_s_frames"
               "tests/test_checking_real.py::test_each_instrument_returns_a_known_status_with_finite_numbers"
               "tests/test_analyze_real.py::test_demo_song_mixes_and_analyzes"
+              "tests/test_analyze_real.py::test_real_stems_reuse_their_record"
               "tests/test_pedalboard_real.py::test_each_instrument_meets_the_instrument_contract"
               "tests/test_songs_real.py::test_song_renders_without_defects[demo.yaml]"
               "tests/test_render_real.py::test_demo_song_renders_aligned_audible_stems"
               "tests/test_render_real.py::test_demo_song_renders_from_a_non_ascii_directory"
               "tests/test_pedalboard_real.py::test_a_plugin_loads_from_a_non_ascii_path"
+            )
+            performance = @(
+              "tests/test_pedalboard_real.py::test_a_batched_render_equals_one_plugin_call_bit_for_bit"
+              "tests/test_pedalboard_real.py::test_a_batched_render_is_byte_identical_to_one_call_per_chunk"
+              "tests/test_pedalboard_real.py::test_three_renders_load_the_plugin_once"
+              "tests/test_pedalboard_real.py::test_a_pooled_render_is_byte_identical_to_the_fresh_path"
+              "tests/test_pedalboard_real.py::test_a_warm_worker_serves_a_different_preset_byte_identically"
             )
           }
           $nodes = $shards[$env:SHARD]
@@ -246,6 +258,17 @@ jobs:
           $status = $LASTEXITCODE
           if ($status -ne 0) { throw "the real-plugin tests failed" }
           if ($output -match "skipped") { throw "a real-plugin test skipped" }
+      # Runs serially without -n auto so four concurrent plugin workers do not contend for CPUs
+      # with xdist workers on a 4-vCPU runner.
+      - name: Four-track concurrent Surge XT render (required)
+        if: ${{ !cancelled() && matrix.shard == 'performance' }}
+        timeout-minutes: 15
+        run: |
+          uv run pytest -m real_plugins -v -rs -rP --durations=0 "tests/test_pedalboard_real.py::test_four_tracks_render_concurrently_byte_identically_and_faster" 2>&1 |
+            Tee-Object -Variable serialOutput
+          $status = $LASTEXITCODE
+          if ($status -ne 0) { throw "the four-track concurrent render test failed" }
+          if ($serialOutput -match "skipped") { throw "the four-track concurrent render test skipped" }
 
   windows-studio:
     name: Windows documented studio, scsynth, and long paths

@@ -237,32 +237,66 @@ def test_doc_search_mirrors_preserve_search_semantics(tmp_path: Path, search: st
         assert actual == (expected if positive else set())
 
 
-REQUIRED_REAL_NODES = [
-    "tests/test_pedalboard_real.py::test_each_instrument_meets_the_instrument_contract",
-    "tests/test_pedalboard_real.py::test_a_render_has_exactly_the_performance_s_frames",
-    "tests/test_pedalboard_real.py::test_a_windows_plugin_loads_from_its_binary_as_from_its_bundle",
-    "tests/test_pedalboard_real.py::test_surge_restored_preset_keeps_its_first_note",
-    "tests/test_pedalboard_real.py::test_surge_factory_presets_take_effect_headlessly",
-    "tests/test_pedalboard_real.py::test_each_effect_renders_as_many_frames_as_it_is_given",
-    "tests/test_render_real.py::test_demo_song_renders_aligned_audible_stems",
-    "tests/test_analyze_real.py::test_demo_song_mixes_and_analyzes",
-    "tests/test_checking_real.py::test_each_instrument_returns_a_known_status_with_finite_numbers",
-    "tests/test_songs_real.py::test_song_renders_without_defects[demo.yaml]",
-    "tests/test_render_real.py::test_demo_song_renders_from_a_non_ascii_directory",
-    "tests/test_pedalboard_real.py::test_a_plugin_loads_from_a_non_ascii_path",
-    "tests/test_pedalboard_real.py::test_a_captured_state_reaches_the_render",
-    "tests/test_render_real.py::test_mod_wheel_changes_a_preset_that_maps_it",
-    "tests/test_render_real.py::test_controller_change_lands_within_a_block_of_its_time",
+NON_CI_REAL_NODES = [
+    # Serum is a licensed third-party plugin not installed on CI runners.
+    "tests/test_pedalboard_real.py::test_a_long_release_preset_is_silent_until_its_note",
 ]
 
 
+def _collect_real_plugin_nodes() -> set[str]:
+    """Collect every pytest node ID marked `real_plugins` without loading any plugins."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-m",
+            "real_plugins",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:xdist",
+        ],
+        cwd=REPO_DIR,
+        check=True,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+    )
+    nodes = {
+        stripped
+        for line in result.stdout.splitlines()
+        if (stripped := line.strip()).startswith("tests/") and "::" in stripped
+    }
+    assert nodes, result.stdout
+    return nodes
+
+
+def _expand_node_specs(specs: list[str], collected: set[str]) -> set[str]:
+    """Expand unparametrized or exact node specs against collected pytest node IDs."""
+    matched: set[str] = set()
+    for spec in specs:
+        hits = {
+            node_id for node_id in collected if node_id == spec or node_id.split("[", 1)[0] == spec
+        }
+        assert hits, f"node spec matched no collected real_plugins test: {spec}"
+        overlap = matched & hits
+        assert not overlap, f"duplicate node coverage for {spec}: {sorted(overlap)}"
+        matched |= hits
+    return matched
+
+
 def test_windows_pedalboard_shards_run_every_required_real_plugin_node_once() -> None:
-    """The Pedalboard shards together run every required real-plugin node, each exactly once."""
+    """The Pedalboard shards and serial step partition every CI real-plugin test exactly once,
+    failing closed against pytest collection when any `@pytest.mark.real_plugins` test is omitted
+    without being allowlisted in `NON_CI_REAL_NODES`."""
     workflow = yaml.safe_load(
         (REPO_DIR / ".github/workflows/check.yml").read_text(encoding="utf-8")
     )
     job = workflow["jobs"]["windows-pedalboard"]
-    (step,) = [
+    (shard_step,) = [
         step
         for step in job["steps"]
         if step.get("name") == "Surge XT and Surge XT Effects through Pedalboard (required)"
@@ -270,17 +304,41 @@ def test_windows_pedalboard_shards_run_every_required_real_plugin_node_once() ->
     block = re.compile(r"^\s*(\w+) = @\(\n(.*?)^\s*\)$", re.MULTILINE | re.DOTALL)
     # Every line of a block is one quoted node, so a comment or a broader path cannot hide a
     # node from this check while PowerShell runs something else.
-    node = re.compile(r'\s*"(tests/test_\w+_real\.py::[\w\[\].]+)"\s*')
+    node_pattern = r'"(tests/test_\w+\.py::[\w\[\].-]+)"'
+    node_line = re.compile(rf"\s*{node_pattern}\s*")
     shards: dict[str, list[str]] = {}
-    for name, body in block.findall(step["run"]):
+    for name, body in block.findall(shard_step["run"]):
         lines = [line for line in body.splitlines() if line.strip()]
-        matches = [node.fullmatch(line) for line in lines]
+        matches = [node_line.fullmatch(line) for line in lines]
         assert all(matches), (name, lines)
         shards[name] = [match.group(1) for match in matches if match]
     assert set(shards) == {entry["shard"] for entry in job["strategy"]["matrix"]["include"]}
-    listed = [name for nodes in shards.values() for name in nodes]
-    assert len(listed) == len(set(listed))
-    assert set(listed) == set(REQUIRED_REAL_NODES)
+
+    (serial_step,) = [
+        step
+        for step in job["steps"]
+        if step.get("name") == "Four-track concurrent Surge XT render (required)"
+    ]
+    assert serial_step.get("if") == "${{ !cancelled() && matrix.shard == 'performance' }}"
+    active_serial = "\n".join(
+        line for line in serial_step["run"].splitlines() if not line.lstrip().startswith("#")
+    )
+    serial_nodes = re.findall(node_pattern, active_serial)
+    assert serial_nodes
+    assert len(re.findall(r"tests/", active_serial)) == len(serial_nodes)
+
+    all_collected = _collect_real_plugin_nodes()
+    shard_specs = [name for nodes in shards.values() for name in nodes]
+    assert len(shard_specs) == len(set(shard_specs))
+    ci_specs = [*shard_specs, *serial_nodes]
+    assert len(ci_specs) == len(set(ci_specs))
+
+    ci_collected = _expand_node_specs(ci_specs, all_collected)
+    non_ci_collected = _expand_node_specs(NON_CI_REAL_NODES, all_collected)
+    assert not (ci_collected & non_ci_collected), sorted(ci_collected & non_ci_collected)
+    assert ci_collected == all_collected - non_ci_collected, sorted(
+        (all_collected - non_ci_collected) ^ ci_collected
+    )
 
 
 def test_windows_matrix_jobs_cover_the_repository_python_and_3_14() -> None:
