@@ -40,6 +40,8 @@ from poser.core.session import song_session
 from poser.core.song import SongError
 from poser.core.statuses import StemStatus
 
+# The manifest format version a published bundle writes and `PublishedDelivery` requires.
+MANIFEST_SCHEMA_VERSION = 3
 # The record directories a bundle copies beside the record's report.
 RECORD_ARTIFACT_DIRS = ("audio", "images")
 
@@ -246,8 +248,10 @@ class PublishedDelivery:
         if not manifest.is_file() or sha256(manifest.read_bytes()) != self.manifest_sha256:
             raise ValueError("published delivery requires its verified manifest")
         data = json.loads(manifest.read_bytes())
-        if not isinstance(data, dict) or data.get("schema_version") != 3:
-            raise ValueError("published delivery requires schema version 3")
+        if not isinstance(data, dict) or data.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+            raise ValueError(
+                f"published delivery requires schema version {MANIFEST_SCHEMA_VERSION}"
+            )
         required_fields = {
             "schema_version",
             "song_id",
@@ -338,7 +342,7 @@ def _bundle(
     if configuration_bytes is None:
         raise ValueError("configuration snapshot has no bytes")
     manifest: dict[str, JsonValue] = {
-        "schema_version": 3,
+        "schema_version": MANIFEST_SCHEMA_VERSION,
         "song_id": str(song_id),
         "record_key": report.record_key,
         "song_sha256": report.song_sha256,

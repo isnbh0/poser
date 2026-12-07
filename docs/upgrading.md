@@ -48,6 +48,104 @@ case-sensitive and search `.` and `songs`, respectively. PowerShell's `-Force` i
 files and folders in these searches. When there are no matches, `grep` exits with status 1, not a
 search error; the PowerShell pipeline instead succeeds with no output.
 
+## Pooled and concurrent rendering
+
+- **New:** units whose upstream stems are ready now render concurrently, up to `[render]
+  concurrency` in `poser.toml` (`min(CPU count, 4)` by default from `default_concurrency()`;
+  `concurrency = 1` renders serially). A unit still waits for its upstream stems, and identical
+  render inputs render once. `[render] pool` (default `true`) serves renders through persistent
+  worker processes grown lazily up to `concurrency` per plugin-set key; setting `pool = false`
+  restores fresh one-shot processes per render to save idle worker memory.
+
+- **New:** a Pedalboard instrument in `poser.toml` accepts `keep = true` (`false` by default),
+  allowing a pooled worker to keep that plugin loaded between renders after passing a once-per-run
+  state-restoration check. `keep` is part of the sound's identity, so changing it re-renders that
+  instrument's stems once.
+
+- **New:** `render-song` now prints a timing summary line on standard output
+  (`rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`, omitted under `--json`), and each
+  newly rendered unit stores its `"timing"` (`seconds`, `audio_seconds`) in `meta.json` under
+  `objects/`.
+
+- **New:** `RenderRequest`, `EffectRenderRequest`, and `GroupRenderRequest` carry an optional
+  `workers: WorkerPool | None = None` field, and `render_song` / `export_song` accept
+  `workers_factory` (and `workers` on `render_song`).
+
+- **Symptom:** every Pedalboard stem renders again once on the first `render-song` after upgrading,
+  and all songs re-analyze once.
+  **Cause:** Pedalboard now batches consecutive event-free chunks into single plugin calls capped at
+  `MAX_CALL_SAMPLES` (32 chunks, about 31.7 s), raising `PedalboardInstrument.adapter_version`
+  from `5` to `6`. The spectrogram visualizer also reduces `SPECGRAM_NOVERLAP` from `1536` to
+  `512` (keeping `SPECGRAM_NFFT = 2048`), and keyed analysis records re-analyze automatically when
+  `RECORD_SCHEMA_VERSION` or the analysis definition changes.
+  **Fix:** nothing; stems and keyed records from after the first run are cached as before.
+
+## Content-addressed analysis records
+
+- **Symptom:** a script reading `report.json` finds no `run` key or no new numbered directories
+  under `history/`.
+  **Cause:** complete analysis records are now content-addressed under `records/<record_key>/`
+  rather than numbered in `history/`. Legacy `history/` folders are left untouched and never
+  written or pruned again. In `report.json` (`CompleteReport` and `IncompleteReport`), `run` is
+  removed and replaced by `record_key` (and `mix_key` on `CompleteReport`). Incomplete analyses no
+  longer publish records; they write only a `.tmp-records-<key>` draft swept by the next analysis.
+  A failed render or analysis that publishes nothing now restores `latest` to the record that was
+  current when the run began (when still present).
+  **Fix:** read `record_key` (and `mix_key` on complete reports) instead of `run`, and read the
+  current record through `latest/` or `records/<record_key>/`.
+
+- **Symptom:** an exported `manifest.json` fails validation expecting `schema_version` 2 or `run`.
+  **Cause:** the delivery manifest bumped from `schema_version` 2 to 3 (`MANIFEST_SCHEMA_VERSION = 3`
+  in `poser.core.delivery`) and replaced `run` with `record_key`.
+  **Fix:** update consumers of `manifest.json` to expect `schema_version` 3 and read `record_key`.
+
+- **Symptom:** on Windows without long paths enabled, a song whose studio and song path exceed
+  152 characters is refused even though 165 worked before.
+  **Cause:** an incomplete analysis's `.tmp-records-<64-hex>` draft under `records/` is deeper than
+  `history/<n>/`, narrowing the non-long-path studio-plus-song budget from 165 to 152 characters.
+  **Fix:** shorten the studio or song path to at most 152 characters together, or enable Windows
+  long paths as [Prerequisites](setup.md#prerequisites) shows.
+
+- **New:** `uv run prune-records <song>` keeps the newest `[store] keep_records` keyed records
+  (`3` by default; `--keep N` overrides) and deletes older ones oldest first, never deleting
+  `latest`, drafts, or `history/`. Stems pinned by deleted records are collected by the next
+  store-changing run's sweep.
+
+- **Symptom:** custom render-store or analysis adapters fail with `TypeError` or missing-attribute
+  errors on `SongStore`, `RecordDraft`, `Mixer`, `Measurer`, or `Visualizer`.
+  **Cause:** `SongStore` replaced `keep_units` with `remove_unit`, `sweep` gained `plan_keys`,
+  `write_unit` dropped `replace`, `write_record` and `record_path` take `record_key` instead of
+  `run`, `RecordDraft` dropped `run`, and `SongStore` gained `record_keys`, `latest_key`,
+  `point_latest`, and `prune_records`. `Mixer`, `Measurer`, and `Visualizer` now require a
+  `definition` property included in `record_key`.
+  **Fix:** update callers and custom adapters to the current protocols in `poser.core.ports`.
+
+## Progress-based render watching
+
+- **Symptom:** code outside poser calling `Instrument.render`, `Effect.render`,
+  `GroupEffect.render_group`, `render_song`, `export_song`, or `check_instrument` fails with
+  `TypeError` for an unexpected `timeout_s` argument, or fails importing
+  `poser.cli.common.RENDER_TIMEOUT_S`.
+  **Cause:** the fixed 120 s timeout (`RENDER_TIMEOUT_S`) and every `timeout_s` parameter were
+  removed in favor of progress-based watching in `poser.core.watching` (`Watch`, `Watcher`,
+  `Stopwatch`). Each adapter enforces its own quiet stall limits and overall cap, scaled by
+  `AdapterContext.patience`.
+  **Fix:** drop `timeout_s` from those signatures and calls, stop importing `RENDER_TIMEOUT_S`,
+  and use `poser.core.watching` scaled by `context.patience` in custom adapters.
+
+- **New:** slow machines can multiply every adapter's render limits in `poser.toml` instead of
+  hitting timeouts (the default is `1.0`):
+
+  ```toml
+  [render]
+  patience = 3
+  ```
+
+- **Symptom:** every Pedalboard stem renders again once on the first `render-song` after upgrading.
+  **Cause:** Pedalboard now renders in block-aligned chunks of about one second (`RENDER_CHUNK_SAMPLES`)
+  and reports progress per chunk, raising `PedalboardInstrument.adapter_version` from `4` to `5`.
+  **Fix:** nothing; renders after the first are cached as before.
+
 ## Python pin
 
 - **Symptom:** the studio has no `.python-version`, and `uv run python -V` prints a Python newer

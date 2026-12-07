@@ -236,10 +236,10 @@ configuration, sounds, and output path options as `render-song` and `analyze-son
 - Export publishes only on success. Failed execution or analysis, or a change to the source,
   configuration, or lockfiles during export, publishes no bundle.
 - The destination must be new; an existing one is refused. It receives `source/`, `audio/`,
-  `images/`, `report.json`, and a schema-version-2 `manifest.json`.
-- The manifest binds the SHA-256 hashes of the source and bundled artifacts to the analysis run
-  and to `song_sha256`. `song_sha256` digests the serialized song, so it differs from a hash of
-  the source file.
+  `images/`, `report.json`, and a schema-version-3 `manifest.json`.
+- The manifest binds the SHA-256 hashes of the source and bundled artifacts to the analysis record
+  (`record_key`) and to `song_sha256`. `song_sha256` digests the serialized song, so it differs
+  from a hash of the source file.
 - Report and manifest artifact paths stay valid when the bundle moves.
 - The manifest always records `listening: "not_auditioned"`.
 - `--force` bypasses render caching; every safety check still runs.

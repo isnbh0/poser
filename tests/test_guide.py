@@ -1,8 +1,11 @@
 """The composer guide, `src/poser/scaffold/guide.md`, agrees with the code it describes."""
 
 import dataclasses
+import importlib
+import io
 import re
 import tomllib
+from contextlib import redirect_stdout
 from importlib import resources
 from pathlib import Path
 from typing import cast
@@ -16,14 +19,14 @@ from poser.adapters.song_formats import SONG_FORMATS
 from poser.compose import DEFAULT_PRESET, PRESETS, read_config
 from poser.core import analysis, checks, music, report, song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, TAIL_S
-from poser.core.graph import Graph
+from poser.core.graph import DelayNode, EffectNode, Graph, TrackNode
 from poser.core.guide import FIRST_INSTRUMENT_PLACEHOLDER
 from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
 from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
 from poser.core.rules import MAX_SONG_S
-from poser.core.song import Song, SongError, parse_song
+from poser.core.song import Song, SongError, Track, parse_song
 from poser.core.song import Song as SongValue
 from poser.core.sounds import parse_sound_ref
 from poser.core.statuses import RENDER_STATUSES
@@ -161,6 +164,76 @@ def test_commands_are_project_scripts() -> None:
     ]
     commands = re.findall(r"uv run ([\w-]+)", GUIDE)
     assert set(commands) <= set(scripts)
+
+
+def _accepted_script_flags(target: str) -> set[str]:
+    """Return CLI option flags accepted by a `[project.scripts]` `module:attr` entry point."""
+    module_name, attr = target.split(":", 1)
+    entry = getattr(importlib.import_module(module_name), attr)
+    stdout = io.StringIO()
+    with redirect_stdout(stdout), pytest.raises(SystemExit) as exited:
+        entry(["--help"])
+    assert exited.value.code == 0
+    return set(
+        re.findall(
+            r"(?<![A-Za-z0-9-])(--?[A-Za-z][A-Za-z0-9-]*)(?![A-Za-z0-9-])",
+            stdout.getvalue(),
+        )
+    )
+
+
+def test_advice_names_only_current_fields_and_commands() -> None:
+    advice = (SCAFFOLD_DIR / "advice.md").read_text(encoding="utf-8")
+    scripts = tomllib.loads((REPO_DIR / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "scripts"
+    ]
+    report_fields = {
+        field.name
+        for cls in (
+            report.CompleteReport,
+            report.IncompleteReport,
+            report.AnalyzedNode,
+            report.MeasuredNode,
+            report.UnrenderedNode,
+            report.UnplannedNode,
+            report.MixReport,
+            report.Measurements,
+        )
+        for field in dataclasses.fields(cls)
+    }
+    song_fields = {
+        field.name
+        for cls in (Song, Track, Graph, TrackNode, EffectNode, DelayNode)
+        for field in dataclasses.fields(cls)
+    }
+    allowed = (
+        report_fields
+        | report.COMPLETE_REPORT_KEYS
+        | report.INCOMPLETE_REPORT_KEYS
+        | report.MEASUREMENT_KEYS
+        | report.MIX_KEYS
+        | song_fields
+        | set(RENDER_STATUSES)
+        | set(report.ANALYSIS_STATUSES)
+        | {str(defect) for defect in report.Defect}
+        | set(COMPOSER_API)
+        | set(MUSIC_HELPERS)
+        | set(scripts)
+    )
+    tokens = set(BACKTICKED.findall(advice))
+    assert tokens
+    for token in sorted(tokens):
+        if " " not in token:
+            assert token in allowed, f"stale or unknown token in advice.md: {token!r}"
+            continue
+        command, *flags = token.split()
+        assert command in scripts, f"unknown command in advice.md: {token!r}"
+        assert flags, f"unexpected command without arguments in advice.md: {token!r}"
+        assert all(flag.startswith("-") for flag in flags), (
+            f"unexpected command arguments in advice.md: {token!r}"
+        )
+        accepted = _accepted_script_flags(scripts[command])
+        assert set(flags) <= accepted, f"unknown flags in advice.md: {token!r}"
 
 
 def test_the_guide_states_the_store_cleanup_liveness() -> None:

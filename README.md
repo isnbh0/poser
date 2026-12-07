@@ -99,10 +99,15 @@ presets = 'C:\ProgramData\Surge XT\patches_factory'
 
 A song names `surge` for the default patch, `surge:presets/<path without suffix>` for a preset
 in a source, and `surge:saved/<name>` for a sound saved with `save-sound`. The `pedalboard`
-adapter takes `path`, `plugin_name` for a bundle holding several plugins, `sources`, and
-`formats`, the preset formats it reads (`fxp`, and `saved` for saved sounds, by default).
-Relative paths resolve against the directory holding `poser.toml`, and `list-sounds` notes the
-files in a source it cannot use.
+adapter takes `path`, `plugin_name` for a bundle holding several plugins, `sources`, `formats`,
+the preset formats it reads (`fxp`, and `saved` for saved sounds, by default), and `keep`
+(`false` by default; `true` allows a pooled worker to keep the plugin loaded between renders after
+verifying state restoration). Relative paths resolve against the directory holding `poser.toml`,
+and `list-sounds` notes the files in a source it cannot use.
+
+An optional `[effects]` table defines effect recipes (each `[effects.<name>]` taking
+`adapter = "pedalboard"` with a plugin `path`, or a `builtin` class and `parameters`, or a custom
+adapter) that tracks list under `effects` and graphs wire as `EffectNode`s.
 
 An optional `[adapters]` table chooses the song formats, frameworks, and vocabularies. Each list
 entry takes a built-in name, an import path, or a table with `use` and options:
@@ -113,12 +118,23 @@ entry takes a built-in name, an import path, or a table with `use` and options:
 | `frameworks` | `"western"`, a preset name; a list pins the frameworks |
 | `vocabularies` | `"western"`, a preset name; a list pins the vocabularies |
 
+An optional `[render]` table sets render execution limits and pooling, and `[store]` sets analysis
+record retention:
+
+| Section / Key | Default | Meaning |
+|---|---|---|
+| `[render]` `patience` | `1.0` | Multiplier for every render time limit |
+| `[render]` `pool` | `true` | Reuse persistent worker processes (`false` starts a fresh process per render) |
+| `[render]` `concurrency` | `min(CPU count, 4)` | Units rendered at once and worker pool width per plugin-set key |
+| `[store]` `keep_records` | `3` | Keyed analysis records kept per song by `prune-records` |
+
 Edit `AGENTS.md` for studio preferences and each instrument's `guide` in `poser.toml` for
 instrument notes. The guide, `POSER.md`, is generated; run `uv run update-guide` after changing
 `poser.toml`. It refuses to replace a `POSER.md` it did not generate. `CLAUDE.md` points to
 `AGENTS.md`.
 
-`POSER.md` includes composition advice by default; to turn it off, see
+`POSER.md` includes composition advice by default (`advice` under `[guidance]` is `true`); to turn
+it off, set `advice` to `false` under `[guidance]` or see
 [composition advice](docs/setup.md#composition-advice).
 
 ## Commands
@@ -136,8 +152,11 @@ instrument notes. The guide, `POSER.md`, is generated; run `uv run update-guide`
   audio; add `--json` for JSON.
 - `uv run render-song <song>`: render one aligned stem per track, rendering again only tracks
   whose inputs changed.
-- `uv run analyze-song <song>`: mix the stems and write the report, spectrograms, and a numbered
-  record of the analysis.
+- `uv run analyze-song <song>`: mix the stems and write the report, spectrograms, and a keyed
+  record of the analysis under `records/`, reusing an unchanged record without re-measuring or
+  re-drawing.
+- `uv run prune-records <song>`: keep the newest `[store] keep_records` (or `--keep`) keyed
+  analysis records and delete older ones so the next render or analysis sweeps unreferenced stems.
 - `uv run export-song <song> --destination <new-directory>`: render, analyze, and publish a
   verified matching delivery; repeat `--include <source-relative-file>` for local dependencies.
 - `uv run save-sound <instrument> <name> --description <text>`: open an instrument's window and
@@ -175,10 +194,10 @@ frameworks = ["tonal", { use = "studio_adapters.modes:create", strict = true }]
 ```
 
 An instrument's or effect's factory takes `(name, options, context)`, and every other one takes
-`(options, context)`. Options are the
-table's other keys; `context` holds the workspace root and the sounds and renders directories the
-command uses. Each factory returns an object meeting its port in `poser.core.ports`, and raises
-`ConfigError` for options it cannot use.
+`(options, context)`. Options are the table's other keys; `context` is an `AdapterContext` holding
+`root`, `sounds_dir`, `renders_dir`, `scratch`, `patience`, `pool`, and `concurrency`. Each factory
+returns an object meeting its port in `poser.core.ports`, and raises `ConfigError` for options it
+cannot use.
 
 Building an adapter loads no plugin, starts no process, writes no file, and reads nothing but its
 arguments and imported modules. Work with side effects waits for a method call, and a `guide`

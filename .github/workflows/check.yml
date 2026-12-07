@@ -492,7 +492,7 @@ jobs:
           $original = (Get-ItemProperty -Path $key).LongPathsEnabled  # $null when unset.
           Write-Output "LongPathsEnabled was: $original"
           $studio = Join-Path $env:RUNNER_TEMP my-studio
-          # A song whose path and the studio's together hold 180 characters, past the 165 the
+          # A song whose path and the studio's together hold 180 characters, past the 152 the
           # setup guide states, while the song file itself stays inside MAX_PATH.
           $name = 180 - $studio.Length - "/songs//demo.yaml".Length
           if ($name -lt 1 -or $name -gt 200) { throw "the studio path leaves $name for a folder" }

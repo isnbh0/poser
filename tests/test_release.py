@@ -26,6 +26,8 @@ from doc_blocks import (
 )
 from helpers import REPO_DIR
 
+from poser.compose import TOP_LEVEL_KEYS
+from poser.core.delivery import MANIFEST_SCHEMA_VERSION
 from poser.core.report import (
     BANDS,
     AnalyzedNode,
@@ -57,7 +59,26 @@ def test_project_metadata() -> None:
 def test_readme_commands_are_project_scripts() -> None:
     commands = re.findall(r"uv run ([\w-]+)", (REPO_DIR / "README.md").read_text(encoding="utf-8"))
 
-    assert set(commands) <= set(PROJECT["scripts"])
+    assert set(commands) == set(PROJECT["scripts"])
+
+
+def test_readme_documents_all_top_level_configuration_sections() -> None:
+    config = section(REPO_DIR / "README.md", "Configuration")
+    for key in TOP_LEVEL_KEYS:
+        assert re.search(rf"\[{re.escape(key)}[.\]]", config), (
+            f"README.md ## Configuration does not document [{key}]"
+        )
+    for option in ("patience", "pool", "concurrency", "keep_records", "advice", "keep"):
+        pattern = rf"(?:`{re.escape(option)}`|^\s*{re.escape(option)}\s*=)"
+        assert re.search(pattern, config, re.MULTILINE), (
+            f"README.md ## Configuration does not document `{option}`"
+        )
+
+
+def test_setup_guide_matches_delivery_manifest_schema() -> None:
+    export_contract = section(REPO_DIR / "docs/setup.md", "Export contract")
+    assert f"schema-version-{MANIFEST_SCHEMA_VERSION}" in export_contract
+    assert "record_key" in export_contract
 
 
 def test_onboarding_local_links_resolve_to_project_files() -> None:
