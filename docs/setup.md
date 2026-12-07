@@ -25,11 +25,11 @@ locations, and custom paths.
 CI runs poser's plugin-free tests and packaging checks on macOS, Linux, and Windows x64 (Windows
 Server), and its real-plugin and real-SuperCollider tests on Windows x64; on macOS those run
 locally. Windows on Arm is not supported: Pedalboard, which plays VST3 instruments, publishes no
-build for it, and poser refuses to run there even with x64 Python under emulation. Linux's
-plugin-free suite and packaging run in CI; real-plugin rendering on Linux is untested, and the Surge
-reference setup searches only macOS and Windows locations, so on Linux pass `--plugin-path` and
-`--presets-path` to `init-workspace`. Rendering is offline, so it needs no audio interface, ASIO
-driver, or other audio driver.
+build for it, and poser refuses to run there even with x64 Python under emulation. Real-plugin
+and SuperCollider rendering on Linux remain untested, and the Surge reference setup searches only
+macOS and Windows locations, so on Linux pass `--plugin-path` and `--presets-path` to
+`init-workspace`. Rendering is offline, so it needs no audio interface, ASIO driver, or other audio
+driver.
 
 On Windows, pedalboard needs the Microsoft Visual C++ Redistributable (x64), which most machines
 already have; if it is missing, poser names it and how to install it.
@@ -61,7 +61,7 @@ New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name
 
 Choose a parent directory outside any existing project, because the studio is a project of its
 own; `--no-workspace` keeps `uv init` from registering it in an enclosing uv workspace, and
-`uv python pin 3.13` keeps the studio on the Python version CI tests. From that directory, run:
+`uv python pin 3.13` keeps the studio on the primary Python version CI tests. From that directory, run:
 
 ```bash
 uv init --bare --no-workspace --python 3.13 my-studio &&

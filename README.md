@@ -20,8 +20,8 @@ Set up poser for me by following https://raw.githubusercontent.com/isnbh0/poser/
 Both use the free Surge XT reference setup on macOS or Windows and can continue to your first song.
 CI runs poser's plugin-free tests and packaging checks on macOS, Linux, and Windows x64, and its
 real-plugin and real-SuperCollider tests on Windows x64; on macOS those run locally. Windows on Arm
-is not supported, and poser refuses to run there even with x64 Python under emulation. Linux's
-plugin-free suite runs in CI; real-plugin rendering on Linux is untested (see
+is not supported, and poser refuses to run there even with x64 Python under emulation. Real-plugin
+and SuperCollider rendering on Linux remain untested (see
 [Prerequisites](docs/setup.md#prerequisites)).
 To move an existing studio to a newer poser, follow [upgrading](docs/upgrading.md).
 
@@ -107,8 +107,9 @@ verifying state restoration). Relative paths resolve against the directory holdi
 and `list-sounds` notes the files in a source it cannot use.
 
 An optional `[effects]` table defines effect recipes (each `[effects.<name>]` taking
-`adapter = "pedalboard"` with a plugin `path`, or a `builtin` class and `parameters`, or a custom
-adapter) that tracks list under `effects` and graphs wire as `EffectNode`s.
+`adapter = "pedalboard"` with a plugin `path` or a `builtin` effect — `"sum"`, `"duck"`, or a
+Pedalboard effect class with optional `parameters` — or a custom adapter) that tracks list under
+`effects` and graphs wire as `EffectNode`s.
 
 An optional `[adapters]` table chooses the song formats, frameworks, and vocabularies. Each list
 entry takes a built-in name, an import path, or a table with `use` and options:
@@ -157,7 +158,8 @@ it off, set `advice` to `false` under `[guidance]` or see
   record of the analysis under `records/`, reusing an unchanged record without re-measuring or
   re-drawing.
 - `uv run prune-records <song>`: keep the newest `[store] keep_records` (or `--keep`) keyed
-  analysis records and delete older ones so the next render or analysis sweeps unreferenced stems.
+  analysis records and delete older ones so the next store-changing render or completing analysis
+  sweeps unreferenced stems.
 - `uv run export-song <song> --destination <new-directory>`: render, analyze, and publish a
   verified matching delivery; repeat `--include <source-relative-file>` for local dependencies.
 - `uv run save-sound <instrument> <name> --description <text>`: open an instrument's window and
@@ -167,9 +169,10 @@ it off, set `advice` to `false` under `[guidance]` or see
 Commands that load a Python song (`render-song`, `analyze-song`, `export-song`, `piano-roll`,
 `read-song`) run its code; load only trusted songs.
 
-Every command but `init-workspace` takes `--config`, and those that use saved sounds or results
-take `--sounds-dir` or `--output-dir`, to work outside a workspace or on another one. With
-`--config`, the workspace is the directory holding that file.
+Every command but `init-workspace` takes `--config` to select another workspace (whose directory
+holds that file), and those that use saved sounds or results also accept `--sounds-dir` or
+`--output-dir`. Supplying all path options a command accepts (`--config`, `--sounds-dir`,
+`--output-dir`) lets it run from any working directory without a workspace.
 
 ## Verified delivery
 

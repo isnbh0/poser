@@ -132,8 +132,13 @@ def check_standalone(checkout: Path) -> None:
 
 def check_scsynth(checkout: Path) -> None:
     """Verify the `poser-scsynth` distribution installed alongside `poser`."""
+    poser_installed = verify_installed("poser", checkout)
     installed = verify_installed("poser_scsynth", checkout)
-    print(f"Plugin-free scsynth packaging smoke (not audio acceptance): {installed}", flush=True)
+    print(
+        f"Plugin-free scsynth packaging smoke (not audio acceptance): "
+        f"{installed} (poser: {poser_installed})",
+        flush=True,
+    )
 
     resources = files("poser_scsynth")
     require(resources.joinpath("py.typed").is_file(), "Missing resource: poser_scsynth/py.typed")

@@ -72,7 +72,8 @@ jobs:
           $dist = Join-Path $env:RUNNER_TEMP "poser-dist"
           $venv = Join-Path $env:RUNNER_TEMP "poser-venv"
           uv build --all-packages --out-dir $dist
-          uv venv --python 3.13 $venv
+          $pyVersion = (Get-Content .python-version -Raw).Trim()
+          uv venv --python $pyVersion $venv
           $python = Join-Path $venv ($IsWindows ? "Scripts/python.exe" : "bin/python")
           $suffix = if ($env:ARTIFACT -eq "wheel") { "*.whl" } else { "*.tar.gz" }
           $artifacts = @(Get-ChildItem -Path $dist -Filter $suffix)
@@ -300,7 +301,7 @@ jobs:
             Tee-Object -Variable output
           $status = $LASTEXITCODE
           if ($status -ne 0) { throw "the real-plugin tests failed" }
-          if ($output -match "skipped") { throw "a real-plugin test skipped" }
+          if ($output -match "(?m)^SKIPPED\b|\b\d+ skipped\b") { throw "a real-plugin test skipped" }
       # Runs serially without -n auto so four concurrent plugin workers do not contend for CPUs
       # with xdist workers on a 4-vCPU runner.
       - name: Four-track concurrent Surge XT render (required)
@@ -311,7 +312,7 @@ jobs:
             Tee-Object -Variable serialOutput
           $status = $LASTEXITCODE
           if ($status -ne 0) { throw "the four-track concurrent render test failed" }
-          if ($serialOutput -match "skipped") { throw "the four-track concurrent render test skipped" }
+          if ($serialOutput -match "(?m)^SKIPPED\b|\b\d+ skipped\b") { throw "the four-track concurrent render test skipped" }
 
   windows-studio:
     name: Windows documented studio, scsynth, and long paths

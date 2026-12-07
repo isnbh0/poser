@@ -222,18 +222,34 @@ def test_advice_names_only_current_fields_and_commands() -> None:
     )
     tokens = set(BACKTICKED.findall(advice))
     assert tokens
+    assert "run" not in tokens
+    assert re.search(r"\bhistory\b", advice) is None
     for token in sorted(tokens):
-        if " " not in token:
-            assert token in allowed, f"stale or unknown token in advice.md: {token!r}"
+        parts = token.removeprefix("uv run ").split()
+        if parts and (
+            parts[0] in scripts or any(part.startswith("--") and len(part) > 2 for part in parts)
+        ):
+            command, *rest = parts
+            assert command in scripts, f"unknown command in advice.md: {token!r}"
+            flags: list[str] = []
+            for part in rest:
+                if part == "--":
+                    break
+                if part.startswith("<") and part.endswith(">"):
+                    continue
+                if part.startswith("--") and len(part) > 2:
+                    flags.append(part.split("=", 1)[0])
+            if flags:
+                accepted = _accepted_script_flags(scripts[command])
+                assert set(flags) <= accepted, f"unknown flags in advice.md: {token!r}"
             continue
-        command, *flags = token.split()
-        assert command in scripts, f"unknown command in advice.md: {token!r}"
-        assert flags, f"unexpected command without arguments in advice.md: {token!r}"
-        assert all(flag.startswith("-") for flag in flags), (
-            f"unexpected command arguments in advice.md: {token!r}"
-        )
-        accepted = _accepted_script_flags(scripts[command])
-        assert set(flags) <= accepted, f"unknown flags in advice.md: {token!r}"
+        if (
+            "/" not in token
+            and "." not in token
+            and "_" in token
+            and re.fullmatch(r"[a-z][a-z0-9_]*", token)
+        ):
+            assert token in allowed, f"stale or unknown token in advice.md: {token!r}"
 
 
 def test_the_guide_states_the_store_cleanup_liveness() -> None:

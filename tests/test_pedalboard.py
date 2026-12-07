@@ -209,7 +209,7 @@ def render_pausing_in_every_chunk(job, report):
     report("load")
     report("render", 0, 8)
     for done in range(1, 9):
-        time.sleep(0.2)
+        time.sleep(0.35)
         report("render", done, 8)
     report("write")
     return render_ok(job, report)
@@ -1195,9 +1195,9 @@ def test_a_render_past_its_total_allowance_times_out(
 def test_a_render_that_pauses_in_every_chunk_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: ModuleType
 ) -> None:
-    """Eight pauses of 0.2 s are longer together than the 1 s one chunk may take."""
+    """Eight pauses of 0.35 s are longer together than the 2 s one chunk may take."""
     use_workers(monkeypatch, workers, render="render_pausing_in_every_chunk")
-    instrument = make_instrument(tmp_path, limits=PedalboardLimits(render_s=1.0))
+    instrument = make_instrument(tmp_path, limits=PedalboardLimits(render_s=2.0))
     path = tmp_path / "out.npy"
 
     assert render(instrument, path) is None

@@ -51,16 +51,16 @@ search error; the PowerShell pipeline instead succeeds with no output.
 ## Pooled and concurrent rendering
 
 - **New:** units whose upstream stems are ready now render concurrently, up to `[render]
-  concurrency` in `poser.toml` (`min(CPU count, 4)` by default from `default_concurrency()`;
-  `concurrency = 1` renders serially). A unit still waits for its upstream stems, and identical
-  render inputs render once. `[render] pool` (default `true`) serves renders through persistent
-  worker processes grown lazily up to `concurrency` per plugin-set key; setting `pool = false`
-  restores fresh one-shot processes per render to save idle worker memory.
+  concurrency` in `poser.toml` (`min(CPU count, 4)` by default; `concurrency = 1` renders
+  serially). A unit still waits for its upstream stems, and identical render inputs render once.
+  `[render] pool` (default `true`) serves renders through persistent worker processes grown lazily
+  up to `concurrency` per plugin-set key; setting `pool = false` restores fresh one-shot processes
+  per render to save idle worker memory.
 
 - **New:** a Pedalboard instrument in `poser.toml` accepts `keep = true` (`false` by default),
-  allowing a pooled worker to keep that plugin loaded between renders after passing a once-per-run
-  state-restoration check. `keep` is part of the sound's identity, so changing it re-renders that
-  instrument's stems once.
+  allowing a pooled worker to keep that plugin loaded between renders after a state-restoration
+  check runs once per worker before reusing a kept plugin. `keep` is part of the sound's identity,
+  so changing it re-renders that instrument's stems once.
 
 - **New:** `render-song` now prints a timing summary line on standard output
   (`rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`, omitted under `--json`), and each
@@ -72,12 +72,11 @@ search error; the PowerShell pipeline instead succeeds with no output.
   `workers_factory` (and `workers` on `render_song`).
 
 - **Symptom:** every Pedalboard stem renders again once on the first `render-song` after upgrading,
-  and all songs re-analyze once.
-  **Cause:** Pedalboard now batches consecutive event-free chunks into single plugin calls capped at
-  `MAX_CALL_SAMPLES` (32 chunks, about 31.7 s), raising `PedalboardInstrument.adapter_version`
-  from `5` to `6`. The spectrogram visualizer also reduces `SPECGRAM_NOVERLAP` from `1536` to
-  `512` (keeping `SPECGRAM_NFFT = 2048`), and keyed analysis records re-analyze automatically when
-  `RECORD_SCHEMA_VERSION` or the analysis definition changes.
+  and songs using those stems re-analyze once.
+  **Cause:** Pedalboard now batches consecutive event-free or eventful chunk runs into single plugin
+  calls capped at 32 chunks (about 31.7 s), raising `PedalboardInstrument.adapter_version` from `5`
+  to `6`, which re-renders Pedalboard stems once and re-analyzes songs once. The spectrogram
+  visualizer also narrowed its overlap from `1536` to `512` (keeping a `2048`-sample window).
   **Fix:** nothing; stems and keyed records from after the first run are cached as before.
 
 ## Content-addressed analysis records
@@ -95,14 +94,14 @@ search error; the PowerShell pipeline instead succeeds with no output.
   current record through `latest/` or `records/<record_key>/`.
 
 - **Symptom:** an exported `manifest.json` fails validation expecting `schema_version` 2 or `run`.
-  **Cause:** the delivery manifest bumped from `schema_version` 2 to 3 (`MANIFEST_SCHEMA_VERSION = 3`
-  in `poser.core.delivery`) and replaced `run` with `record_key`.
+  **Cause:** the delivery manifest bumped from `schema_version` 2 to 3 in `poser.core.delivery`
+  and replaced `run` with `record_key`.
   **Fix:** update consumers of `manifest.json` to expect `schema_version` 3 and read `record_key`.
 
 - **Symptom:** on Windows without long paths enabled, a song whose studio and song path exceed
   152 characters is refused even though 165 worked before.
   **Cause:** an incomplete analysis's `.tmp-records-<64-hex>` draft under `records/` is deeper than
-  `history/<n>/`, narrowing the non-long-path studio-plus-song budget from 165 to 152 characters.
+  `objects/<64-hex>/`, narrowing the non-long-path studio-plus-song budget from 165 to 152 characters.
   **Fix:** shorten the studio or song path to at most 152 characters together, or enable Windows
   long paths as [Prerequisites](setup.md#prerequisites) shows.
 
@@ -111,14 +110,15 @@ search error; the PowerShell pipeline instead succeeds with no output.
   `latest`, drafts, or `history/`. Stems pinned by deleted records are collected by the next
   store-changing run's sweep.
 
-- **Symptom:** custom render-store or analysis adapters fail with `TypeError` or missing-attribute
-  errors on `SongStore`, `RecordDraft`, `Mixer`, `Measurer`, or `Visualizer`.
-  **Cause:** `SongStore` replaced `keep_units` with `remove_unit`, `sweep` gained `plan_keys`,
-  `write_unit` dropped `replace`, `write_record` and `record_path` take `record_key` instead of
-  `run`, `RecordDraft` dropped `run`, and `SongStore` gained `record_keys`, `latest_key`,
-  `point_latest`, and `prune_records`. `Mixer`, `Measurer`, and `Visualizer` now require a
-  `definition` property included in `record_key`.
-  **Fix:** update callers and custom adapters to the current protocols in `poser.core.ports`.
+- **Symptom:** Python callers or protocol implementations of `poser.core.ports` fail with
+  `TypeError` or missing-attribute errors on `SongStore`, `UnitDraft`, `RecordDraft`, `Mixer`,
+  `Measurer`, or `Visualizer`.
+  **Cause:** `SongStore` dropped `keep_units` in favor of `sweep` with `plan_keys`, `remove_unit`
+  now refuses record-pinned keys, `UnitDraft` gained `time`, `write_unit` dropped `replace`,
+  `write_record` and `record_path` take `record_key` instead of `run`, `RecordDraft` dropped `run`,
+  and `SongStore` gained `record_keys`, `latest_key`, `point_latest`, and `prune_records`. `Mixer`,
+  `Measurer`, and `Visualizer` now require a `definition` property included in `record_key`.
+  **Fix:** update callers and protocol implementations to the current protocols in `poser.core.ports`.
 
 ## Progress-based render watching
 
@@ -142,7 +142,7 @@ search error; the PowerShell pipeline instead succeeds with no output.
   ```
 
 - **Symptom:** every Pedalboard stem renders again once on the first `render-song` after upgrading.
-  **Cause:** Pedalboard now renders in block-aligned chunks of about one second (`RENDER_CHUNK_SAMPLES`)
+  **Cause:** Pedalboard now renders in block-aligned chunks of about one second
   and reports progress per chunk, raising `PedalboardInstrument.adapter_version` from `4` to `5`.
   **Fix:** nothing; renders after the first are cached as before.
 
@@ -150,9 +150,9 @@ search error; the PowerShell pipeline instead succeeds with no output.
 
 - **Symptom:** the studio has no `.python-version`, and `uv run python -V` prints a Python newer
   than 3.13.
-  **Cause:** new studios pin Python 3.13, the version poser's CI tests, in `.python-version`. A
-  studio created before that records only `requires-python = ">=3.13"`, so uv may choose a newer
-  interpreter, which poser does not test.
+  **Cause:** new studios pin Python 3.13, the primary version poser's CI tests, in
+  `.python-version` (CI tests 3.13 and 3.14). A studio created before that records only
+  `requires-python = ">=3.13"`, so uv may choose an untested newer interpreter such as 3.15+.
   **Fix:** run `uv python pin 3.13` once from the studio, then `uv sync`.
 
 ## Names Windows cannot hold
