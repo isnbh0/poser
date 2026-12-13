@@ -7,12 +7,16 @@ resolution reads configuration and files, loads no plugin, and starts no process
 itself only computes.
 """
 
-from collections.abc import Mapping
+import hashlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 
 from poser.core.cache import (
+    ClipEntry,
+    ClipInput,
     DelayInput,
     DelayMemberInput,
     EffectInput,
@@ -24,12 +28,30 @@ from poser.core.cache import (
     sound_key,
     unit_key,
 )
-from poser.core.graph import DelayNode, EffectNode, Graph, GraphNode, InstrumentNode, Wire
+from poser.core.graph import (
+    AudioNode,
+    DelayNode,
+    EffectNode,
+    Graph,
+    GraphNode,
+    InstrumentNode,
+    Wire,
+)
 from poser.core.names import Identifier, NodeName
 from poser.core.performance import PitchProblem, perform_for
-from poser.core.ports import Effect, Instrument, ResolvedEffect, ResolvedSound, SoundFailure
+from poser.core.ports import (
+    AudioDecoder,
+    AudioFileError,
+    AudioInfo,
+    Effect,
+    Instrument,
+    ResolvedEffect,
+    ResolvedSound,
+    SoundFailure,
+)
 from poser.core.sounds import parse_sound_ref
 from poser.core.statuses import SkipStatus, SoundFailureStatus
+from poser.core.timeline import SAMPLE_RATE, Timeline
 
 EMPTY_EFFECTS: Mapping[Identifier, Effect] = cast(
     "Mapping[Identifier, Effect]", MappingProxyType({})
@@ -62,15 +84,63 @@ class ResolvedDelay:
     delay_samples: int
 
 
-type Resolution = ResolvedInstrument | ResolvedEffectNode | ResolvedDelay | SoundFailure
+@dataclass(frozen=True)
+class ResolvedClip:
+    """One clip of an audio track: its file, the decoder that reads it, what the file's header
+    said at planning, and the clip as its key holds it. Rendering reads the file again and fails
+    the node as `clip_changed` when it no longer matches."""
+
+    file: str  # As the song wrote it, for messages.
+    path: Path
+    decoder: AudioDecoder
+    info: AudioInfo
+    entry: ClipEntry
+
+
+@dataclass(frozen=True)
+class ResolvedAudio:
+    """An audio track node's resolution: every clip's file, probed and hashed."""
+
+    clips: tuple[ResolvedClip, ...]
+
+
+@dataclass(frozen=True)
+class UnusableClip:
+    """Why an audio track node cannot render: one of its clips cannot be used."""
+
+    detail: str
+
+
+type Resolution = (
+    ResolvedInstrument
+    | ResolvedAudio
+    | ResolvedEffectNode
+    | ResolvedDelay
+    | SoundFailure
+    | UnusableClip
+)
+
+
+def file_sha256(path: Path) -> str:
+    """Return the SHA-256 of a file's bytes, read in blocks. Raises OSError."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def resolve_node(
     node: GraphNode,
     instruments: Mapping[Identifier, Instrument],
     effects: Mapping[Identifier, Effect] = EMPTY_EFFECTS,
+    *,
+    decoders: Sequence[AudioDecoder] = (),
+    song_dir: Path = Path(),
+    timeline: Timeline | None = None,
 ) -> Resolution:
-    """Resolve a node's sound, recipe, or declared delay, or return why it cannot be used."""
+    """Resolve a node's sound, recipe, declared delay, or clip files, or return why it cannot be
+    used. An audio track node needs the graph's `timeline`, which places its clips in samples."""
     match node:
         case DelayNode():
             return ResolvedDelay(node.delay_samples)
@@ -78,17 +148,92 @@ def resolve_node(
             return _resolve_effect(node, effects)
         case InstrumentNode():
             return _resolve_track(node, instruments)
+        case AudioNode():
+            if timeline is None:
+                raise ValueError(f"audio track {node.name!r} needs the graph's timeline")
+            return _resolve_audio(node, decoders, song_dir, timeline)
 
 
 def resolve_all(
     graph: Graph,
     instruments: Mapping[Identifier, Instrument],
     effects: Mapping[Identifier, Effect] = EMPTY_EFFECTS,
+    *,
+    decoders: Sequence[AudioDecoder],
+    song_dir: Path,
 ) -> Mapping[str, Resolution]:
-    """Resolve every node of the graph, in node order, by node name."""
+    """Resolve every node of the graph, in node order, by node name.
+
+    A clip's file is the song directory's `song_dir / clip.file`, read by the decoder that claims
+    its suffix.
+    """
+    timeline = graph.timeline
     return MappingProxyType(
-        {node.name: resolve_node(node, instruments, effects) for node in graph.nodes}
+        {
+            node.name: resolve_node(
+                node, instruments, effects, decoders=decoders, song_dir=song_dir, timeline=timeline
+            )
+            for node in graph.nodes
+        }
     )
+
+
+def _resolve_audio(
+    node: AudioNode, decoders: Sequence[AudioDecoder], song_dir: Path, timeline: Timeline
+) -> ResolvedAudio | UnusableClip:
+    """Probe and hash every clip's file, or return the first reason a clip cannot be used."""
+    resolved: list[ResolvedClip] = []
+    hashes: dict[Path, str] = {}
+    for index, clip in enumerate(node.clips):
+        subject = f"clip {index} ({clip.file})"
+        path = song_dir / clip.file
+        suffix = path.suffix.lower()
+        decoder = next((d for d in decoders if suffix in d.suffixes), None)
+        if decoder is None:
+            readable = sorted({s for d in decoders for s in d.suffixes})
+            return UnusableClip(
+                f"{subject}: no configured decoder reads {suffix or 'no suffix'}; the decoders "
+                f"(`[adapters] decoders` in poser.toml) read {', '.join(readable) or 'nothing'}"
+            )
+        try:
+            if path not in hashes:
+                hashes[path] = file_sha256(path)
+            info = decoder.probe(path)
+        except FileNotFoundError:
+            return UnusableClip(
+                f"{subject}: the file does not exist at {path.resolve()} "
+                "(clip files are relative to the song file)"
+            )
+        except OSError as error:
+            return UnusableClip(f"{subject}: cannot read the file: {error}")
+        except AudioFileError as error:
+            return UnusableClip(f"{subject}: {error}")
+        if info.sample_rate != SAMPLE_RATE:
+            # A resampling decoder option is the follow-up.
+            return UnusableClip(
+                f"{subject}: sample rate {info.sample_rate} Hz, expected {SAMPLE_RATE} Hz"
+            )
+        if info.channels not in (1, 2):
+            return UnusableClip(f"{subject}: {info.channels} channels, expected 1 or 2")
+        offset = timeline.samples(clip.at, clip.offset)
+        length = timeline.samples(clip.at, clip.length)
+        if offset + length > info.frames:
+            return UnusableClip(
+                f"{subject}: needs samples {offset} to {offset + length} of the file, "
+                f"which holds {info.frames}"
+            )
+        entry = ClipEntry(
+            decoder.definition,
+            hashes[path],
+            timeline.sample(clip.at),
+            offset,
+            length,
+            clip.gain,
+            timeline.samples(clip.at, clip.fade_in),
+            timeline.samples(clip.at, clip.fade_out),
+        )
+        resolved.append(ResolvedClip(clip.file, path, decoder, info, entry))
+    return ResolvedAudio(tuple(resolved))
 
 
 def _resolve_track(
@@ -130,7 +275,9 @@ def _resolve_effect(
 # disagree; each also checks that its input digests the identity of the adapter it calls.
 
 
-def _keyed(unit: object, render_input: TrackInput | EffectInput | DelayInput | GroupInput) -> None:
+def _keyed(
+    unit: object, render_input: TrackInput | ClipInput | EffectInput | DelayInput | GroupInput
+) -> None:
     object.__setattr__(unit, "key", unit_key(render_input))
 
 
@@ -146,6 +293,25 @@ class TrackUnit:
     def __post_init__(self) -> None:
         if self.input.sound != self.resolved.sound_key:
             raise ValueError(f"track {self.name!r}'s input digests another sound than it plays")
+        _keyed(self, self.input)
+
+    @property
+    def nodes(self) -> tuple[NodeName, ...]:
+        return (self.name,)
+
+
+@dataclass(frozen=True)
+class ClipUnit:
+    """An audio track node: the core places the clips `input` names."""
+
+    name: NodeName
+    input: ClipInput
+    resolved: ResolvedAudio
+    key: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if tuple(clip.entry for clip in self.resolved.clips) != self.input.clips:
+            raise ValueError(f"audio track {self.name!r}'s input digests other clips than it plays")
         _keyed(self, self.input)
 
     @property
@@ -212,7 +378,7 @@ class GroupUnit:
         _keyed(self, self.input)
 
 
-type Planned = TrackUnit | EffectUnit | DelayUnit | GroupUnit
+type Planned = TrackUnit | ClipUnit | EffectUnit | DelayUnit | GroupUnit
 
 type UnplannedStatus = SoundFailureStatus | SkipStatus
 
@@ -335,6 +501,8 @@ def _plan_node(
             return Unplanned((name,), SkipStatus.UPSTREAM_FAILED, detail, name)
     if isinstance(resolution, SoundFailure):
         return Unplanned((name,), resolution.status, resolution.detail, name)
+    if isinstance(resolution, UnusableClip):
+        return Unplanned((name,), SkipStatus.UNUSABLE_CLIP, resolution.detail, name)
     audio = tuple(_ref(places, wire) for wire in wires if wire.kind == "audio")
     match node, resolution:
         case InstrumentNode(), ResolvedInstrument():
@@ -344,6 +512,9 @@ def _plan_node(
                 detail = f"instrument '{instrument}' {performance.detail}"
                 return Unplanned((name,), SkipStatus.UNSUPPORTED_PITCH, detail, name)
             return TrackUnit(name, TrackInput(resolution.sound_key, performance), resolution)
+        case AudioNode(), ResolvedAudio():
+            entries = tuple(clip.entry for clip in resolution.clips)
+            return ClipUnit(name, ClipInput(entries, frames), resolution)
         case EffectNode(), ResolvedEffectNode():
             # The graph keeps a node to at most one control wire.
             control = next((_ref(places, w) for w in wires if w.kind == "control"), None)

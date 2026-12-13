@@ -16,7 +16,7 @@ import yaml
 
 # The test adapters. Options shape each one; an unknown option is a ConfigError, as for poser's.
 ADAPTERS = """
-from fakes import FakeInstrument, FakeSound, SavedSounds
+from fakes import FakeEffect, FakeInstrument, FakeSound, SavedSounds
 
 from poser.core.names import Identifier
 from poser.core.ports import ConfigError, RenderFailure, SoundListing
@@ -60,6 +60,14 @@ def instrument(name, options, context):
         SETUP[name](made)
     BUILT.setdefault(name, []).append(made)
     return made
+
+
+def effect(name, options, context):
+    options = dict(options)
+    amount = options.pop("amount", 2.0)
+    if options:
+        raise ConfigError(f"unknown option {min(options)!r}")
+    return FakeEffect(name, amount=amount)
 
 
 class RaisingFramework:

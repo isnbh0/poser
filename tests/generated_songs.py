@@ -7,6 +7,7 @@ import random
 from typing import Literal
 
 from beats import length_of, start_of
+from helpers import tracks_of
 
 from poser.core.rules import Note
 from poser.core.song import Song, Track
@@ -102,7 +103,7 @@ def chord_labels(song: Song) -> tuple[tuple[float, float, str], ...]:
     Each label names the major or minor triad on the lowest of the notes its `chords` track
     starts at one beat, such as `F#m`.
     """
-    (track,) = (track for track in song.tracks if track.name == "chords")
+    (track,) = (track for track in tracks_of(song) if track.name == "chords")
     by_beat: dict[float, list[Note]] = {}
     for note in track.notes:
         by_beat.setdefault(start_of(note), []).append(note)

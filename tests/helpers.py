@@ -9,7 +9,7 @@ import tomllib
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
@@ -29,7 +29,7 @@ from poser.core.names import SongId
 from poser.core.ports import WorkerReport
 from poser.core.rendering import NodeResult, render_song
 from poser.core.report import Report
-from poser.core.song import Song
+from poser.core.song import Song, Track
 
 if TYPE_CHECKING:
     from pedalboard import AudioUnitPlugin, VST3Plugin
@@ -98,6 +98,12 @@ def require_instrument(composition: Composition, name: str) -> InstrumentSpec:
     pytest.skip(f"the root poser.toml defines no {name!r} instrument")
 
 
+def tracks_of(song: Song) -> tuple[Track, ...]:
+    """The song's tracks, which must all be instrument tracks."""
+    assert all(isinstance(track, Track) for track in song.tracks)
+    return cast("tuple[Track, ...]", song.tracks)
+
+
 def loaded_song(song: LoadedSong | Song | Graph) -> LoadedSong:
     """Return the song as `load_song` would, so tests can pass a song built in code."""
     return song if isinstance(song, LoadedSong) else LoadedSong(song)
@@ -115,6 +121,8 @@ def real_render(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) -
         effects=composition.effects(),
         scratch=composition.context.scratch,
         force=False,
+        decoders=(),
+        song_dir=Path(),
     )
 
 
@@ -131,6 +139,8 @@ def real_analyze(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) 
         composition.record_writer(),
         composition.analysis_tools(),
         effects=composition.effects(),
+        decoders=(),
+        song_dir=Path(),
     )
 
 

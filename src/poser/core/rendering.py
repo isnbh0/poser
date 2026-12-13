@@ -45,19 +45,23 @@ from poser.core.names import Identifier, NodeName, SongId
 from poser.core.performance import NoteOn, Performance
 from poser.core.planning import (
     EMPTY_EFFECTS,
+    ClipUnit,
     DelayUnit,
     EffectUnit,
     GroupUnit,
     Plan,
     Planned,
+    ResolvedClip,
     ResolvedEffectNode,
     TrackUnit,
     Unit,
     Unplanned,
+    file_sha256,
     plan,
     resolve_all,
 )
 from poser.core.ports import (
+    AudioDecoder,
     AudioFileError,
     AudioFiles,
     DelayMember,
@@ -275,6 +279,8 @@ def render_song(
     instruments: Mapping[Identifier, Instrument],
     audio_files: AudioFiles,
     *,
+    decoders: Sequence[AudioDecoder],
+    song_dir: Path,
     effects: Mapping[Identifier, Effect] = EMPTY_EFFECTS,
     scratch: Scratch,
     force: bool,
@@ -291,6 +297,9 @@ def render_song(
     which closes it; with neither, they are served through any pool already registered, and
     none takes the fresh one-shot path. `[render] pool = false` reaches this use case as no
     factory at all, so the decision lives at the composition boundary.
+
+    Clip files resolve against `song_dir`, the directory of the song file, and are read by the
+    `decoders`.
 
     The song's effect references are checked against the configured recipes first. Units whose
     upstream stems are ready render concurrently, up to `concurrency` at a time, or the
@@ -311,12 +320,14 @@ def render_song(
     """
     require_stem_format(renders, audio_files)
     with song_session(renders, song_id) as store:
-        results, timing = _render(
+        results, timing, _ = render_in_session(
             loaded,
             store,
             instruments,
             audio_files,
             effects,
+            decoders=decoders,
+            song_dir=song_dir,
             scratch=scratch,
             force=force,
             notify=notify,
@@ -329,24 +340,27 @@ def render_song(
     return results
 
 
-def _render(
+def render_in_session(
     loaded: LoadedSong,
     store: SongStore,
     instruments: Mapping[Identifier, Instrument],
     audio_files: AudioFiles,
     effects: Mapping[Identifier, Effect],
     *,
+    decoders: Sequence[AudioDecoder],
+    song_dir: Path,
     scratch: Scratch,
     force: bool,
     notify: Notify,
     concurrency: int | None = None,
     workers: WorkerPool | None = None,
     workers_factory: Callable[[], WorkerPool] | None = None,
-) -> tuple[list[NodeResult], RenderTiming]:
+) -> tuple[list[NodeResult], RenderTiming, Plan]:
     """Render inside a caller-owned song session; never acquire a second lock. Returns the
     results with the run's timing: the units it published, their audio's total length, and the
-    run's wall time. A run that raises, or reports failed nodes, and publishes nothing relinks
-    `latest` to the record the session opened with, so the store is left as it began."""
+    run's wall time, and the plan the run rendered, whose keys name the stems it wrote. A run
+    that raises, or reports failed nodes, and publishes nothing relinks `latest` to the record
+    the session opened with, so the store is left as it began."""
     if concurrency is None:
         concurrency = default_concurrency()
     if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
@@ -363,7 +377,9 @@ def _render(
     began = perf_counter()
     loaded.check_effects([*effects])
     graph = loaded.graph
-    planned = plan(graph, resolve_all(graph, instruments, effects))
+    planned = plan(
+        graph, resolve_all(graph, instruments, effects, decoders=decoders, song_dir=song_dir)
+    )
     store.sweep()
     run = _RenderRun(planned, store, audio_files, force, notify, scratch, workers=pool)
     # Restat: a run whose every planned unit the store already holds whole is a no-op — it
@@ -400,7 +416,7 @@ def _render(
     ordered = [run.results[name] for unit in planned.units for name in unit.nodes]
     if any(isinstance(result, NotRendered) for result in ordered):
         restore_latest(store, notify)
-    return ordered, timing
+    return ordered, timing, planned
 
 
 def _render_all(run: _RenderRun, concurrency: int) -> list[tuple[Unit, float]]:
@@ -496,6 +512,8 @@ def _render_input(run: _RenderRun, unit: Planned) -> tuple[NodeResult, ...]:
             rendered = _render_group(run, unit)
         case TrackUnit():
             rendered = _one(_render_track_node(run, unit))
+        case ClipUnit():
+            rendered = _one(_render_audio_node(unit))
         case EffectUnit():
             rendered = _one(_render_effect_node(run, unit))
         case DelayUnit():
@@ -804,6 +822,74 @@ def _render_track_node(run: _RenderRun, unit: TrackUnit) -> Audio | _Failed:
                 f"{name}: sound began {late_s:.2f} s after its first note; rendering again "
                 f"(attempt {attempt} of {RENDER_ATTEMPTS})"
             )
+
+
+def _clip_audio(clip: ResolvedClip) -> np.ndarray | _Failed:
+    """Decode a clip's file again and return the clip's samples as float64, shape (2, length).
+
+    The file must still be what planning probed and hashed; any difference fails the node as
+    `clip_changed`, naming the file. Fades and gain apply over the whole clip, as authored.
+    """
+    entry, info = clip.entry, clip.info
+    try:
+        # Hashed before and after decoding, so a rewrite around the decode cannot pass.
+        before = file_sha256(clip.path)
+        decoded = clip.decoder.decode(clip.path)
+        after = file_sha256(clip.path)
+    except (OSError, AudioFileError) as error:
+        return _Failed(
+            RenderFailureStatus.CLIP_CHANGED, f"{clip.file} cannot be read again: {error}"
+        )
+    samples = decoded.samples
+    if (
+        before != entry.sha256
+        or after != entry.sha256
+        or decoded.sample_rate != info.sample_rate
+        or samples.shape != (info.channels, info.frames)
+    ):
+        return _Failed(
+            RenderFailureStatus.CLIP_CHANGED,
+            f"{clip.file} changed between planning and rendering",
+        )
+    part = samples[:, entry.offset : entry.offset + entry.length].astype(np.float64)
+    if part.shape[0] == 1:
+        part = np.repeat(part, NUM_CHANNELS, axis=0)
+    length = entry.length
+    envelope = np.full(length, 10 ** (entry.gain_db / 20), dtype=np.float64)
+    if entry.fade_in:
+        envelope[: entry.fade_in] *= np.arange(entry.fade_in) / entry.fade_in
+    if entry.fade_out:
+        # Sample length - 1 - m is scaled by m / fade_out, so the last sample is silent.
+        envelope[length - entry.fade_out :] *= (
+            np.arange(entry.fade_out - 1, -1, -1) / entry.fade_out
+        )
+    return part * envelope
+
+
+def _render_audio_node(unit: ClipUnit) -> Audio | _Failed:
+    """Render an audio track node: its clips, placed on the stem and summed.
+
+    Samples before the render start and at or past the stem's end are dropped; overlapping clips
+    sum. The sum accumulates in float64 and rounds to stem format once, and a non-finite sum
+    raises ValueError, as for any node's inputs.
+    """
+    frames = unit.input.frames
+    total = np.zeros((NUM_CHANNELS, frames), dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        for clip in unit.resolved.clips:
+            placed = _clip_audio(clip)
+            if isinstance(placed, _Failed):
+                return placed
+            start = clip.entry.start
+            first, last = max(0, -start), min(clip.entry.length, frames - start)
+            if first < last:
+                total[:, start + first : start + last] += placed[:, first:last]
+        summed = total.astype(np.float32)
+    if not np.isfinite(summed).all():
+        raise ValueError(
+            f"node {unit.name!r}'s clips are not finite as a sum: a sum exceeds the float32 range"
+        )
+    return Audio(summed)
 
 
 def _render_effect_node(run: _RenderRun, unit: EffectUnit) -> Audio | _Failed:

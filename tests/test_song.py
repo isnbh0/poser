@@ -6,6 +6,7 @@ from dataclasses import FrozenInstanceError
 from typing import cast
 
 import pytest
+from helpers import tracks_of
 
 from poser.core.automation import NO_AUTOMATION, Lane, Point, Target
 from poser.core.graph import EffectNode, Graph, InstrumentNode, Wire
@@ -21,11 +22,17 @@ from poser.core.song import (
     SongData,
     SongError,
     Track,
+    TrackData,
     parse_song,
     song_to_data,
 )
 from poser.core.sounds import SoundRef
 from poser.core.timeline import Beats
+
+
+def track_data(data: SongData, index: int) -> TrackData:
+    """Return the song data's instrument track at `index`."""
+    return cast("TrackData", data["tracks"][index])
 
 
 def valid_note() -> dict[str, object]:
@@ -252,7 +259,7 @@ def test_song_to_data_is_the_song_format() -> None:
         ["name", "sound", "gain", "notes"],
         ["name", "sound", "notes"],
     ]
-    assert [list(note) for track in data["tracks"] for note in track["notes"]] == [
+    assert [list(note) for index in (0, 1) for note in track_data(data, index)["notes"]] == [
         ["at", "pitch", "length", "velocity"]
     ] * 2
 
@@ -292,15 +299,15 @@ def test_automation_parses_lanes_in_listed_order_with_step_by_default() -> None:
         )
     )
 
-    assert list(song.tracks[0].automation) == [Target(1), Target(74)]
-    assert song.tracks[0].automation[Target(1)] == Lane(
+    assert list(tracks_of(song)[0].automation) == [Target(1), Target(74)]
+    assert tracks_of(song)[0].automation[Target(1)] == Lane(
         [Point(0, 0, "linear"), Point(2, 127, "step")]
     )
-    assert song.tracks[0].automation[Target(74)] == Lane([Point(2, 90)])
+    assert tracks_of(song)[0].automation[Target(74)] == Lane([Point(2, 90)])
 
 
 def test_empty_automation_equals_no_automation() -> None:
-    assert parse_song(automation_song({})).tracks[0].automation == NO_AUTOMATION
+    assert tracks_of(parse_song(automation_song({})))[0].automation == NO_AUTOMATION
     assert parse_song(automation_song({})) == parse_song(valid_song())
 
 
@@ -630,7 +637,7 @@ def test_song_graph_compiles_and_is_frozen() -> None:
     assert graph.wires == ()
     node = graph.instrument_nodes[0]
     assert node.gain == song.tracks[0].gain
-    assert node.notes == song.tracks[0].notes
+    assert node.notes == tracks_of(song)[0].notes
     # No mutable state is aliased: the graph holds tuples, and the node refuses assignment.
     assert isinstance(graph.nodes, tuple)
     assert isinstance(node.notes, tuple)
@@ -789,7 +796,7 @@ def test_a_pitch_is_any_number_from_0_to_127(value: float) -> None:
     song = valid_song()
     set_note(song, "pitch", value)
 
-    assert parse_song(song).tracks[0].notes[0].pitch == value
+    assert tracks_of(parse_song(song))[0].notes[0].pitch == value
 
 
 @pytest.mark.parametrize("value", [-0.5, 127.5, float("nan"), float("inf"), True, "60"])
@@ -818,7 +825,7 @@ def test_a_yaml_shaped_fractional_note_reaches_the_song() -> None:
         ],
     }
 
-    assert parse_song(data).tracks[0].notes == (Note(at=0, pitch=60.5, length=1, velocity=100),)
+    assert tracks_of(parse_song(data))[0].notes == (Note(at=0, pitch=60.5, length=1, velocity=100),)
 
 
 def test_an_integral_pitch_is_stored_as_an_int() -> None:
@@ -838,7 +845,7 @@ def test_the_record_keeps_a_fractional_pitch_and_writes_an_integral_one_as_an_in
     song = Song(bpm=120, tracks=(Track("lead", "serum", notes),))
 
     data = song_to_data(song)
-    pitches = [note["pitch"] for note in data["tracks"][0]["notes"]]
+    pitches = [note["pitch"] for note in track_data(data, 0)["notes"]]
 
     assert pitches == [60.5, 60]
     assert [type(value) for value in pitches] == [float, int]
@@ -850,7 +857,7 @@ def test_pitched_parses_as_a_bool(value: bool) -> None:
     song = valid_song()
     set_track(song, "pitched", value)
 
-    assert parse_song(song).tracks[0].pitched is value
+    assert tracks_of(parse_song(song))[0].pitched is value
 
 
 @pytest.mark.parametrize("value", ["false", 0, 1, None])

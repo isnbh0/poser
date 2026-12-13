@@ -342,6 +342,9 @@ class AtomicFileWriter:
     ) -> None:
         write_file(self._fs, path, fill, replace=replace, suffix=suffix, leftover=leftover)
 
+    def remove(self, path: Path) -> None:
+        self._fs.remove_file(path)
+
 
 def create_file_writer() -> AtomicFileWriter:
     """The file writer commands build through `poser.compose.file_writer`. Raises

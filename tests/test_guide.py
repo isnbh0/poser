@@ -9,14 +9,22 @@ from typing import cast
 
 import pytest
 import yaml
-from helpers import REPO_DIR, SCAFFOLD_DIR, SURGE_DIR, real_analyze, real_composition, real_render
+from helpers import (
+    REPO_DIR,
+    SCAFFOLD_DIR,
+    SURGE_DIR,
+    real_analyze,
+    real_composition,
+    real_render,
+    tracks_of,
+)
 
 import poser
 from poser.adapters.song_formats import SONG_FORMATS
 from poser.compose import DEFAULT_PRESET, PRESETS, read_config
 from poser.core import analysis, checks, music, report, song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE
-from poser.core.graph import Graph
+from poser.core.graph import CLIP_KEYS, OPTIONAL_CLIP_KEYS, Graph
 from poser.core.guide import FIRST_INSTRUMENT_PLACEHOLDER
 from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
@@ -46,7 +54,10 @@ MUSIC_HELPERS = (
     "transpose_degrees",
 )
 COMPOSER_API = [
+    "AudioNode",
+    "AudioTrack",
     "Beats",
+    "Clip",
     "DelayNode",
     "EffectNode",
     "FromMarker",
@@ -386,6 +397,10 @@ def test_song_keys_match_the_code() -> None:
         | song.OPTIONAL_METER_KEYS
         | song.TRACK_KEYS
         | song.OPTIONAL_TRACK_KEYS
+        | song.AUDIO_TRACK_KEYS
+        | song.OPTIONAL_AUDIO_TRACK_KEYS
+        | CLIP_KEYS
+        | OPTIONAL_CLIP_KEYS
         | song.NOTE_KEYS
         | song.WINDOW_KEYS
         | song.POINT_KEYS
@@ -406,6 +421,8 @@ def with_key(key: str, value: object) -> dict[str, object]:
         "notes": [note],
         "automation": {"cc:1": [point]},
     }
+    clip: dict[str, object] = {"file": "room.wav", "at": 0, "length": 1}
+    audio: dict[str, object] = {"name": "room", "clips": [clip]}
     region: dict[str, object] = {"start": 0, "end": 1, "text": "a"}
     span: dict[str, object] = {"beat": 0, "bar": 4}
     data: dict[str, object] = {"bpm": 100, "tracks": [track]}
@@ -425,6 +442,14 @@ def with_key(key: str, value: object) -> dict[str, object]:
         track[key] = value
     if key in song.NOTE_KEYS:
         note[key] = value
+    clip_keys = CLIP_KEYS | OPTIONAL_CLIP_KEYS
+    if key in clip_keys or key == "clips":
+        # Clip keys and `clips` are placed on a second, audio track.
+        data["tracks"] = [track, audio]
+        if key == "clips":
+            audio[key] = value
+        else:
+            clip[key] = value
     if key in song.POINT_KEYS | song.OPTIONAL_POINT_KEYS:
         point[key] = value
     return data
@@ -459,6 +484,11 @@ VALID_VALUES: dict[str, object] = {
     "deliberate": True,
     "meter": [{"beat": 0, "bar": 7, "end": 14}, {"beat": 14, "bar": 3.5}],
     "bar": 3.5,
+    "clips": [{"file": "take.wav", "at": 0, "length": 2}],
+    "file": "take.wav",
+    "offset": 0.5,
+    "fade_in": 0.25,
+    "fade_out": 0.25,
 }
 
 
@@ -666,7 +696,7 @@ def test_sound_names_resolve(tmp_path: Path) -> None:
     first = read_config(SURGE_DIR / "poser.toml").instruments[0].name
     songs = python_songs(tmp_path) + yaml_examples(first)
     songs.append(cast("SongValue", load_song(SURGE_DIR / "demo.yaml", SONG_FORMATS).source))
-    sounds = {track.sound for example in songs for track in example.tracks}
+    sounds = {track.sound for example in songs for track in tracks_of(example)}
     assert spans
     assert sounds
     for name in sorted(spans | sounds):

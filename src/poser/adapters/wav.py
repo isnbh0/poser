@@ -1,6 +1,7 @@
 """WAV files in the stem format, read and written through Pedalboard."""
 
 from collections.abc import Mapping
+from importlib.metadata import version
 from pathlib import Path
 
 from poser.adapters.filesystem import FileSystem, native, write_file
@@ -16,7 +17,13 @@ from poser.core.audio import (
 )
 from poser.core.jsonvalue import JsonValue
 from poser.core.names import Suffix
-from poser.core.ports import AdapterContext, AudioFileError, UnsupportedPlatformError
+from poser.core.ports import (
+    AdapterContext,
+    AudioFileError,
+    AudioInfo,
+    DecodedAudio,
+    UnsupportedPlatformError,
+)
 
 try:
     from pedalboard.io import ReadableAudioFile, WriteableAudioFile
@@ -78,6 +85,45 @@ class WavAudioFiles:
 
         # Pedalboard picks the file format from the extension, so the name must end in .wav.
         write_file(self._fs, path, fill, suffix=".wav")
+
+
+class WavDecoder:
+    """Reads clip files: WAV files of any sample format Pedalboard reads, as float32."""
+
+    @property
+    def suffixes(self) -> tuple[Suffix, ...]:
+        return (Suffix(".wav"),)
+
+    @property
+    def definition(self) -> JsonValue:
+        # The decoded samples depend on the library that reads the file, so its version is part
+        # of what a render's key holds.
+        return {"decoder": "wav", "pedalboard": version("pedalboard")}
+
+    def probe(self, path: Path) -> AudioInfo:
+        try:
+            with ReadableAudioFile(str(path)) as source:  # ty: ignore[no-matching-overload]
+                return AudioInfo(int(source.samplerate), source.num_channels, source.frames)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise AudioFileError(f"cannot read {path.name}: {error}") from error
+
+    def decode(self, path: Path) -> DecodedAudio:
+        try:
+            with ReadableAudioFile(str(path)) as source:  # ty: ignore[no-matching-overload]
+                rate = int(source.samplerate)
+                data = source.read(source.frames)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise AudioFileError(f"cannot read {path.name}: {error}") from error
+        try:
+            return DecodedAudio(data.astype("float32", copy=False), rate)
+        except ValueError as error:
+            raise AudioFileError(f"cannot read {path.name}: {error}") from error
+
+
+def create_decoder(options: Mapping[str, JsonValue], _context: AdapterContext) -> WavDecoder:
+    """The factory for the `wav` decoder. Takes no options."""
+    refuse_options(options)
+    return WavDecoder()
 
 
 def create(options: Mapping[str, JsonValue], _context: AdapterContext) -> WavAudioFiles:

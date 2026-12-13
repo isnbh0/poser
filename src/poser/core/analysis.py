@@ -13,6 +13,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 
@@ -31,6 +32,7 @@ from poser.core.planning import (
     resolve_all,
 )
 from poser.core.ports import (
+    AudioDecoder,
     AudioFileError,
     AudioFiles,
     Effect,
@@ -144,6 +146,8 @@ def analyze_song(
     record_writer: RecordWriter,
     tools: AnalysisTools,
     *,
+    decoders: Sequence[AudioDecoder],
+    song_dir: Path,
     effects: Mapping[Identifier, Effect] = EMPTY_EFFECTS,
     notify: Notify = ignore_progress,
 ) -> Report:
@@ -171,6 +175,8 @@ def analyze_song(
             audio_files,
             record_writer,
             tools,
+            decoders=decoders,
+            song_dir=song_dir,
             notify=notify,
         )
 
@@ -185,6 +191,8 @@ def _analyze(
     record_writer: RecordWriter,
     tools: AnalysisTools,
     *,
+    decoders: Sequence[AudioDecoder],
+    song_dir: Path,
     # Accepted so render and analysis callers stay uniform, and ignored: analysis renders
     # nothing.
     workers_factory: Callable[[], WorkerPool] | None = None,  # noqa: ARG001
@@ -198,7 +206,7 @@ def _analyze(
     timeline = graph.timeline
     frames = timeline.frames
     spans = level_spans(graph)
-    resolutions = resolve_all(graph, instruments, effects)
+    resolutions = resolve_all(graph, instruments, effects, decoders=decoders, song_dir=song_dir)
     planned = plan(graph, resolutions)
     # Before the reuse check, so a crash's drafts never linger behind an early return. Drafts
     # only: analysis must not collect the stems a just-finished render published and has not

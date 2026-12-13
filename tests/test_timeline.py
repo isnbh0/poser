@@ -566,3 +566,23 @@ def test_an_all_beats_song_places_every_note_at_its_rounded_sample(bpm: float) -
     assert song.timeline.render_start == 0
     for beat in beats:
         assert song.timeline.sample(Beats(beat)) == round(beat * 60 / bpm * SAMPLE_RATE)
+
+
+def test_samples_is_the_difference_of_absolute_indices_not_a_rounded_length() -> None:
+    line = Timeline(120, extents=())
+    assert line.samples(Seconds(0.0), Seconds(0.01)) == 480
+    # Both ends round to the grid, so adjacent durations tile without drift.
+    pieces = [line.samples(Beats(index / 3), Beats(1 / 3)) for index in range(3)]
+    assert sum(pieces) == line.samples(Beats(0), Beats(1)) == SAMPLE_RATE // 2
+
+
+def test_a_clip_extent_may_start_before_the_render_start_but_not_end_before_it() -> None:
+    line = Timeline(120, window=Window(0, 4), preroll=Seconds(0.0), extents=())
+    straddling = Extent("clip", Seconds(-0.01), Seconds(0.02), clip=True)
+    before = Extent("clip", Seconds(-0.02), Seconds(0.01), clip=True)
+    after = Extent("clip", Beats(4), ONE_BEAT, clip=True)
+    assert timeline.placement_problems(line, [straddling]) == []
+    assert len(timeline.placement_problems(line, [before])) == 1
+    assert len(timeline.placement_problems(line, [after])) == 1
+    note = note_extent(Seconds(-0.01))
+    assert len(timeline.placement_problems(line, [note])) == 1

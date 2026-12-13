@@ -42,6 +42,8 @@ def render(tmp_path: Path, fake: FakeInstrument, *, force: bool) -> None:
         NpyAudioFiles(),
         scratch=TempScratch(),
         force=force,
+        decoders=(),
+        song_dir=Path(),
     )
 
 

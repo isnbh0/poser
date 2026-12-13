@@ -4,7 +4,8 @@ import heapq
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import ClassVar, Literal, NotRequired, TypedDict
+from pathlib import PurePosixPath, PureWindowsPath
+from typing import ClassVar, Literal, NotRequired, TypedDict, cast
 
 from poser.core.automation import (
     NO_AUTOMATION,
@@ -16,6 +17,7 @@ from poser.core.automation import (
     timed_extents,
     timed_steps,
 )
+from poser.core.errors import SongError
 from poser.core.meter import NO_METER, Meter, MeterData, meter_field_problems, meter_to_data
 from poser.core.names import NodeName
 from poser.core.regions import (
@@ -42,23 +44,31 @@ from poser.core.rules import (
 from poser.core.timeline import (
     NO_MARKERS,
     Duration,
+    DurationLike,
     Extent,
     Markers,
+    Position,
+    PositionLike,
     Timeline,
     Window,
+    duration_problem,
     duration_to_data,
     markers_to_data,
+    parse_duration,
+    parse_position,
+    position_problem,
     position_to_data,
     timing_field_problems,
     timing_problems,
 )
 
-# A node is a track, an effect chain, or a delay line; a wire carries audio or control.
-type NodeKind = Literal["instrument_track", "effect", "delay"]
+# A node is an instrument track, an audio track, an effect chain, or a delay line; a wire carries
+# audio or control. The node kind "audio_track" is distinct from the wire kind "audio".
+type NodeKind = Literal["instrument_track", "audio_track", "effect", "delay"]
 type WireKind = Literal["audio", "control"]
 type Mode = Literal["acyclic", "feedback"]
 
-NODE_KINDS: tuple[NodeKind, ...] = ("instrument_track", "effect", "delay")
+NODE_KINDS: tuple[NodeKind, ...] = ("instrument_track", "audio_track", "effect", "delay")
 WIRE_KINDS: tuple[WireKind, ...] = ("audio", "control")
 MODES: tuple[Mode, ...] = ("acyclic", "feedback")
 
@@ -71,11 +81,12 @@ BUFFER_SIZE = 512
 # none at all (it then renders the silence it is fed), and at most one control wire, which it
 # takes only alongside an audio wire, since steering does nothing for a node that hears nothing;
 # whether its recipe can use the control edge is a render-time fact its adapter checks. A track
-# node takes no wires: sources are sources, so a cycle never holds one. A delay node sums any
-# number of audio wires into its one delayed line, and takes no control edge: its equation has
-# no steering input.
+# node takes no wires: sources are sources, so a cycle never holds one, and an audio track is a
+# source too. A delay node sums any number of audio wires into its one delayed line, and takes no
+# control edge: its equation has no steering input.
 ACCEPTS_WIRES: dict[NodeKind, dict[WireKind, int | None]] = {
     "instrument_track": {"audio": 0, "control": 0},
+    "audio_track": {"audio": 0, "control": 0},
     "effect": {"audio": None, "control": 1},
     "delay": {"audio": None, "control": 0},
 }
@@ -141,6 +152,198 @@ class InstrumentNode:
         object.__setattr__(self, "pitched", pitched)
 
 
+def clip_file_problem(file: object) -> str | None:
+    """Return why `file` is not a path relative to the song file that stays inside the song's
+    directory, or None when it is one. Paths use `/` as their separator."""
+    if not (isinstance(file, str) and file):
+        return f"must be a non-empty path relative to the song file, got {file!r}"
+    if "\\" in file:
+        return f"must use / as its separator, got {file!r}"
+    if PurePosixPath(file).is_absolute() or PureWindowsPath(file).drive:
+        return f"must be relative to the song file, not absolute, got {file!r}"
+    depth = 0
+    for part in file.split("/"):
+        if part == "..":
+            depth -= 1
+        elif part not in ("", "."):
+            depth += 1
+        if depth < 0:
+            return f"must stay inside the song file's directory, got {file!r}"
+    return None
+
+
+CLIP_KEYS = {"file", "at", "length"}
+OPTIONAL_CLIP_KEYS = {"offset", "gain", "fade_in", "fade_out"}
+_CLIP_DURATIONS = ("offset", "fade_in", "fade_out")
+
+
+def clip_field_problems(values: Mapping[str, object], where: str) -> list[str]:
+    """Check each clip field present in `values`."""
+    problems: list[str] = []
+    if "file" in values and (problem := clip_file_problem(values["file"])) is not None:
+        problems.append(f"{where}.file: {problem}")
+    if "at" in values and (problem := position_problem(values["at"], f"{where}.at")):
+        problems.append(problem)
+    if "length" in values:
+        length = values["length"]
+        if problem := duration_problem(length, f"{where}.length"):
+            problems.append(problem)
+        elif parse_duration(length, f"{where}.length").value <= 0:
+            problems.append(f"{where}.length: must be a positive duration, got {length!r}")
+    problems += [
+        problem
+        for name in _CLIP_DURATIONS
+        if name in values and (problem := duration_problem(values[name], f"{where}.{name}"))
+    ]
+    if "gain" in values:
+        problems += _gain_problems(values["gain"], f"{where}.gain")
+    return problems
+
+
+@dataclass(frozen=True, init=False)
+class Clip:
+    """A clip: a stretch of an audio file placed on the timeline.
+
+    `file` is a path relative to the song file. `at` is where the clip starts; a clip that starts
+    before the render start is trimmed there. `offset` is where in the file the clip starts, and
+    `length` how much of the file plays. `gain` is in decibels, and the fades are linear in
+    amplitude. Every duration is a number of beats or text such as `"250ms"`, read like a note's.
+    """
+
+    file: str
+    at: Position
+    length: Duration
+    offset: Duration
+    gain: float
+    fade_in: Duration
+    fade_out: Duration
+
+    def __init__(
+        self,
+        file: str,
+        at: PositionLike,
+        length: DurationLike,
+        offset: DurationLike = 0,
+        gain: float = 0.0,
+        fade_in: DurationLike = 0,
+        fade_out: DurationLike = 0,
+    ) -> None:
+        values: dict[str, object] = {
+            "file": file,
+            "at": at,
+            "length": length,
+            "offset": offset,
+            "gain": gain,
+            "fade_in": fade_in,
+            "fade_out": fade_out,
+        }
+        if problems := clip_field_problems(values, "Clip"):
+            raise SongError(problems)
+        object.__setattr__(self, "file", file)
+        object.__setattr__(self, "at", parse_position(at, "Clip.at"))
+        object.__setattr__(self, "length", parse_duration(length, "Clip.length"))
+        object.__setattr__(self, "offset", parse_duration(offset, "Clip.offset"))
+        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "fade_in", parse_duration(fade_in, "Clip.fade_in"))
+        object.__setattr__(self, "fade_out", parse_duration(fade_out, "Clip.fade_out"))
+
+
+class ClipData(TypedDict):
+    """A clip's plain-data form, the song format's own shape for it."""
+
+    file: str
+    at: float | str
+    length: float | str
+    offset: NotRequired[float | str]
+    gain: NotRequired[float]
+    fade_in: NotRequired[float | str]
+    fade_out: NotRequired[float | str]
+
+
+def clip_to_data(clip: Clip) -> ClipData:
+    """Return a clip as plain data, its defaults left out."""
+    data: ClipData = {
+        "file": clip.file,
+        "at": position_to_data(clip.at),
+        "length": duration_to_data(clip.length),
+    }
+    if clip.offset.value != 0:
+        data["offset"] = duration_to_data(clip.offset)
+    if clip.gain != 0:
+        data["gain"] = plain_number(clip.gain)
+    if clip.fade_in.value != 0:
+        data["fade_in"] = duration_to_data(clip.fade_in)
+    if clip.fade_out.value != 0:
+        data["fade_out"] = duration_to_data(clip.fade_out)
+    return data
+
+
+def clips_problems(clips: object, where: str) -> list[str]:
+    """Check that `clips` lists at least one Clip, each a Clip object."""
+    if not (isinstance(clips, list | tuple) and clips):
+        return [f"{where}.clips: must list at least one clip, got {clips!r}"]
+    return [
+        f"{where}.clips[{index}]: must be a Clip, got {clip!r}"
+        for index, clip in enumerate(cast("Sequence[object]", clips))
+        if not isinstance(clip, Clip)
+    ]
+
+
+def clip_extents(prefix: str, clips: Sequence[Clip]) -> list[Extent]:
+    """Return the extents of a track's clips, located at `<prefix>.clips[<index>]`."""
+    return [
+        Extent(f"{prefix}.clips[{index}]", clip.at, clip.length, clip=True)
+        for index, clip in enumerate(clips)
+    ]
+
+
+def clip_timing_problems(
+    timeline: Timeline, members: Sequence[tuple[str, Sequence[Clip]]]
+) -> list[str]:
+    """Check what needs a built timeline: each clip spans at least a sample, and its fades
+    together fit in its length. Members pair a track's location with its clips."""
+    problems: list[str] = []
+    for prefix, clips in members:
+        for index, clip in enumerate(clips):
+            where = f"{prefix}.clips[{index}]"
+            length = timeline.samples(clip.at, clip.length)
+            if length < 1:
+                problems.append(f"{where}.length: must span at least one sample")
+                continue
+            fades = timeline.samples(clip.at, clip.fade_in) + timeline.samples(
+                clip.at, clip.fade_out
+            )
+            if fades > length:
+                problems.append(
+                    f"{where}: fade_in and fade_out together, {fades} samples, are longer than "
+                    f"the clip's length, {length} samples"
+                )
+    return problems
+
+
+@dataclass(frozen=True, init=False)
+class AudioNode:
+    """A source node: audio files placed on the timeline as clips. Overlapping clips sum.
+
+    A source that runs an author's generator command and re-renders when the generator's inputs
+    change belongs beside this node kind. Its key would cover the command, the generator's
+    declared inputs, and its version, instead of a file hash.
+    """
+
+    kind: ClassVar[NodeKind] = "audio_track"
+    name: str
+    clips: tuple[Clip, ...]
+    gain: float
+
+    def __init__(self, name: str, clips: Sequence[Clip], gain: float = 0.0) -> None:
+        problems = _node_problems(name, gain) + clips_problems(clips, "Node")
+        if problems:
+            raise GraphError(problems)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "clips", tuple(clips))
+        object.__setattr__(self, "gain", float(gain))
+
+
 @dataclass(frozen=True)
 class EffectNode:
     """An effect node: a recipe processing the audio its wires carry in."""
@@ -181,7 +384,8 @@ class DelayNode:
         object.__setattr__(self, "gain", float(self.gain))
 
 
-type GraphNode = InstrumentNode | EffectNode | DelayNode
+type GraphNode = InstrumentNode | AudioNode | EffectNode | DelayNode
+NODE_CLASSES = (InstrumentNode, AudioNode, EffectNode, DelayNode)
 
 
 @dataclass(frozen=True)
@@ -378,11 +582,9 @@ def _graph_problems(graph: Graph) -> list[str]:
     problems += [
         f"Graph.nodes[{index}]: must be a graph node, got {node!r}"
         for index, node in enumerate(node_items)
-        if not isinstance(node, InstrumentNode | EffectNode | DelayNode)
+        if not isinstance(node, NODE_CLASSES)
     ]
-    nodes = [
-        node for node in node_items if isinstance(node, InstrumentNode | EffectNode | DelayNode)
-    ]
+    nodes = [node for node in node_items if isinstance(node, NODE_CLASSES)]
     problems += duplicate_name_problems(nodes, "Graph", group="nodes", noun="node")
     # The timeline rule needs a valid bpm and valid nodes, so other problems are reported first.
     if not problems and is_number(graph.bpm):
@@ -396,6 +598,11 @@ def _graph_problems(graph: Graph) -> list[str]:
             "Graph",
             timed_steps(_graph_members(nodes)),
         )
+        if not problems:
+            timeline = Timeline(
+                graph.bpm, graph.markers, graph.window, graph.preroll, tuple(_graph_extents(nodes))
+            )
+            problems += clip_timing_problems(timeline, _clip_members(nodes))
     wire_items = _listed(graph.wires)
     problems += [
         f"Graph.wires[{index}]: must be a Wire, got {wire!r}"
@@ -416,8 +623,20 @@ def _graph_problems(graph: Graph) -> list[str]:
 
 
 def _graph_extents(nodes: Sequence[GraphNode]) -> list[Extent]:
-    """Return the extents of the instrument nodes' events, located at `Graph.nodes[<index>]`."""
-    return timed_extents(_graph_members(nodes))
+    """Return the extents of the source nodes' events and clips, located at
+    `Graph.nodes[<index>]`."""
+    extents = timed_extents(_graph_members(nodes))
+    for prefix, clips in _clip_members(nodes):
+        extents += clip_extents(prefix, clips)
+    return extents
+
+
+def _clip_members(nodes: Sequence[GraphNode]) -> list[tuple[str, tuple[Clip, ...]]]:
+    return [
+        (f"Graph.nodes[{index}]", node.clips)
+        for index, node in enumerate(nodes)
+        if isinstance(node, AudioNode)
+    ]
 
 
 def _graph_members(nodes: Sequence[GraphNode]) -> list[tuple[str, InstrumentNode]]:
@@ -492,6 +711,8 @@ def _node_to_data(node: GraphNode) -> "NodeData":
                 data["automation"] = automation_to_data(node.automation)
             if not node.pitched:
                 data["pitched"] = False
+        case AudioNode():
+            data["clips"] = [clip_to_data(clip) for clip in node.clips]
         case EffectNode():
             data["effect"] = node.effect
         case DelayNode():
@@ -509,6 +730,7 @@ class NodeData(TypedDict):
     notes: NotRequired[list[NoteData]]
     automation: NotRequired[dict[str, list[PointData]]]
     pitched: NotRequired[bool]
+    clips: NotRequired[list[ClipData]]
     effect: NotRequired[str]
     delay_samples: NotRequired[int]
 

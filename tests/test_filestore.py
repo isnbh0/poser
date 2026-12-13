@@ -548,6 +548,8 @@ class SongRunner:
             self.audio_files,
             scratch=TempScratch(),
             force=force,
+            decoders=(),
+            song_dir=Path(),
         )
 
     def analyze(self, song: Song) -> Report:
@@ -560,12 +562,16 @@ class SongRunner:
             self.audio_files,
             FakeRecordWriter(),
             self.tools,
+            decoders=(),
+            song_dir=Path(),
         )
 
     def key(self, song: Song, name: str) -> str:
         """The key of the named node's unit in the song's plan."""
         graph = LoadedSong(song).graph
-        unit, _ = plan(graph, resolve_all(graph, self.instruments, {})).place(name)
+        unit, _ = plan(
+            graph, resolve_all(graph, self.instruments, {}, decoders=(), song_dir=Path())
+        ).place(name)
         assert not isinstance(unit, Unplanned)
         return unit.key
 

@@ -9,7 +9,7 @@ from typing import cast
 
 import pytest
 import yaml
-from helpers import SURGE_DIR
+from helpers import SURGE_DIR, tracks_of
 from lanes import Change, lanes
 
 import poser
@@ -457,7 +457,7 @@ def test_song_graph_is_one_isolated_node_per_track(song: Song) -> None:
     assert graph.mode == "acyclic"
     assert graph.timeline.seconds(Beats(1)) == pytest.approx(60 / song.bpm)
     assert [node.name for node in graph.nodes] == [track.name for track in song.tracks]
-    for node, track in zip(graph.nodes, song.tracks, strict=True):
+    for node, track in zip(graph.nodes, tracks_of(song), strict=True):
         assert isinstance(node, InstrumentNode)
         assert node.gain == track.gain
         assert node.sound == track.sound

@@ -5,11 +5,11 @@ path, so importing it loads no adapter library, and building imports only the ad
 uses.
 
 A workspace configures what it can vary: its instruments and effects, and the `[adapters]` lists
-`song_formats`, `frameworks`, and `vocabularies`. Each names a built-in in `BUILTINS` or any
-other adapter by import path, `module:attribute`, naming a factory:
+`song_formats`, `decoders`, `frameworks`, and `vocabularies`. Each names a built-in in `BUILTINS`
+or any other adapter by import path, `module:attribute`, naming a factory:
 
 - an instrument's or effect's factory takes `(name, options, context)`;
-- a song format's, framework's, or vocabulary's takes `(options, context)`.
+- a song format's, decoder's, framework's, or vocabulary's takes `(options, context)`.
 
 The record writer, audio files, render store, mixer, measurer, visualizer, and piano-roll drawer
 have one implementation each. They are fixed parts, built from the import paths in `FIXED`.
@@ -44,6 +44,7 @@ from poser.core.ports import (
     UPGRADING_URL,
     AdapterContext,
     AdviceProvider,
+    AudioDecoder,
     AudioFiles,
     ConfigError,
     DeliveryWriter,
@@ -119,6 +120,7 @@ BUILTINS: Mapping[str, Mapping[str, str]] = MappingProxyType(
                 "script": "poser.adapters.song_formats:create_script",
             }
         ),
+        "decoders": MappingProxyType({"wav": "poser.adapters.wav:create_decoder"}),
         "frameworks": MappingProxyType({"tonal": "poser.adapters.tonal:create_tonal"}),
         "vocabularies": MappingProxyType(
             {
@@ -145,6 +147,8 @@ FIXED: Mapping[str, str] = MappingProxyType(
 )
 SONG_FORMATS = "song_formats"
 DEFAULT_SONG_FORMATS = ("yaml", "script")
+DECODERS = "decoders"
+DEFAULT_DECODERS = ("wav",)
 FRAMEWORKS = "frameworks"
 VOCABULARIES = "vocabularies"
 # The list keys a preset fills, each with the singular its messages use.
@@ -355,6 +359,12 @@ def _preset_list(path: Path, key: str, raw: object) -> tuple[tuple[AdapterSpec, 
     return specs, None
 
 
+# The `[adapters]` lists with their own defaults, in config order.
+LIST_DEFAULTS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {SONG_FORMATS: DEFAULT_SONG_FORMATS, DECODERS: DEFAULT_DECODERS}
+)
+
+
 def _adapters(
     path: Path, value: object
 ) -> tuple[dict[str, tuple[AdapterSpec, ...]], dict[str, str | None]]:
@@ -363,21 +373,21 @@ def _adapters(
     if table is None:
         raise ConfigError(f"{path}: adapters: must be a table")
     for key in table:
-        if key != SONG_FORMATS and key not in PRESET_KEYS:
+        if key not in LIST_DEFAULTS and key not in PRESET_KEYS:
             raise ConfigError(f"{path}: adapters.{key}: unknown key")
-    where = f"adapters.{SONG_FORMATS}"
-    raw = table.get(SONG_FORMATS, list(DEFAULT_SONG_FORMATS))
-    if not isinstance(raw, list):
-        raise ConfigError(f"{path}: {where}: must be a list")
-    items = cast("list[object]", raw)
-    # A workspace with no song format can load no song.
-    if not items:
-        raise ConfigError(f"{path}: {where}: must name at least one adapter")
-    adapters = {
-        SONG_FORMATS: tuple(
-            _spec(path, f"{where}[{index}]", SONG_FORMATS, item) for index, item in enumerate(items)
+    adapters: dict[str, tuple[AdapterSpec, ...]] = {}
+    for key, default in LIST_DEFAULTS.items():
+        where = f"adapters.{key}"
+        raw = table.get(key, list(default))
+        if not isinstance(raw, list):
+            raise ConfigError(f"{path}: {where}: must be a list")
+        items = cast("list[object]", raw)
+        # A workspace with no song format can load no song, and with no decoder no clip.
+        if not items:
+            raise ConfigError(f"{path}: {where}: must name at least one adapter")
+        adapters[key] = tuple(
+            _spec(path, f"{where}[{index}]", key, item) for index, item in enumerate(items)
         )
-    }
     presets: dict[str, str | None] = {}
     for key in PRESET_KEYS:
         adapters[key], presets[key] = _preset_list(path, key, table.get(key, DEFAULT_PRESET))
@@ -661,6 +671,32 @@ class Composition:
 
         return self._cached(SONG_FORMATS, build)
 
+    def decoders(self) -> tuple[AudioDecoder, ...]:
+        """Every audio decoder, in config order, each suffix claimed by one."""
+
+        def build() -> tuple[AudioDecoder, ...]:
+            built: list[AudioDecoder] = []
+            claimed: dict[Suffix, str] = {}
+            for index, spec in enumerate(self._config.adapters[DECODERS]):
+                where = f"adapters.{DECODERS}[{index}]"
+                decoder = self._configured(where, DECODERS, spec, AudioDecoder)
+                suffixes = decoder.suffixes
+                if not isinstance(suffixes, Sequence) or isinstance(suffixes, str):
+                    raise self._fail(where, f"suffixes {suffixes!r} is not a tuple of Suffix")
+                for suffix in cast("Sequence[object]", suffixes):
+                    self._suffix(where, "suffixes entry", suffix)
+                    owner = claimed.get(cast("Suffix", suffix))
+                    if owner is not None:
+                        raise self._fail(
+                            f"adapters.{DECODERS}",
+                            f"{suffix!r} is read by both {owner!r} and {spec.use!r}",
+                        )
+                    claimed[cast("Suffix", suffix)] = spec.use
+                built.append(decoder)
+            return tuple(built)
+
+        return self._cached(DECODERS, build)
+
     def _named[T: _Named](
         self, key: str, noun: str, port: type[T], check: Callable[[str, Identifier], None]
     ) -> tuple[T, ...]:
@@ -778,6 +814,7 @@ class Composition:
         ]
         adapters += [(f"effects.{name}", effect) for name, effect in self.effects().items()]
         adapters += [(f"adapters.song_formats[{i}]", f) for i, f in enumerate(self.song_formats())]
+        adapters += [(f"adapters.{DECODERS}[{i}]", d) for i, d in enumerate(self.decoders())]
         adapters += [
             ("record_writer", self.record_writer()),
             ("audio_files", self.audio_files()),

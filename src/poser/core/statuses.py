@@ -25,18 +25,23 @@ class RenderFailureStatus(StrEnum):
     TIMED_OUT = "timed_out"
     # Every render attempt's sound began late after the first note, not all by the same amount.
     LATE_START = "late_start"
+    # A clip's file differs from what planning probed and hashed.
+    CLIP_CHANGED = "clip_changed"
 
 
 class SkipStatus(StrEnum):
     """The core did not ask an instrument to render the node."""
 
+    # A clip's file is missing, unreadable, unclaimed by any decoder, or not 48 kHz with one or
+    # two channels and long enough for the clip.
+    UNUSABLE_CLIP = "unusable_clip"
     # The track has a fractional pitch, and its instrument plays only whole pitches.
     UNSUPPORTED_PITCH = "unsupported_pitch"
     UPSTREAM_FAILED = "upstream_failed"
 
 
 # The render failures only the core decides; an adapter's `RenderFailure` cannot carry them.
-CORE_RENDER_FAILURES = frozenset({RenderFailureStatus.LATE_START})
+CORE_RENDER_FAILURES = frozenset({RenderFailureStatus.LATE_START, RenderFailureStatus.CLIP_CHANGED})
 
 
 type RenderStatus = StemStatus | SoundFailureStatus | RenderFailureStatus | SkipStatus

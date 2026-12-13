@@ -407,6 +407,9 @@ class Extent:
     where: str
     at: Position
     length: Duration | None = None
+    # A clip is audio already in progress: it may start before the render start, where it is
+    # trimmed, but it must end after the render start.
+    clip: bool = False
 
 
 @dataclass(frozen=True)
@@ -576,6 +579,12 @@ def abs_sample(seconds: float) -> int:
     return round(seconds * SAMPLE_RATE)
 
 
+def abs_seconds(sample: int) -> float:
+    """Return the time in seconds from timeline 0 of an index on the absolute grid, the inverse of
+    `abs_sample`: `abs_sample(abs_seconds(n)) == n`."""
+    return sample / SAMPLE_RATE
+
+
 @dataclass(frozen=True)
 class Timeline:
     """A song's tempo, markers, window, and preroll, and every conversion from a position to a
@@ -675,6 +684,12 @@ class Timeline:
         """Return the sample a position falls on, relative to the render start."""
         return abs_sample(self.seconds(position)) - self.render_start
 
+    def samples(self, at: Position, length: Duration) -> int:
+        """Return a duration that starts at a position as a sample count: the difference of the
+        absolute indices of its end and its start, so it never drifts from where the position
+        lands."""
+        return abs_sample(self.seconds(self.end(at, length))) - abs_sample(self.seconds(at))
+
     @property
     def frames(self) -> int:
         """The render span in samples: from the render start to the window's end."""
@@ -739,7 +754,19 @@ def placement_problems(
         if extent.length is None:
             continue
         sample = timeline.sample(extent.at)
-        if sample < 0:
+        if extent.clip:
+            if timeline.sample(timeline.end(extent.at, extent.length)) <= 0:
+                problems.append(
+                    f"{extent.where}: ends at or before the render start, "
+                    f"{timeline.render_start_s:g} seconds; move the clip or declare a longer "
+                    "preroll"
+                )
+            elif sample >= timeline.frames:
+                problems.append(
+                    f"{extent.where}: starts at or after the window's end, "
+                    f"{timeline.window_end_s:g} seconds"
+                )
+        elif sample < 0:
             problems.append(
                 f"{extent.where}: starts before the render start, {timeline.render_start_s:g} "
                 "seconds; move the note or declare a longer preroll"

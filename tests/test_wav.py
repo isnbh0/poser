@@ -3,6 +3,7 @@
 import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
@@ -11,9 +12,9 @@ from helpers import assert_mode
 from pedalboard.io import WriteableAudioFile
 
 from poser.adapters.filesystem import native
-from poser.adapters.wav import WavAudioFiles
+from poser.adapters.wav import WavAudioFiles, WavDecoder, create_decoder
 from poser.core.audio import SAMPLE_RATE
-from poser.core.ports import AudioFileError
+from poser.core.ports import AdapterContext, AudioFileError, AudioInfo, ConfigError
 
 FRAMES = 4800
 
@@ -136,3 +137,44 @@ def test_write_gives_the_file_the_umask_based_mode(tmp_path: Path) -> None:
     finally:
         os.umask(umask)
     assert_mode(tmp_path / "stem.wav", 0o644)
+
+
+def test_the_wav_decoder_probes_and_decodes_stereo_and_mono(tmp_path: Path) -> None:
+    decoder = WavDecoder()
+    stereo = np.stack([np.linspace(-1, 1, FRAMES), np.linspace(1, -1, FRAMES)]).astype(np.float32)
+    mono = constant(0.5, FRAMES // 2, channels=1)
+    stereo_path = write_wav(tmp_path / "stereo.wav", stereo)
+    mono_path = write_wav(tmp_path / "mono.wav", mono, rate=44100)
+
+    assert decoder.suffixes == (".wav",)
+    assert decoder.probe(stereo_path) == AudioInfo(SAMPLE_RATE, 2, FRAMES)
+    assert decoder.probe(mono_path) == AudioInfo(44100, 1, FRAMES // 2)
+    decoded = decoder.decode(stereo_path)
+    assert decoded.sample_rate == SAMPLE_RATE
+    assert decoded.samples.dtype == np.float32
+    assert np.array_equal(decoded.samples, stereo)
+    assert decoder.decode(mono_path).samples.shape == (1, FRAMES // 2)
+
+
+def test_the_wav_decoder_definition_is_json_and_names_the_reader() -> None:
+    definition = WavDecoder().definition
+    assert isinstance(definition, dict)
+    assert definition["decoder"] == "wav"
+    assert isinstance(definition["pedalboard"], str)
+
+
+def test_the_wav_decoder_refuses_unreadable_files(tmp_path: Path) -> None:
+    decoder = WavDecoder()
+    garbage = tmp_path / "garbage.wav"
+    garbage.write_bytes(b"not a wav")
+    for path in (garbage, tmp_path / "missing.wav"):
+        with pytest.raises(AudioFileError):
+            decoder.probe(path)
+        with pytest.raises(AudioFileError):
+            decoder.decode(path)
+
+
+def test_the_wav_decoder_factory_takes_no_options() -> None:
+    assert isinstance(create_decoder({}, cast("AdapterContext", None)), WavDecoder)
+    with pytest.raises(ConfigError):
+        create_decoder({"x": 1}, cast("AdapterContext", None))

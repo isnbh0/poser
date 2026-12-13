@@ -65,7 +65,7 @@ def check_status(status: SoundFailureStatus | RenderFailureStatus) -> CheckFailu
             return CheckFailureStatus.TIMED_OUT
         # Only the core sets this, and a check gets its statuses from adapters, so it cannot reach
         # here; a render it could not complete would be a crash of the check.
-        case RenderFailureStatus.LATE_START:
+        case RenderFailureStatus.LATE_START | RenderFailureStatus.CLIP_CHANGED:
             return CheckFailureStatus.CRASHED
         case _:
             assert_never(status)

@@ -2,6 +2,7 @@
 
 import dataclasses
 from collections.abc import Mapping
+from pathlib import Path
 
 import pytest
 from fakes import FakeEffect, FakeInstrument, FakeSound
@@ -172,7 +173,7 @@ def effects() -> Mapping[Identifier, Effect]:
 
 def plan_of(graph: Graph, pitches: PitchSupport = PitchSupport.SEMITONES) -> Plan:
     found = instruments(pitches)
-    return plan(graph, resolve_all(graph, found, effects()))
+    return plan(graph, resolve_all(graph, found, effects(), decoders=(), song_dir=Path()))
 
 
 def unit_of(graph: Graph, name: str, pitches: PitchSupport = PitchSupport.SEMITONES) -> Unit:
@@ -259,7 +260,7 @@ def test_an_unresolvable_sound_fails_its_unit_and_everything_downstream_names_it
 
 def test_resolution_failures_from_resolve_all_are_kept() -> None:
     graph = chain(sound="fake:gone")
-    resolved = resolve_all(graph, instruments(), effects())
+    resolved = resolve_all(graph, instruments(), effects(), decoders=(), song_dir=Path())
     assert list(resolved) == [node.name for node in graph.nodes]
     assert isinstance(resolved["lead"], SoundFailure)
 

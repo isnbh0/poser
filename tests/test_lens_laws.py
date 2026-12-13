@@ -13,6 +13,7 @@ from functools import cache
 
 import pytest
 from generated_songs import random_song
+from helpers import tracks_of
 
 from poser.adapters.tonal import TonalKey, read_keys
 from poser.core.music import scale, transpose, transpose_degrees
@@ -52,7 +53,7 @@ def shifted(outcome: Outcome[TonalKey], k: int) -> Shifted:
 def transposed(song: Song, k: float) -> Song:
     return replace(
         song,
-        tracks=tuple(replace(track, notes=transpose(track.notes, k)) for track in song.tracks),
+        tracks=tuple(replace(track, notes=transpose(track.notes, k)) for track in tracks_of(song)),
     )
 
 
@@ -95,7 +96,7 @@ def test_the_law_is_not_vacuous() -> None:
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_transpose_round_trips(seed: int) -> None:
-    for track in random_song(seed).tracks:
+    for track in tracks_of(random_song(seed)):
         for interval in ROUND_TRIP_INTERVALS:
             assert transpose(transpose(track.notes, interval), -interval) == track.notes
 
@@ -105,7 +106,7 @@ def generated_notes() -> tuple[Note, ...]:
     """One generated note per distinct pitch: `transpose_degrees` reads only a note's pitch."""
     by_pitch: dict[float, Note] = {}
     for seed in SEEDS:
-        for track in random_song(seed).tracks:
+        for track in tracks_of(random_song(seed)):
             for note in track.notes:
                 by_pitch.setdefault(note.pitch, note)
     return tuple(by_pitch.values())

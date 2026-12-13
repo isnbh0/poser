@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         formats = composition.song_formats()
         instruments = composition.instruments()
         effects = composition.effects()
+        decoders = composition.decoders()
         audio_files = composition.audio_files()
         renders = composition.render_store()
     except (WorkspaceError, ConfigError) as error:
@@ -114,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
             song,
             instruments,
             audio_files,
+            decoders=decoders,
+            song_dir=args.song.parent,
             effects=effects,
             scratch=composition.context.scratch,
             concurrency=composition.context.concurrency,

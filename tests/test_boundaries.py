@@ -26,6 +26,7 @@ USE_CASES = (
     "poser.core.capturing",
     "poser.core.analysis",
     "poser.core.delivery",
+    "poser.core.bouncing",
     "poser.core.interpreting",
 )
 DYNAMIC_IMPORT_LOADERS = {"poser.adapters.loading", "poser.adapters.isolation"}

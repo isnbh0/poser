@@ -9,7 +9,7 @@ import pytest
 import yaml
 from beats import start_of
 from contracts import check_record_writer_contract, check_song_format_contract
-from helpers import SURGE_DIR, assert_mode
+from helpers import SURGE_DIR, assert_mode, tracks_of
 from test_song import (
     automation_track_song,
     gain_song,
@@ -55,8 +55,8 @@ def test_demo_song_loads_with_two_bare_instrument_tracks_and_eight_notes() -> No
     song = loaded(SURGE_DIR / "demo.yaml")
 
     assert len(song.tracks) == 2
-    assert all(track.sound == "surge" for track in song.tracks)
-    assert sum(len(track.notes) for track in song.tracks) >= 8
+    assert all(track.sound == "surge" for track in tracks_of(song))
+    assert sum(len(track.notes) for track in tracks_of(song)) >= 8
 
 
 def test_missing_file_is_a_song_error(tmp_path: Path) -> None:
@@ -78,7 +78,7 @@ def test_written_song_loads_back_equal(tmp_path: Path) -> None:
     write_yaml_song(song, path)
 
     assert loaded(path) == song
-    assert any(start_of(note) == 2 / 3 for note in loaded(path).tracks[0].notes)
+    assert any(start_of(note) == 2 / 3 for note in tracks_of(loaded(path))[0].notes)
     assert [p.name for p in tmp_path.iterdir()] == ["song.yaml"]
 
 
@@ -703,7 +703,7 @@ def test_yaml_merge_keys_still_load(tmp_path: Path) -> None:
     )
     song = loaded(path)
     assert isinstance(song, Song)
-    assert [(start_of(n), n.pitch, n.velocity) for n in song.tracks[0].notes] == [
+    assert [(start_of(n), n.pitch, n.velocity) for n in tracks_of(song)[0].notes] == [
         (0, 60, 90),
         (1, 60, 90),
     ]

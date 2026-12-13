@@ -29,6 +29,7 @@ from helpers import (
     render_without_restoring_state,
     require_instrument,
     strongest_hz,
+    tracks_of,
 )
 
 from poser.adapters.filestore import FileRenderStore
@@ -176,7 +177,7 @@ def test_surge_restored_preset_keeps_its_first_note(tmp_path: Path, delay_sample
     if instrument is None:
         pytest.skip("the root poser.toml has no Pedalboard Surge instrument named 'surge'")
     song = showcase()
-    bass = next(track for track in song.tracks if track.name == "bass")
+    bass = next(track for track in tracks_of(song) if track.name == "bass")
     full = perform(song.graph(), bass)
     prefix = Performance(
         4 * SAMPLE_RATE, tuple(event for event in full.events if event.sample < 4 * SAMPLE_RATE)
@@ -560,7 +561,7 @@ def test_a_captured_state_reaches_the_render(tmp_path: Path) -> None:
     )
 
     song = Song(bpm=60, tracks=(Track("lead", "surge", (Note(0, 60, 1.5, 100),)),))
-    performance = perform(song.graph(), song.tracks[0])
+    performance = perform(song.graph(), tracks_of(song)[0])
     default = render(surge, SoundRef(config.name), performance, tmp_path / "default.npy")
     low = render(surge, SoundRef(config.name, "saved/low"), performance, tmp_path / "saved.npy")
     preset_ref = SoundRef(config.name, "test/Test/low")
@@ -831,6 +832,8 @@ def test_four_tracks_render_concurrently_byte_identically_and_faster(
             force=False,
             concurrency=concurrency,
             workers_factory=workers_factory,
+            decoders=(),
+            song_dir=Path(),
         )
         # The wall time is the phase-1 summary line's own field, not a second stopwatch.
         found = SUMMARY_WALL.search(capsys.readouterr().out)

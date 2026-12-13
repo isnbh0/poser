@@ -9,7 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 
 import pytest
-from helpers import set_instrument_guide
+from helpers import set_instrument_guide, tracks_of
 from hosts import isolated_host
 from links import LINK_KINDS, make_dangling_link
 
@@ -72,7 +72,7 @@ def test_success_writes_current_guide_and_loadable_demo(
     song = load_song(target / "songs/demo.yaml", SONG_FORMATS).source
     assert isinstance(song, Song)
     assert song.tracks
-    assert {str(track.sound) for track in song.tracks} == {"surge"}
+    assert {str(track.sound) for track in tracks_of(song)} == {"surge"}
     composition = load(target / "poser.toml", target / "sounds", target / "renders")
     instructions = (target / "AGENTS.md").read_text(encoding="utf-8")
     assert instructions == files("poser").joinpath("scaffold", "agents.md").read_text(

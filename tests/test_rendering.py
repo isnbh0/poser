@@ -23,6 +23,7 @@ from fakes import (
     NpyAudioFiles,
     TempScratch,
 )
+from helpers import tracks_of
 from lanes import Change, lanes
 
 from poser.core import cache, planning, rendering
@@ -79,8 +80,8 @@ from poser.core.rendering import (
     NodeResult,
     NotRendered,
     Rendered,
-    _render,
     ignore_progress,
+    render_in_session,
     render_song,
 )
 from poser.core.report import CompleteReport, NodeRecord, Report
@@ -177,12 +178,16 @@ class Setup:
             notify=self.progress.append,
             workers=workers,
             workers_factory=workers_factory,
+            decoders=(),
+            song_dir=Path(),
         )
 
     def plan(self, song: Song | Graph) -> Plan:
         """The plan a render of the song on these fakes builds."""
         graph = LoadedSong(song).graph
-        return plan(graph, resolve_all(graph, self.instruments, self.effects))
+        return plan(
+            graph, resolve_all(graph, self.instruments, self.effects, decoders=(), song_dir=Path())
+        )
 
     def key(self, song: Song | Graph, name: str) -> str:
         """The key of the named node's unit in the song's plan."""
@@ -235,6 +240,8 @@ class Setup:
             FakeRecordWriter(),
             tools,
             effects=self.effects,
+            decoders=(),
+            song_dir=Path(),
         )
 
 
@@ -322,7 +329,9 @@ def test_render_publishes_stems_and_reports_their_peaks(tmp_path: Path) -> None:
     assert setup.store.find(setup.key(song, LEAD)) is not None
     assert setup.meta(LEAD).status is StemStatus.RENDERED
     assert setup.meta(LEAD).peak_dbfs == pytest.approx(ok(lead).peak_dbfs)
-    audio = setup.audio_files.read(setup.stem(BASS), perform(song.graph(), song.tracks[1]).samples)
+    audio = setup.audio_files.read(
+        setup.stem(BASS), perform(song.graph(), tracks_of(song)[1]).samples
+    )
     assert np.allclose(audio.samples, 0.2)
 
 
@@ -754,9 +763,9 @@ def test_requests_carry_the_performance_to_a_path_that_is_gone_afterwards(tmp_pa
     # Every unit renders, whatever order the concurrent units start in.
     assert sorted(request.sound.ref.name or "" for request in requests) == ["", "dead", "pad"]
     performances = {request.sound.ref.name: request.performance for request in requests}
-    assert performances["pad"] == perform(song.graph(), song.tracks[1])
-    assert performances["dead"] == perform(song.graph(), song.tracks[2])
-    assert performances[None] == perform(song.graph(), song.tracks[0])
+    assert performances["pad"] == perform(song.graph(), tracks_of(song)[1])
+    assert performances["dead"] == perform(song.graph(), tracks_of(song)[2])
+    assert performances[None] == perform(song.graph(), tracks_of(song)[0])
     assert len({request.audio_path for request in requests}) == 3
     assert not [request.audio_path for request in requests if request.audio_path.exists()]
     assert not [
@@ -894,7 +903,7 @@ def test_a_failed_analysis_after_a_store_changing_render_relinks_latest(tmp_path
     loaded = LoadedSong(edited_song())
 
     with song_session(setup.renders, SONG_ID) as store:
-        results, _ = _render(
+        results, _, _ = render_in_session(
             loaded,
             store,
             setup.instruments,
@@ -903,6 +912,8 @@ def test_a_failed_analysis_after_a_store_changing_render_relinks_latest(tmp_path
             scratch=TempScratch(),
             force=False,
             notify=ignore_progress,
+            decoders=(),
+            song_dir=Path(),
         )
         assert all(isinstance(result, Rendered) for result in results)
         assert store.latest_key() is None  # The store-changing render cleared it.
@@ -919,6 +930,8 @@ def test_a_failed_analysis_after_a_store_changing_render_relinks_latest(tmp_path
                 setup.audio_files,
                 FakeRecordWriter(),
                 failing,
+                decoders=(),
+                song_dir=Path(),
             )
 
     assert setup.store.latest_key() == key
@@ -1038,6 +1051,8 @@ def test_render_order_is_topological_and_report_order_is_song_order(tmp_path: Pa
         audio_files,
         scratch=TempScratch(),
         force=False,
+        decoders=(),
+        song_dir=Path(),
     )
     report = analyze_song(
         LoadedSong(song),
@@ -1048,6 +1063,8 @@ def test_render_order_is_topological_and_report_order_is_song_order(tmp_path: Pa
         audio_files,
         FakeRecordWriter(),
         tools,
+        decoders=(),
+        song_dir=Path(),
     )
 
     graph = song.graph()
@@ -1056,7 +1073,9 @@ def test_render_order_is_topological_and_report_order_is_song_order(tmp_path: Pa
     assert [node.name for node in report.nodes] == [node.name for node in graph.nodes]
     assert [node.name for node in report.nodes] == ["lead", "bass"]
     graph = LoadedSong(song).graph
-    unit, index = plan(graph, resolve_all(graph, instruments, {})).place(BASS)
+    unit, index = plan(
+        graph, resolve_all(graph, instruments, {}, decoders=(), song_dir=Path())
+    ).place(BASS)
     assert not isinstance(unit, Unplanned)
     stored = store.find(unit.key)
     assert stored is not None
@@ -1085,7 +1104,7 @@ def chain_setup(tmp_path: Path, **effect: object) -> Setup:
 
 
 def lead_frames(song: Song) -> int:
-    return perform(song.graph(), song.tracks[0]).samples
+    return perform(song.graph(), tracks_of(song)[0]).samples
 
 
 def by_node(report: Report) -> dict[NodeName, NodeRecord]:
@@ -1785,7 +1804,7 @@ def test_a_fractional_pitch_on_a_continuous_instrument_renders(tmp_path: Path) -
 
     assert results[LEAD].status is StemStatus.RENDERED
     (request,) = setup.instrument.renders
-    assert request.performance == perform(song.graph(), song.tracks[0])
+    assert request.performance == perform(song.graph(), tracks_of(song)[0])
     pitches = [event.pitch for event in request.performance.events if isinstance(event, NoteOn)]
     assert pitches == [60, 60.5]
 
@@ -1798,7 +1817,7 @@ def test_a_whole_pitch_song_on_a_semitone_instrument_renders_as_before(tmp_path:
 
     assert same(statuses(list(results.values())), [StemStatus.RENDERED] * 2)
     seen = [request.performance for request in setup.instrument.renders]
-    expected = [perform(song.graph(), track) for track in song.tracks]
+    expected = [perform(song.graph(), track) for track in tracks_of(song)]
     # Both performances reach the instrument, whatever order the concurrent units start in.
     assert sorted(seen, key=repr) == sorted(expected, key=repr)
 

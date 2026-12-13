@@ -52,6 +52,7 @@ def _run(args: argparse.Namespace) -> DeliveryResult:
         formats = composition.song_formats()
         instruments = composition.instruments()
         effects = composition.effects()
+        decoders = composition.decoders()
         audio_files = composition.audio_files()
         record_writer = composition.record_writer()
         tools = composition.analysis_tools()
@@ -71,6 +72,7 @@ def _run(args: argparse.Namespace) -> DeliveryResult:
         record_writer,
         tools,
         writer,
+        decoders=decoders,
         poser_version=version("poser"),
         scratch=context.scratch,
         force=args.force,

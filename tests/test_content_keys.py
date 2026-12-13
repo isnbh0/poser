@@ -94,6 +94,8 @@ class Harness:
             self.audio_files,
             scratch=TempScratch(),
             force=False,
+            decoders=(),
+            song_dir=Path(),
         )
         assert all(isinstance(result, Rendered) for result in results)
 
@@ -113,6 +115,8 @@ class Harness:
             self.audio_files,
             writer or FakeRecordWriter(),
             self.tools,
+            decoders=(),
+            song_dir=Path(),
         )
         assert isinstance(report, CompleteReport), report
         return report

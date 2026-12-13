@@ -54,20 +54,25 @@ def build() -> Song:
 | `bpm` | song | number | above 0 |
 | `tracks` | song | list of tracks | names unique |
 | `name` | track | text | letters, digits, `_`, `-`; not a name Windows reserves, such as `con` or `aux` |
-| `sound` | track | text | a name from `uv run list-sounds` |
+| `sound` | instrument track | text | a name from `uv run list-sounds` |
 | `effects` | track, optional | list of recipe names | names from `poser.toml` `[effects]` |
-| `notes` | track | list of notes | |
-| `gain` | track, optional | decibels | -60 to 12 |
+| `notes` | instrument track | list of notes | |
+| `clips` | audio track | list of clips | at least one; a track has `clips`, or `sound` and `notes`, never both |
+| `gain` | track; clip, optional | decibels | -60 to 12 |
 | `automation` | track, optional | target names to lists of points | a target is `cc:<n>`, n from 0 to 119, on an instrument track |
 | `pitched` | track, optional | true or false | false for drums and other key-mapped sounds |
 | `markers` | song, optional | marker names to positions | names are lowercase letters, digits, `_`, `-`, starting with a letter; a value is an absolute position, not another marker |
 | `window` | song, optional | mapping with `start` and `end` | `end` after `start` |
 | `preroll` | song, optional | beats or duration | 0 or more |
-| `at` | note; point | position | |
+| `file` | clip | text | a path relative to the song file, inside the song's directory |
+| `offset` | clip, optional | beats or duration | 0 or more |
+| `fade_in` | clip, optional | beats or duration | 0 or more; with `fade_out`, at most the clip's `length` |
+| `fade_out` | clip, optional | beats or duration | 0 or more; with `fade_in`, at most the clip's `length` |
+| `at` | note; point; clip | position | |
 | `beat` | meter span | number | 0 or later |
 | `start` | region; window | position | |
 | `pitch` | note | number | 0 to 127 |
-| `length` | note | beats or duration | above 0 |
+| `length` | note; clip | beats or duration | above 0 |
 | `velocity` | note | integer | 1 to 127 |
 | `value` | point | integer | 0 to 127 for a `cc:<n>` target |
 | `shape` | point, optional | `step` or `linear` | |
@@ -146,6 +151,57 @@ A `sound` is `<instrument>` (its default) or `<instrument>:<name>`, as `uv run l
 See "Instruments here" for this workspace. `uv run list-sounds --json` returns machine-readable
 listings. Repeat `--instrument <name>` for exact configured instrument names; `--match
 <substring>` filters IDs and descriptions case-insensitively.
+
+## Audio tracks
+
+A track with `clips` instead of `sound` and `notes` plays audio files. It feeds `effects`, sends,
+and the mix as an instrument track does. A clip plays `length` of its `file` from `offset`,
+starting at `at`, in YAML:
+
+```yaml
+bpm: 120
+window: {start: 0, end: 8}
+preroll: 0
+tracks:
+  - name: room
+    clips:
+      - {file: takes/room.wav, at: 0, length: 2s, offset: 250ms, fade_in: 10ms, gain: -3}
+```
+
+In Python, write `AudioTrack("room", [Clip("takes/room.wav", at=0, length="2s")])`, or an
+`AudioNode` in a `Graph`. A `file` is relative to the song file and stays inside its directory; no
+absolute path or `..`. `length` is required, because a song loads before its files are read.
+Clips on one track may overlap, and overlapping clips sum. Fades are linear in amplitude and `gain`
+applies to the whole clip, fades included.
+
+Files are read at 48000 Hz, mono or stereo; mono plays on both channels unchanged. A clip that
+starts before the render start is trimmed there, and one past the window's end is cut; a clip that
+ends at or before the render start, or starts at or after the window's end, is rejected. Clips
+count as events for the default window and render start. A clip's file is hashed when the song is
+planned, so changing one byte re-renders its track and moving the song directory does not. A file
+that is missing, is not WAV, is not 48 kHz mono or stereo, or is shorter than the clip needs skips
+the node as `unusable_clip`; one that changes between planning and rendering fails it as
+`clip_changed`. `adapters.decoders` in `poser.toml` lists the formats clips can use; the default is
+`wav`.
+
+`uv run bounce-node <song> <node> --output <file.wav>` renders the song, reusing stored units, and
+writes one node's audio as a 32-bit float WAV with the sidecar `<file>.json`. The sidecar holds
+`node`, the node's `unit_key`, `song_file_sha256` (the song file's bytes, not the report's
+`song_sha256`), `span`, the span's first sample `start_sample` and time `start_s` on the timeline,
+its duration `length_s`, `sample_rate`, `frames`, and the WAV's `wav_sha256`. The span is the
+window; `--span render` bounces the whole render span.
+
+A clip's `file` is relative to the song file with no `..`, so write the take inside the directory of
+the song that places it, then place it with the sidecar's times. For example,
+`uv run bounce-node songs/gust.yaml room --output songs/takes/room.wav` gives a take that
+`songs/gust.yaml` places with `file: takes/room.wav`, `at: "<start_s>s"`, and
+`length: "<length_s>s"`. A clip with the same window plays the bounced audio back sample for
+sample. `bounce-node` refuses an existing output or sidecar, one inside the render store, or one
+that is the song or a clip file; remove an old take first. Exit codes: 0 written; 1 the node did
+not render, the message says why; 2 a refused output, unknown node, or bad song or `poser.toml`; 3
+another run holds the song's lock. `export-song` bundles clip files with the song's inputs, lists
+them under `clips` in the manifest, and fails as changed inputs when one changes before
+publishing.
 
 ## Rendering
 
@@ -257,9 +313,9 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | `record_key` | Digest addressing the record: the record schema version, the analysis definition, the mix key, and the song snapshot the record holds — its text digest and the song file's name — so a comment-only edit or a rename is a new record, and unchanged inputs reuse it |
 | `mix_key` | Digest of the mix's bytes: the leaf stems' unit keys in mix order, each leaf's `gain`, and the window's offset and length; a complete report's only, since an incomplete analysis keeps no mix |
 | `song_sha256` | Digest of the loaded song as the record writer serializes it; it differs from a hash of the source file |
-| `node_key` | Digest of the node's render input: for a track, its sound and the samples and events it plays; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
+| `node_key` | Digest of the node's render input: for an instrument track, its sound and the samples and events it plays; for an audio track, each clip's decoder, file hash, and placement resolved to samples; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
 | `sound_key` | Digest of the sound or recipe itself; it changes when a preset, saved sound file, or effect parameters change. Null for a delay or a sound that does not resolve |
-| `kind` | `instrument_track`, `effect`, or `delay` |
+| `kind` | `instrument_track`, `audio_track`, `effect`, or `delay` |
 | `gain` | The node's terminal mix fader, in decibels |
 | `peak_dbfs` | Highest sample level, in dB relative to full scale |
 | `integrated_lufs` | Loudness over the whole song; null when the audio is too short to measure |
@@ -278,7 +334,9 @@ The bands are `sub` 20–60 Hz, `bass` 60–250 Hz, `low_mid` 250–500 Hz, `mid
 
 Track statuses from `render-song`: `rendered`, `silent`, `unknown_sound`, `load_failed`, `crashed`,
 `timed_out`, `late_start`, `unsupported_pitch`, which means the track has a fractional pitch and its
-instrument plays only whole pitches, and `upstream_failed`, which means the node was
+instrument plays only whole pitches, `unusable_clip`, which means a clip's file is missing, is not
+48 kHz mono or stereo, or is shorter than the clip needs, `clip_changed`, which means a clip's file
+changed after the plan read it, and `upstream_failed`, which means the node was
 skipped because an upstream node did not render. A track whose sound begins more than 0.1 s after
 its first note is rendered again, up to three times in all, and `render-song` and `export-song`
 print a line for each retry. A track that starts at the same moment in all three renders is kept, as
@@ -308,8 +366,9 @@ To deliver a song, run `uv run export-song <song> --destination <new-directory>`
 renders, analyzes, and publishes matching source, audio, report, images, and a hash manifest only
 on success. Choose a destination that does not exist yet, neither lies inside nor contains the
 render store (`renders/` by default), and contains neither `POSER.md` nor the song's inputs
-(the song, its includes, `poser.toml`, and `uv.lock`). Repeat `--include <source-relative-file>`
-for declared local source dependencies; `uv run export-song --help` lists the other options.
+(the song, its includes, its clip files, `poser.toml`, and `uv.lock`). Repeat
+`--include <source-relative-file>` for declared local source dependencies;
+`uv run export-song --help` lists the other options.
 Exit code 0 means published; 3 means another run holds the song's lock, so wait and rerun; any
 other code means nothing was published, and the message says why. The manifest records
 `listening: "not_auditioned"`; report any actual audition separately. See the
@@ -319,11 +378,11 @@ for manifest details, portability, and reproducibility limits.
 ## Routing
 
 With the script format enabled, `build()` may return a `Graph` of named nodes joined by `Wire`s.
-An `InstrumentNode` plays a sound and is a source, taking no incoming wires. An `EffectNode` names a
-recipe from `poser.toml`. A `DelayNode` delays its summed inputs by `delay_samples`, with no dry
-signal. A node may feed many nodes. A wire carries `audio`, scaled by its `gain`, or `control`.
-A node accepts at most one control wire, and only if its recipe documents a control input (a
-sidechain duck, for example).
+Two node kinds are sources and take no incoming wires: an `InstrumentNode` plays a sound, and an
+`AudioNode` plays clips (see Audio tracks). An `EffectNode` names a recipe from `poser.toml`. A
+`DelayNode` delays its summed inputs by `delay_samples`, with no dry signal. A node may feed many
+nodes. A wire carries `audio`, scaled by its `gain`, or `control`. A node accepts at most one
+control wire, and only if its recipe documents a control input (a sidechain duck, for example).
 
 The mix sums only leaf nodes (nodes without outgoing wires), applying each leaf's `gain`.
 A node's `gain` is a terminal mix fader: it does not scale outgoing audio. A bus feeding
@@ -442,6 +501,7 @@ pins them.
 ## Commands
 
 - `uv run render-song` and `uv run analyze-song`: render and analyze a song, as above.
+- `uv run bounce-node`: write a node's audio as a WAV and a sidecar, as above.
 - `uv run prune-records`: keep a song's newest keyed records and delete the rest, as above.
 - `uv run piano-roll`: create an authored-note PNG with required `--output`, as above.
 - `uv run read-song`: show a song's regions and read its score through the configured frameworks,

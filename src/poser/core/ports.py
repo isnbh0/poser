@@ -42,6 +42,8 @@ from poser.core.statuses import (
 from poser.core.watching import Watch
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from poser.core.audio import Audio
     from poser.core.performance import Performance, PitchSupport
     from poser.core.report import Levels
@@ -177,6 +179,74 @@ class AudioFiles(Protocol):
         writers never share a temporary file. Raises OSError on failure, after removing the
         temporary file when the platform allows.
         """
+        ...
+
+
+@dataclass(frozen=True)
+class AudioInfo:
+    """What an audio file's header says: its rate, channel count, and exact frame count."""
+
+    sample_rate: int
+    channels: int
+    frames: int
+
+    def __post_init__(self) -> None:
+        for field_name, low in (("sample_rate", 1), ("channels", 1), ("frames", 0)):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < low:
+                raise ValueError(
+                    f"AudioInfo.{field_name} must be an integer of at least {low}, got {value!r}"
+                )
+
+
+@dataclass(frozen=True)
+class DecodedAudio:
+    """An audio file's samples at its own rate: float32 of shape `(channels, frames)` with at
+    least one channel and only finite values."""
+
+    samples: "np.ndarray"
+    sample_rate: int
+
+    def __post_init__(self) -> None:
+        import numpy as np  # Here, so importing the ports loads no numpy.
+
+        samples = self.samples
+        if not (
+            isinstance(samples, np.ndarray)
+            and samples.dtype == np.float32
+            and samples.ndim == 2
+            and samples.shape[0] >= 1
+        ):
+            raise ValueError("DecodedAudio.samples must be a float32 array of (channels, frames)")
+        if not np.isfinite(samples).all():
+            raise ValueError("DecodedAudio.samples must hold only finite values")
+        rate = self.sample_rate
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate < 1:
+            raise ValueError(f"DecodedAudio.sample_rate must be a positive integer, got {rate!r}")
+
+
+@runtime_checkable
+class AudioDecoder(Protocol):
+    """Reads one kind of audio file from outside poser, at the file's own rate and channels."""
+
+    @property
+    def suffixes(self) -> tuple[Suffix, ...]:
+        """The file suffixes this decoder reads, such as `(".wav",)`."""
+        ...
+
+    @property
+    def definition(self) -> JsonValue:
+        """The decoder's name and the versions of the libraries whose arithmetic a clip's audio
+        depends on, which every key of a clip digests."""
+        ...
+
+    def probe(self, path: Path) -> AudioInfo:
+        """Read the file's rate, channel count, and exact frame count, without decoding the
+        samples when the format allows. Raises AudioFileError with a reason."""
+        ...
+
+    def decode(self, path: Path) -> DecodedAudio:
+        """Read the file's samples. Raises AudioFileError with a reason."""
         ...
 
 
@@ -1025,6 +1095,11 @@ class FileWriter(Protocol):
         receives its path and the error. Without `leftover`, that failure is raised after the
         file is published, or added as a note to the exception of a failed write.
         """
+        ...
+
+    def remove(self, path: Path) -> None:
+        """Delete the file at `path`, even one marked read-only. Raises FileNotFoundError when
+        nothing is there, and PermissionError when the platform keeps refusing."""
         ...
 
 

@@ -614,6 +614,8 @@ CHECK_STATUS_TABLE = [
     (RenderFailureStatus.TIMED_OUT, CheckFailureStatus.TIMED_OUT),
     # A check has no retry, so this cannot occur there; it maps to a crash.
     (RenderFailureStatus.LATE_START, CheckFailureStatus.CRASHED),
+    # Only an audio track's clips change under a render, and a check renders none.
+    (RenderFailureStatus.CLIP_CHANGED, CheckFailureStatus.CRASHED),
 ]
 
 

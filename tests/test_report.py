@@ -263,6 +263,7 @@ def test_every_node_status_is_listed() -> None:
         "unreadable_stem",
         "unknown_sound",
         "load_failed",
+        "unusable_clip",
         "unsupported_pitch",
         "upstream_failed",
     )

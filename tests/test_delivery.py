@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import override
 
+import numpy as np
 import pytest
 import yaml
 from fakes import (
@@ -25,6 +26,7 @@ from fakes import (
     TempScratch,
 )
 from links import LINK_KINDS, make_dangling_link, make_link
+from pedalboard.io import WriteableAudioFile
 from workspaces import CommandWorkspace, make_workspace, write_script_song, write_song
 
 from poser.adapters import delivery as delivery_adapter
@@ -32,10 +34,11 @@ from poser.adapters.delivery import FileDeliveryWriter
 from poser.adapters.filestore import FileRenderStore, FileSongStore
 from poser.adapters.filesystem import native
 from poser.adapters.song_formats import ScriptSongFormat, YamlSongFormat
+from poser.adapters.wav import WavDecoder
 from poser.cli import export
 from poser.compose import Composition, WorkspaceConfig
 from poser.core.analysis import AnalysisTools
-from poser.core.audio import Audio
+from poser.core.audio import SAMPLE_RATE, Audio
 from poser.core.delivery import (
     AnalysisFailed,
     DeliveryIOFailed,
@@ -45,6 +48,7 @@ from poser.core.delivery import (
     ExecutionFailed,
     InputsChanged,
     InputSnapshot,
+    InvalidInput,
     PublishedDelivery,
     RenderFailed,
     SongBusy,
@@ -56,6 +60,7 @@ from poser.core.delivery import (
 from poser.core.names import Identifier, SongId, Suffix
 from poser.core.ports import (
     AdapterContext,
+    AudioDecoder,
     AudioFileError,
     DeliveryWriter,
     RecordDraft,
@@ -92,6 +97,27 @@ class Harness:
         self.includes: tuple[Path, ...] = ()
         self.writer: DeliveryWriter = FileDeliveryWriter(native())
         self.audio_files = NpyAudioFiles()
+        self.decoders: tuple[AudioDecoder, ...] = ()
+
+    def use_clip(self, name: str = "a.wav") -> Path:
+        """Replace the song with one that has an audio track playing `name`, a WAV beside it, and
+        return that file."""
+        self.song = self.root / "songs" / "clipped.yaml"
+        self.identifier = SongId("songs/clipped.yaml")
+        data = {
+            "bpm": 120,
+            "tracks": [{"name": "loops", "clips": [{"file": name, "at": 0, "length": "100ms"}]}],
+        }
+        self.song.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+        self.decoders = (WavDecoder(),)
+        return self.write_clip(self.root / "songs" / name)
+
+    def write_clip(self, path: Path, level: float = 0.25) -> Path:
+        with WriteableAudioFile(  # ty: ignore[no-matching-overload]
+            str(path), samplerate=SAMPLE_RATE, num_channels=2, bit_depth=32
+        ) as output:
+            output.write(np.full((2, SAMPLE_RATE), level, dtype=np.float32))
+        return path
 
     def run(self, mutation: Callable[[], None] | None = None) -> DeliveryResult:
         inputs = capture_inputs(
@@ -118,6 +144,7 @@ class Harness:
             poser_version="test",
             scratch=TempScratch(),
             force=True,
+            decoders=self.decoders,
         )
 
 
@@ -186,6 +213,102 @@ def test_bundle_hashes_portability_and_later_runs(harness: Harness) -> None:
     assert {
         p.relative_to(moved): p.read_bytes() for p in moved.rglob("*") if p.is_file()
     } == original
+
+
+def test_a_clip_file_is_bundled_and_listed(harness: Harness) -> None:
+    clip = harness.use_clip()
+    result = harness.run()
+    assert isinstance(result, PublishedDelivery)
+    data = json.loads(manifest(harness.destination))
+    assert data["clips"] == ["songs/a.wav"]
+    assert data["includes"] == []
+    bundled = harness.destination / "source" / "songs" / "a.wav"
+    assert bundled.read_bytes() == clip.read_bytes()
+    assert data["sources"]["source/songs/a.wav"] == sha256(clip.read_bytes())
+
+
+def test_a_clip_file_rewritten_before_publishing_fails_the_export(harness: Harness) -> None:
+    clip = harness.use_clip()
+    harness.writer = HookWriter(lambda: harness.write_clip(clip, level=0.5))
+    result = harness.run()
+    assert isinstance(result, InputsChanged)
+    assert result.outcome == "changed_inputs"
+    assert not harness.destination.exists()
+
+
+def test_a_clip_file_outside_the_source_root_is_invalid_input(
+    harness: Harness, tmp_path: Path
+) -> None:
+    harness.use_clip("a.wav")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    harness.write_clip(outside / "b.wav")
+    (harness.root / "songs" / "takes").symlink_to(outside, target_is_directory=True)
+    harness.song.write_text(
+        yaml.safe_dump(
+            {
+                "bpm": 120,
+                "tracks": [
+                    {
+                        "name": "loops",
+                        "clips": [{"file": "takes/b.wav", "at": 0, "length": "100ms"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = harness.run()
+    assert isinstance(result, InvalidInput)
+    assert result.outcome == "invalid_input"
+    assert "escapes source root" in result.detail
+
+
+def clip_song(harness: Harness, file: str) -> None:
+    harness.song.write_text(
+        yaml.safe_dump(
+            {
+                "bpm": 120,
+                "tracks": [
+                    {"name": "loops", "clips": [{"file": file, "at": 0, "length": "100ms"}]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def test_a_clip_that_links_into_another_folder_of_the_root_keeps_its_declared_name(
+    harness: Harness,
+) -> None:
+    harness.use_clip("a.wav")
+    audio = harness.root / "audio"
+    audio.mkdir()
+    target = harness.write_clip(audio / "b.wav")
+    (harness.root / "songs" / "takes").symlink_to(audio, target_is_directory=True)
+    clip_song(harness, "takes/b.wav")
+
+    result = harness.run()
+
+    assert isinstance(result, PublishedDelivery)
+    data = json.loads(manifest(harness.destination))
+    assert data["clips"] == ["songs/takes/b.wav"]
+    bundled = harness.destination / "source" / "songs" / "takes" / "b.wav"
+    assert bundled.read_bytes() == target.read_bytes()
+    assert not (harness.destination / "source" / "audio").exists()
+
+
+def test_a_directory_at_a_clip_path_is_invalid_input(harness: Harness) -> None:
+    harness.use_clip("a.wav")
+    (harness.root / "songs" / "folder.wav").mkdir()
+    clip_song(harness, "folder.wav")
+
+    result = harness.run()
+
+    assert isinstance(result, InvalidInput)
+    assert "folder.wav" in result.detail
 
 
 def test_the_writer_refuses_a_platform_without_a_file_system_backend(

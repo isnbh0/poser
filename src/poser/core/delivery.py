@@ -7,15 +7,17 @@ Only schema-owned artifact locations are portable.
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
 
 from poser.core.analysis import REPORT_NAME, AnalysisTools, _analyze
+from poser.core.graph import AudioNode, Graph
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import load_song
 from poser.core.names import Identifier, SongId, inner_relative_problem, is_inner_relative
 from poser.core.ports import (
+    AudioDecoder,
     AudioFiles,
     DeliveryWriter,
     Effect,
@@ -31,8 +33,8 @@ from poser.core.rendering import (
     Notify,
     NotRendered,
     Rendered,
-    _render,
     ignore_progress,
+    render_in_session,
     require_stem_format,
 )
 from poser.core.report import CompleteReport, report_failed, report_to_data
@@ -82,11 +84,14 @@ class DeliveryInputs:
     configuration: InputSnapshot
     lockfiles: tuple[tuple[InputSnapshot, tuple[str, ...]], ...]
     destination: Path
+    clips: tuple[InputSnapshot, ...] = ()
+    """The song's clip files, captured once the song has loaded."""
 
     def changed(self) -> tuple[Path, ...]:
         inputs = (
             self.song,
             *self.includes,
+            *self.clips,
             self.configuration,
             *(snapshot for snapshot, _roles in self.lockfiles),
         )
@@ -111,6 +116,37 @@ def _validate_roots(roots: tuple[Path, ...], destination: Path) -> None:
             raise DestinationError(f"destination overlaps protected render root: {root}")
 
 
+def check_destination(
+    destination: Path, renders: RenderStore, *, noun: str = "destination"
+) -> Path:
+    """Return the resolved `destination` after checking that it can be created: it does not exist,
+    its parents are directories, and it overlaps none of the render store's protected roots.
+    Raises DestinationError for a refusal, and ValueError when the roots cannot be established."""
+    if destination.exists(follow_symlinks=False):
+        raise DestinationError(f"{noun} already exists: {destination}")
+    resolved = destination.resolve()
+    for parent in resolved.parents:
+        if parent.exists() and not parent.is_dir():
+            raise DestinationError(f"{noun} parent is not a directory: {parent}")
+    try:
+        _validate_roots(renders.protected_roots(), resolved)
+    except DestinationError:
+        raise
+    except Exception as error:
+        raise ValueError(f"cannot establish protected render roots: {error}") from error
+    return resolved
+
+
+def refuse_inputs_under(
+    destination: Path, inputs: Sequence[Path], *, noun: str = "destination"
+) -> None:
+    """Raise DestinationError when `destination`, resolved, is or contains one of the `inputs`."""
+    resolved = destination.resolve()
+    for path in inputs:
+        if path.resolve().is_relative_to(resolved):
+            raise DestinationError(f"{noun} is or contains a captured input: {path}")
+
+
 def capture_inputs(
     source_root: Path,
     configuration: InputSnapshot,
@@ -122,20 +158,8 @@ def capture_inputs(
     """Validate all argument/confinement boundaries before any song code is evaluated."""
     source_root = source_root.resolve()
     configuration_root = configuration.path.parent.resolve()
-    if destination.exists(follow_symlinks=False):
-        raise DestinationError(f"destination already exists: {destination}")
     requested_destination = destination.absolute()
-    destination = destination.resolve()
-    for parent in destination.parents:
-        if parent.exists() and not parent.is_dir():
-            raise DestinationError(f"destination parent is not a directory: {parent}")
-    try:
-        roots = renders.protected_roots()
-        _validate_roots(roots, destination)
-    except DestinationError:
-        raise
-    except Exception as error:
-        raise ValueError(f"cannot establish protected render roots: {error}") from error
+    destination = check_destination(destination, renders)
 
     def source(path: Path, *, preserve_name: bool = False) -> InputSnapshot:
         resolved = path.resolve()
@@ -166,8 +190,7 @@ def capture_inputs(
         configuration,
         *(snapshot for snapshot, _roles in captured_locks),
     )
-    if any(item.path.is_relative_to(destination) for item in inputs):
-        raise DestinationError("destination contains a captured input")
+    refuse_inputs_under(destination, [item.path for item in inputs])
     # Preserve the workspace guide namespace even when its file is absent.
     guide_path = configuration_root / "POSER.md"
     if any(
@@ -185,6 +208,32 @@ def capture_inputs(
         captured_locks,
         destination,
     )
+
+
+def clip_files(graph: Graph, song_dir: Path) -> tuple[Path, ...]:
+    """Return the clip files of the graph's audio tracks, each once, in authored order."""
+    paths: dict[Path, None] = {}
+    for node in graph.nodes:
+        if isinstance(node, AudioNode):
+            for clip in node.clips:
+                paths[song_dir / clip.file] = None
+    return tuple(paths)
+
+
+def capture_clips(inputs: DeliveryInputs, graph: Graph) -> DeliveryInputs:
+    """Return `inputs` with the graph's clip files captured, under the source-root confinement
+    includes have. A clip file the root does not hold raises ValueError; a missing file is left
+    for rendering to report as an unusable clip."""
+    captured: dict[Path, InputSnapshot] = {}
+    for path in clip_files(graph, inputs.song.path.parent):
+        resolved = path.resolve()
+        if not resolved.is_relative_to(inputs.source_root):
+            raise ValueError(f"clip file escapes source root: {path}")
+        if not resolved.exists():
+            continue
+        # Confined on the resolved path, bundled under the declared name, as includes are.
+        captured[path.absolute()] = InputSnapshot.capture(path.absolute())
+    return replace(inputs, clips=tuple(captured.values()))
 
 
 @dataclass(frozen=True)
@@ -256,6 +305,7 @@ class PublishedDelivery:
             "sources",
             "artifacts",
             "includes",
+            "clips",
             "configuration_sha256",
             "lockfiles",
             "poser_version",
@@ -322,7 +372,7 @@ def _bundle(
     under the record's own relative paths, and the manifest."""
     files: dict[Path, bytes] = {}
     sources: dict[str, JsonValue] = {}
-    for snapshot in (inputs.song, *inputs.includes):
+    for snapshot in (inputs.song, *inputs.includes, *inputs.clips):
         relative = Path("source") / snapshot.path.relative_to(inputs.source_root)
         if snapshot.data is None:
             raise ValueError("captured source has no bytes")
@@ -347,6 +397,7 @@ def _bundle(
         "includes": [
             item.path.relative_to(inputs.source_root).as_posix() for item in inputs.includes
         ],
+        "clips": [item.path.relative_to(inputs.source_root).as_posix() for item in inputs.clips],
         "configuration_sha256": sha256(configuration_bytes),
         "lockfiles": [
             {
@@ -375,6 +426,7 @@ def export_song(
     tools: AnalysisTools,
     writer: DeliveryWriter,
     *,
+    decoders: Sequence[AudioDecoder],
     poser_version: str,
     scratch: Scratch,
     force: bool,
@@ -394,12 +446,18 @@ def export_song(
             if changed := inputs.changed():
                 return InputsChanged(f"inputs changed: {', '.join(map(str, changed))}")
             loaded = load_song(inputs.song.path, formats)
-            results, _ = _render(
+            try:
+                inputs = capture_clips(inputs, loaded.graph)
+            except ValueError as error:
+                return InvalidInput(str(error))
+            results, _, _ = render_in_session(
                 loaded,
                 store,
                 instruments,
                 audio_files,
                 effects,
+                decoders=decoders,
+                song_dir=inputs.song.path.parent,
                 scratch=scratch,
                 force=force,
                 notify=notify,
@@ -428,6 +486,8 @@ def export_song(
                 audio_files,
                 record_writer,
                 tools,
+                decoders=decoders,
+                song_dir=inputs.song.path.parent,
                 workers_factory=workers_factory,
                 notify=notify,
             )

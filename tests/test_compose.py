@@ -30,7 +30,7 @@ from poser.adapters.song_formats import ScriptSongFormat, YamlSongFormat
 from poser.adapters.spectrogram import SpectrogramVisualizer
 from poser.adapters.tonal import GUIDE as TONAL_GUIDE
 from poser.adapters.tonal import KEY_GUIDE, KeyVocabulary, TonalFramework
-from poser.adapters.wav import WavAudioFiles
+from poser.adapters.wav import WavAudioFiles, WavDecoder
 from poser.cli.common import load_composition
 from poser.compose import (
     PRESETS,
@@ -182,6 +182,21 @@ def plain_suffix_format(options, context):
     return PlainSuffixFormat()
 
 
+class OtherWavDecoder:
+    suffixes = (Suffix(".wav"),)
+    definition = {"decoder": "other"}
+
+    def probe(self, path):
+        raise AssertionError("never probed")
+
+    def decode(self, path):
+        raise AssertionError("never decoded")
+
+
+def other_wav_decoder(options, context):
+    return OtherWavDecoder()
+
+
 def not_a_port(options, context):
     return object()
 
@@ -304,6 +319,7 @@ def test_a_config_without_adapters_builds_the_built_in_adapters(tmp_path: Path) 
     composition = compose(tmp_path, SERUM)
 
     assert [type(fmt) for fmt in composition.song_formats()] == [YamlSongFormat, ScriptSongFormat]
+    assert [type(decoder) for decoder in composition.decoders()] == [WavDecoder]
     assert isinstance(composition.record_writer(), YamlSongFormat)
     assert isinstance(composition.audio_files(), WavAudioFiles)
     assert isinstance(composition.render_store(), FileRenderStore)
@@ -373,6 +389,16 @@ CONFIG_ERRORS = {
         SERUM + "[adapters]\nsong_formats = ['json']\n",
         "adapters.song_formats[0]",
         "'json' is not a built-in ('yaml', 'script') or an import path",
+    ),
+    "no-decoder": (
+        SERUM + "[adapters]\ndecoders = []\n",
+        "adapters.decoders",
+        "must name at least one adapter",
+    ),
+    "unknown-decoder": (
+        SERUM + "[adapters]\ndecoders = ['flac']\n",
+        "adapters.decoders[0]",
+        "'flac' is not a built-in ('wav') or an import path",
     ),
     "effects-not-a-table": ("effects = 3\n" + SERUM, "effects", "must be a table of effects"),
     "effect-bad-name": (
@@ -778,6 +804,11 @@ ADAPTER_METADATA = {
         'song_formats = ["{module}:plain_suffix_format"]',
         "song_formats",
         "adapters.song_formats[0]: suffixes entry '.json' is not a Suffix",
+    ),
+    "two-wav-decoders": (
+        'decoders = ["wav", "{module}:other_wav_decoder"]',
+        "decoders",
+        "adapters.decoders: '.wav' is read by both 'wav' and '{module}:other_wav_decoder'",
     ),
     "two-yaml-formats": (
         'song_formats = ["yaml", "{module}:yaml_format"]',

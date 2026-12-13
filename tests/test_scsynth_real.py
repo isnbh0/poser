@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fakes import adapter_context
-from helpers import NON_ASCII_DIR
+from helpers import NON_ASCII_DIR, tracks_of
 from poser_scsynth.instrument import ScsynthInstrument, create, scratch
 from poser_scsynth.synthdefs import VOICE_BYTES
 
@@ -101,7 +101,7 @@ def render_song(instrument: ScsynthInstrument, tmp_path: Path, song: Song, name:
 
     resolved = instrument.resolve(SoundRef(Identifier("sc"), None))
     assert isinstance(resolved, ResolvedSound), resolved
-    performance = perform(song.graph(), song.tracks[0])
+    performance = perform(song.graph(), tracks_of(song)[0])
     path = tmp_path / name
     assert instrument.render(RenderRequest(resolved, performance, path)) is None
     audio = read_raw_audio(path, performance.samples)
@@ -224,7 +224,7 @@ def test_real_polyphony_renders_inside_the_limits(
 
     resolved = instrument.resolve(SoundRef(Identifier("sc"), None))
     assert isinstance(resolved, ResolvedSound)
-    performance = perform(song.graph(), song.tracks[0])
+    performance = perform(song.graph(), tracks_of(song)[0])
     path = tmp_path / "poly.npy"
     started = time.monotonic()
     failure = instrument.render(RenderRequest(resolved, performance, path))
@@ -397,6 +397,8 @@ def render(composition: Composition, song: Song, song_id: str, *, force: bool) -
         effects=composition.effects(),
         scratch=composition.context.scratch,
         force=force,
+        decoders=(),
+        song_dir=Path(),
     )
 
 
@@ -472,6 +474,8 @@ def test_two_engine_mix_sums_the_leaves(tmp_path: Path) -> None:
         composition.record_writer(),
         composition.analysis_tools(),
         effects=composition.effects(),
+        decoders=(),
+        song_dir=Path(),
     )
     record = composition.render_store().song(song_id).record_path(report.record_key)
     assert isinstance(report, CompleteReport), report

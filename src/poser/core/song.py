@@ -24,7 +24,23 @@ from poser.core.automation import (
     timed_extents,
     timed_steps,
 )
-from poser.core.graph import EffectNode, Graph, GraphNode, InstrumentNode, Wire
+from poser.core.graph import (
+    CLIP_KEYS,
+    OPTIONAL_CLIP_KEYS,
+    AudioNode,
+    Clip,
+    ClipData,
+    EffectNode,
+    Graph,
+    GraphNode,
+    InstrumentNode,
+    Wire,
+    clip_extents,
+    clip_field_problems,
+    clip_timing_problems,
+    clip_to_data,
+    clips_problems,
+)
 from poser.core.meter import (
     NO_METER,
     Meter,
@@ -71,6 +87,7 @@ from poser.core.sounds import SoundRef, parse_sound_ref
 from poser.core.timeline import (
     NO_MARKERS,
     Duration,
+    DurationLike,
     Extent,
     Markers,
     Position,
@@ -96,6 +113,8 @@ REGION_KEYS = {"start", "end", "text"}
 OPTIONAL_REGION_KEYS = {"deliberate"}
 TRACK_KEYS = {"name", "sound", "notes"}
 OPTIONAL_TRACK_KEYS = {"gain", "automation", "effects", "pitched"}
+AUDIO_TRACK_KEYS = {"name", "clips"}
+OPTIONAL_AUDIO_TRACK_KEYS = {"gain", "effects"}
 NOTE_KEYS = {"at", "pitch", "length", "velocity"}
 POINT_KEYS = {"at", "value"}
 OPTIONAL_POINT_KEYS = {"shape"}
@@ -168,10 +187,42 @@ class Track:
         return TrackName(self.name)
 
 
+@dataclass(frozen=True, init=False)
+class AudioTrack:
+    """A track of clips: audio files placed on the timeline, summed, then through its effects."""
+
+    name: str
+    clips: tuple[Clip, ...]
+    gain: float
+    effects: tuple[str, ...]
+
+    def __init__(
+        self,
+        name: str,
+        clips: Sequence[Clip],
+        gain: float = 0.0,
+        effects: Sequence[str] = (),
+    ) -> None:
+        problems = track_field_problems({"name": name, "gain": gain}, "AudioTrack")
+        problems += clips_problems(clips, "AudioTrack")
+        problems += effects_problems(effects, "AudioTrack")
+        if problems:
+            raise SongError(problems)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "clips", tuple(clips))
+        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "effects", tuple(effects))
+
+    @property
+    def track_name(self) -> TrackName:
+        """The track's name as a name; the constructor checked that it is one."""
+        return TrackName(self.name)
+
+
 @dataclass(frozen=True)
 class Song:
     bpm: float
-    tracks: tuple[Track, ...]
+    tracks: tuple[Track | AudioTrack, ...]
     # The author's regions, which no render, key, or reading uses.
     regions: Regions = NO_REGIONS
     # The declared bars, which no render or key uses.
@@ -217,16 +268,20 @@ class Song:
         nodes: list[GraphNode] = []
         wires: list[Wire] = []
         for track in self.tracks:
-            nodes.append(
-                InstrumentNode(
-                    name=track.name,
-                    gain=0.0 if track.effects else track.gain,
-                    sound=track.sound,
-                    notes=track.notes,
-                    automation=track.automation,
-                    pitched=track.pitched,
+            gain = 0.0 if track.effects else track.gain
+            if isinstance(track, AudioTrack):
+                nodes.append(AudioNode(name=track.name, clips=track.clips, gain=gain))
+            else:
+                nodes.append(
+                    InstrumentNode(
+                        name=track.name,
+                        gain=gain,
+                        sound=track.sound,
+                        notes=track.notes,
+                        automation=track.automation,
+                        pitched=track.pitched,
+                    )
                 )
-            )
             previous = track.name
             counts: dict[str, int] = {}
             for last, recipe in _leaf_flags(track.effects):
@@ -257,13 +312,45 @@ class Song:
         )
 
 
-def _song_extents(tracks: Sequence[Track], where: str = "Song") -> list[Extent]:
-    """Return the extents of the tracks' events, located at `<where>.tracks[<index>]`."""
-    return timed_extents(_members(tracks, where))
+def _song_extents(tracks: Sequence[Track | AudioTrack], where: str = "Song") -> list[Extent]:
+    """Return the extents of the tracks' events and clips, located at
+    `<where>.tracks[<index>]`."""
+    extents = timed_extents(_members(tracks, where))
+    for prefix, clips in _clip_members(tracks, where):
+        extents += clip_extents(prefix, clips)
+    return extents
 
 
-def _members(tracks: Sequence[Track], where: str) -> list[tuple[str, Track]]:
-    return [(field_path(where, f"tracks[{index}]"), track) for index, track in enumerate(tracks)]
+def _members(tracks: Sequence[Track | AudioTrack], where: str) -> list[tuple[str, Track]]:
+    return [
+        (field_path(where, f"tracks[{index}]"), track)
+        for index, track in enumerate(tracks)
+        if isinstance(track, Track)
+    ]
+
+
+def _clip_members(
+    tracks: Sequence[Track | AudioTrack], where: str
+) -> list[tuple[str, tuple[Clip, ...]]]:
+    return [
+        (field_path(where, f"tracks[{index}]"), track.clips)
+        for index, track in enumerate(tracks)
+        if isinstance(track, AudioTrack)
+    ]
+
+
+def _clip_problems(
+    bpm: float,
+    markers: Markers,
+    window: Window | None,
+    preroll: Duration | None,
+    tracks: Sequence[Track | AudioTrack],
+    where: str,
+) -> list[str]:
+    """Check the clips against the timeline the song's events set, which exists once the timing
+    rules hold."""
+    timeline = Timeline(bpm, markers, window, preroll, tuple(_song_extents(tracks, where)))
+    return clip_timing_problems(timeline, _clip_members(tracks, where))
 
 
 def _leaf_flags(recipes: Sequence[str]) -> Sequence[tuple[bool, str]]:
@@ -294,6 +381,13 @@ class TrackData(TypedDict):
     pitched: NotRequired[bool]
 
 
+class AudioTrackData(TypedDict):
+    name: str
+    clips: list[ClipData]
+    effects: NotRequired[list[str]]
+    gain: NotRequired[float]
+
+
 class WindowData(TypedDict):
     start: float | str
     end: float | str
@@ -301,7 +395,7 @@ class WindowData(TypedDict):
 
 class SongData(TypedDict):
     bpm: float
-    tracks: list[TrackData]
+    tracks: list[TrackData | AudioTrackData]
     regions: NotRequired[RegionsData]
     meter: NotRequired[MeterData]
     markers: NotRequired[dict[str, float | str]]
@@ -321,24 +415,33 @@ def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
     if isinstance(tracks, list | tuple):
         items = cast("Sequence[object]", tracks)
         problems += [
-            f"{field_path(where, 'tracks')}[{index}]: must be a Track, got {track!r}"
+            f"{field_path(where, 'tracks')}[{index}]: must be a Track or AudioTrack, got {track!r}"
             for index, track in enumerate(items)
-            if not isinstance(track, Track)
+            if not isinstance(track, Track | AudioTrack)
         ]
-        problems += duplicate_name_problems([t for t in items if isinstance(t, Track)], where)
+        problems += duplicate_name_problems(
+            [t for t in items if isinstance(t, Track | AudioTrack)], where
+        )
         bpm = values["bpm"]
         if not problems and is_number(bpm):
             regions, window = cast("Regions", values["regions"]), values["window"]
+            all_tracks = cast("Sequence[Track | AudioTrack]", items)
+            markers = cast("Markers", values["markers"])
+            preroll = cast("Duration | None", values["preroll"])
             problems += timing_problems(
                 bpm,
-                cast("Markers", values["markers"]),
+                markers,
                 cast("Window | None", window),
-                cast("Duration | None", values["preroll"]),
-                _song_extents(cast("Sequence[Track]", items), where),
+                preroll,
+                _song_extents(all_tracks, where),
                 region_layers(regions, where),
                 where,
-                timed_steps(_members(cast("Sequence[Track]", items), where)),
+                timed_steps(_members(all_tracks, where)),
             )
+            if not problems:
+                problems += _clip_problems(
+                    bpm, markers, cast("Window | None", window), preroll, all_tracks, where
+                )
     return problems
 
 
@@ -442,10 +545,87 @@ def _parse_automation(value: object, where: str, problems: list[str]) -> Automat
     return NO_AUTOMATION if len(problems) > before else Automation(lanes)
 
 
-def _parse_track(value: object, where: str, problems: list[str]) -> Track | None:
+def _parse_clip(value: object, where: str, problems: list[str]) -> Clip | None:
     data = _mapping(value)
     if data is None:
         problems.append(f"{where}: must be a mapping, got {value!r}")
+        return None
+    _check_keys(data, CLIP_KEYS, where, problems, OPTIONAL_CLIP_KEYS)
+
+    field_problems = clip_field_problems(_present(data, CLIP_KEYS | OPTIONAL_CLIP_KEYS), where)
+    problems += field_problems
+    # These fail only when a problem was reported. A missing key reads as None.
+    if field_problems or not all(key in data for key in CLIP_KEYS):
+        return None
+    return Clip(
+        file=cast("str", data["file"]),
+        at=cast("PositionLike", data["at"]),
+        length=cast("DurationLike", data["length"]),
+        offset=cast("DurationLike", data.get("offset", 0)),
+        gain=cast("float", data.get("gain", 0.0)),
+        fade_in=cast("DurationLike", data.get("fade_in", 0)),
+        fade_out=cast("DurationLike", data.get("fade_out", 0)),
+    )
+
+
+def _parse_audio_track(
+    data: Mapping[object, object], where: str, problems: list[str]
+) -> AudioTrack | None:
+    """Parse a track with `clips`, reporting every problem at its path, such as
+    `tracks[1].clips[0].length`."""
+    if "automation" in data:
+        problems.append(
+            f"{where}.automation: an audio track takes no automation; cc:<n> lanes steer only "
+            "instrument tracks"
+        )
+    optional = OPTIONAL_AUDIO_TRACK_KEYS | {"automation"}
+    _check_keys(data, AUDIO_TRACK_KEYS, where, problems, optional)
+
+    before = len(problems)
+    problems += track_field_problems(_present(data, AUDIO_TRACK_KEYS | optional), where)
+    if "effects" in data:
+        problems += effects_problems(data["effects"], where)
+
+    raw_clips = data.get("clips")
+    clips: list[Clip | None] = []
+    if "clips" in data:
+        if not isinstance(raw_clips, list) or not raw_clips:
+            problems.append(f"{where}.clips: must list at least one clip, got {raw_clips!r}")
+        else:
+            clips = [
+                _parse_clip(clip, f"{where}.clips[{index}]", problems)
+                for index, clip in enumerate(cast("list[object]", raw_clips))
+            ]
+    name, gain = data.get("name"), data.get("gain", 0.0)
+    raw_effects = data.get("effects", [])
+    effects = tuple(raw_effects) if isinstance(raw_effects, list) else ()
+    if len(problems) > before or not is_number(gain) or not isinstance(name, str):
+        return None
+    return AudioTrack(
+        name=name,
+        clips=tuple(clip for clip in clips if clip is not None),
+        gain=gain,
+        effects=effects,
+    )
+
+
+def _parse_track(value: object, where: str, problems: list[str]) -> Track | AudioTrack | None:
+    data = _mapping(value)
+    if data is None:
+        problems.append(f"{where}: must be a mapping, got {value!r}")
+        return None
+    if "clips" in data:
+        mixed = [key for key in ("sound", "notes") if key in data]
+        if mixed:
+            problems.append(
+                f"{where}: a track has either clips or sound and notes, not both; found 'clips' "
+                f"and {' and '.join(repr(key) for key in mixed)}"
+            )
+            return None
+        return _parse_audio_track(data, where, problems)
+    if "sound" not in data and "notes" not in data:
+        problems.append(f"{where}: a track needs sound and notes, or clips")
+        _check_keys(data, set(), where, problems, TRACK_KEYS | OPTIONAL_TRACK_KEYS)
         return None
     _check_keys(data, TRACK_KEYS, where, problems, OPTIONAL_TRACK_KEYS)
 
@@ -678,7 +858,7 @@ def parse_song(value: object) -> Song:
     problems += song_field_problems(_present(data, SONG_KEYS), "")
 
     raw_tracks = data.get("tracks")
-    tracks: list[Track] = []
+    tracks: list[Track | AudioTrack] = []
     if isinstance(raw_tracks, list):
         parsed = [
             _parse_track(track, f"tracks[{index}]", problems)
@@ -707,6 +887,8 @@ def parse_song(value: object) -> Song:
         timed_steps(_members(tracks, "")),
     ):
         raise SongError(problems)
+    if problems := _clip_problems(bpm, markers, window, preroll, tracks, ""):
+        raise SongError(problems)
     return Song(
         bpm=bpm,
         tracks=tuple(tracks),
@@ -718,7 +900,21 @@ def parse_song(value: object) -> Song:
     )
 
 
-def _track_to_data(track: Track) -> TrackData:
+def _audio_track_to_data(track: AudioTrack) -> AudioTrackData:
+    data: AudioTrackData = {
+        "name": track.name,
+        "clips": [clip_to_data(clip) for clip in track.clips],
+    }
+    if track.effects:
+        data["effects"] = list(track.effects)
+    if track.gain != 0:
+        data["gain"] = track.gain
+    return data
+
+
+def _track_to_data(track: Track | AudioTrack) -> TrackData | AudioTrackData:
+    if isinstance(track, AudioTrack):
+        return _audio_track_to_data(track)
     data: TrackData = {
         "name": track.name,
         "sound": track.sound,

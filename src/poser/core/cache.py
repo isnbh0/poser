@@ -1,7 +1,8 @@
 """Cache identity: render inputs, and the keys that digest them.
 
 A render input holds exactly what one render unit's renderer passes on: a track's resolved sound
-and performance, an effect's recipe and the stems fed into it, a delay's line and its inputs, or a
+and performance, an audio track's clips (each file's SHA-256 and its fields in samples), an
+effect's recipe and the stems fed into it, a delay's line and its inputs, or a
 cycle group's members, inner wires, and external feeds. A unit's key is the digest of its input,
 so a key covers everything its render reads and nothing else. Mixes and analysis records are
 addressed the same way: a mix key digests the mix definition and its stems' unit keys, and a
@@ -103,6 +104,70 @@ class TrackInput:
 
     def to_data(self) -> JsonValue:
         return _tagged("track", sound=self.sound, performance=performance_to_data(self.performance))
+
+
+@dataclass(frozen=True)
+class ClipEntry:
+    """One clip of an audio track as its key holds it: the definition of the decoder that reads
+    its file, the file's SHA-256, and the clip's fields resolved to samples. `start` is relative
+    to the render start and may be negative, for a clip that starts before it."""
+
+    decoder: JsonValue
+    sha256: str
+    start: int
+    offset: int
+    length: int
+    gain_db: float
+    fade_in: int
+    fade_out: int
+
+    def __post_init__(self) -> None:
+        _check_key("ClipEntry.sha256", self.sha256)
+        if isinstance(self.start, bool) or not isinstance(self.start, int):
+            raise ValueError(f"ClipEntry.start must be an integer, got {self.start!r}")
+        _count("ClipEntry.offset", self.offset, 0)
+        _count("ClipEntry.length", self.length, 1)
+        _count("ClipEntry.fade_in", self.fade_in, 0)
+        _count("ClipEntry.fade_out", self.fade_out, 0)
+        if self.fade_in + self.fade_out > self.length:
+            raise ValueError(
+                f"ClipEntry fades ({self.fade_in} + {self.fade_out}) exceed its length "
+                f"{self.length}"
+            )
+        gain = self.gain_db
+        if isinstance(gain, bool) or not isinstance(gain, int | float) or not math.isfinite(gain):
+            raise ValueError(f"ClipEntry.gain_db must be a finite number, got {gain!r}")
+        object.__setattr__(self, "gain_db", float(gain))
+
+    def to_data(self) -> JsonValue:
+        return {
+            "decoder": self.decoder,
+            "sha256": self.sha256,
+            "start": self.start,
+            "offset": self.offset,
+            "length": self.length,
+            "gain_db": self.gain_db,
+            "fade_in": self.fade_in,
+            "fade_out": self.fade_out,
+        }
+
+
+@dataclass(frozen=True)
+class ClipInput:
+    """An audio track's render input: its clips in authored order, and the stem length."""
+
+    clips: tuple[ClipEntry, ...]
+    frames: int
+
+    def __post_init__(self) -> None:
+        clips = tuple(self.clips)
+        if not clips or not all(isinstance(clip, ClipEntry) for clip in clips):
+            raise ValueError(f"ClipInput.clips must hold ClipEntry values, got {self.clips!r}")
+        _count("ClipInput.frames", self.frames, 1)
+        object.__setattr__(self, "clips", clips)
+
+    def to_data(self) -> JsonValue:
+        return _tagged("clips", frames=self.frames, clips=[clip.to_data() for clip in self.clips])
 
 
 @dataclass(frozen=True)
@@ -252,7 +317,7 @@ class GroupInput:
         )
 
 
-type RenderInput = TrackInput | EffectInput | DelayInput | GroupInput
+type RenderInput = TrackInput | ClipInput | EffectInput | DelayInput | GroupInput
 
 
 def unit_key(render_input: RenderInput) -> str:

@@ -9,7 +9,7 @@ import pytest
 from beats import start_of
 from fakes import adapter_context
 from generated_songs import noise_cluster, random_song, tonal_song
-from helpers import SURGE_DIR
+from helpers import SURGE_DIR, tracks_of
 
 from poser.adapters.song_formats import SONG_FORMATS
 from poser.adapters.tonal import (
@@ -582,7 +582,7 @@ def test_the_default_tonal_songs_are_pinned() -> None:
     assert tonal_song(5, 4) == tonal_song(5)
     song, _ = tonal_song(5, 7)
     assert ScoreRequest.default(song.graph()).end == 4 * 4 * 7
-    melody = song.tracks[1].notes
+    melody = tracks_of(song)[1].notes
     assert [start_of(note) for note in melody[:8]] == list(range(8))
 
 

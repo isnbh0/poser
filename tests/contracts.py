@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import tracks_of
 
 from poser.adapters.pedalboard.formats import PresetError, PresetFormat
 from poser.core.audio import (
@@ -138,7 +139,7 @@ def check_instrument_contract(instrument: object, ref: SoundRef, tmp_path: Path)
 
     notes = (Note(at=0, pitch=60, length=1, velocity=100), Note(1, 64, 1, 100))
     song = Song(bpm=120, tracks=(Track("contract", str(ref), notes),))
-    performance = perform(song.graph(), song.tracks[0])
+    performance = perform(song.graph(), tracks_of(song)[0])
     path = tmp_path / "contract-render.npy"
     parameters = inspect.signature(instrument.render).parameters
     assert len(parameters) == 1, f"render takes {list(parameters)}, not the request alone"

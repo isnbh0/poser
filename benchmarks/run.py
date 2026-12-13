@@ -154,13 +154,21 @@ def build_scenario_song(item: Scenario, instrument: str) -> Song:
     return Song(BPM, tracks)
 
 
+def instrument_tracks(song: Song) -> list[Track]:
+    """The song's tracks; the benchmark songs have no audio tracks."""
+    tracks = [track for track in song.tracks if isinstance(track, Track)]
+    if len(tracks) != len(song.tracks):
+        raise ValueError("a benchmark song has an audio track")
+    return tracks
+
+
 def edited_song(song: Song) -> Song:
     """Return the song with its first track's every note transposed an octave up.
 
     The transpose changes every note of that track, so the track's render unit and everything
     downstream of it recompute, and no other unit's key changes.
     """
-    tracks = list(song.tracks)
+    tracks = instrument_tracks(song)
     first = tracks[0]
     notes = tuple(
         Note(note.at, note.pitch + 12.0, note.length, note.velocity) for note in first.notes
@@ -196,7 +204,7 @@ def scenario_script_text(song: Song) -> str:
         f"        {song.bpm!r},",
         "        (",
     ]
-    for track in song.tracks:
+    for track in instrument_tracks(song):
         lines += [
             "            Track(",
             f"                {track.name!r},",
@@ -593,7 +601,7 @@ def run_scenario(
     step(EDIT_RERENDER, ["render-song", *arguments])
     step(ANALYZE, ["analyze-song", *arguments])
     step(ANALYZE_AGAIN, ["analyze-song", *arguments])
-    notes = tuple(len(track.notes) for track in song.tracks)
+    notes = tuple(len(track.notes) for track in instrument_tracks(song))
     return ScenarioResult(item, variant, notes, tuple(steps))
 
 

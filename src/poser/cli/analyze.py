@@ -100,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         formats = composition.song_formats()
         instruments = composition.instruments()
         effects = composition.effects()
+        decoders = composition.decoders()
         audio_files = composition.audio_files()
         renders = composition.render_store()
         record_writer = composition.record_writer()
@@ -124,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
             audio_files,
             record_writer,
             tools,
+            decoders=decoders,
+            song_dir=Path(args.song).parent,
             effects=effects,
             notify=progress(PROG),
         )

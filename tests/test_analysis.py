@@ -134,6 +134,8 @@ class Setup:
             effects=self.effects,
             scratch=TempScratch(),
             force=False,
+            decoders=(),
+            song_dir=Path(),
         )
         assert all(isinstance(result, Rendered) for result in results)
 
@@ -152,6 +154,8 @@ class Setup:
             FakeRecordWriter(),
             self.tools,
             effects=self.effects,
+            decoders=(),
+            song_dir=Path(),
         )
 
     def analyze_complete(self, song: Song | Graph | None = None) -> CompleteReport:
@@ -208,9 +212,9 @@ def node_key_of(song: Song | Graph, index: int, setup: Setup) -> str | None:
     """The key the report records for the song's index'th node: its unit's key in the render
     plan, even when the stem itself is missing, or None when the unit cannot be planned."""
     graph = song if isinstance(song, Graph) else song.graph()
-    unit, _ = plan(graph, resolve_all(graph, setup.instruments, setup.effects)).place(
-        graph.nodes[index].name
-    )
+    unit, _ = plan(
+        graph, resolve_all(graph, setup.instruments, setup.effects, decoders=(), song_dir=Path())
+    ).place(graph.nodes[index].name)
     return None if isinstance(unit, Unplanned) else unit.key
 
 
@@ -299,6 +303,8 @@ def test_analysis_refuses_a_store_whose_stems_the_audio_files_cannot_read(
             setup.audio_files,
             FakeRecordWriter(),
             setup.tools,
+            decoders=(),
+            song_dir=Path(),
         )
 
 
@@ -966,6 +972,8 @@ def test_a_feedback_graph_analyzes_through_its_group_keys(tmp_path: Path) -> Non
         effects=setup.effects,
         scratch=TempScratch(),
         force=False,
+        decoders=(),
+        song_dir=Path(),
     )
     again = setup.analyze_complete(graph)
 

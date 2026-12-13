@@ -107,12 +107,14 @@ adapter takes `path`, `plugin_name` for a bundle holding several plugins, `sourc
 Relative paths resolve against the directory holding `poser.toml`, and `list-sounds` notes the
 files in a source it cannot use.
 
-An optional `[adapters]` table chooses the song formats, frameworks, and vocabularies. Each list
-entry takes a built-in name, an import path, or a table with `use` and options:
+An optional `[adapters]` table chooses the song formats, clip decoders, frameworks, and
+vocabularies. Each list entry takes a built-in name, an import path, or a table with `use` and
+options:
 
 | Key | Default |
 |---|---|
 | `song_formats` | `["yaml", "script"]` |
+| `decoders` | `["wav"]` |
 | `frameworks` | `"western"`, a preset name; a list pins the frameworks |
 | `vocabularies` | `"western"`, a preset name; a list pins the vocabularies |
 
@@ -143,6 +145,8 @@ instrument notes. The guide, `POSER.md`, is generated; run `uv run update-guide`
   record of the analysis.
 - `uv run export-song <song> --destination <new-directory>`: render, analyze, and publish a
   verified matching delivery; repeat `--include <source-relative-file>` for local dependencies.
+- `uv run bounce-node <song> <node> --output <file.wav> [--span render]`: render a song and write
+  one node's audio as a WAV with a `.json` sidecar, which a song can place as an audio clip.
 - `uv run save-sound <instrument> <name> --description <text>`: open an instrument's window and
   save its state as a sound when a person closes the window, so agents can't use it.
 - `uv run update-guide`: write `POSER.md` from poser and `poser.toml`; `--check` only compares.
@@ -165,8 +169,8 @@ and analysis, and records the bundle as not auditioned. See the
 
 ## Adapters of your own
 
-An instrument's or effect's `adapter`, and each entry of `song_formats`, `frameworks`, and
-`vocabularies`, can name a factory by import path, `module:attribute`:
+An instrument's or effect's `adapter`, and each entry of `song_formats`, `decoders`, `frameworks`,
+and `vocabularies`, can name a factory by import path, `module:attribute`:
 
 ```toml
 [instruments.drums]

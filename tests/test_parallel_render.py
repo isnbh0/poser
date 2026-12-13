@@ -23,6 +23,7 @@ from fakes import (
     TempScratch,
     write_constant,
 )
+from helpers import tracks_of
 
 from poser.adapters.filestore import FileRenderStore, FileSongStore
 from poser.adapters.filesystem import native
@@ -173,6 +174,8 @@ def render(
         print_summary=False,
         concurrency=concurrency,
         workers_factory=workers_factory,
+        decoders=(),
+        song_dir=Path(),
     )
 
 
@@ -274,7 +277,9 @@ def test_concurrency_one_renders_in_plan_order(tmp_path: Path) -> None:
     instrument = delayed_instrument(0.0)
     song = four_track_song()
     graph = LoadedSong(song).graph
-    planned = plan(graph, resolve_all(graph, {instrument.name: instrument}))
+    planned = plan(
+        graph, resolve_all(graph, {instrument.name: instrument}, decoders=(), song_dir=Path())
+    )
 
     results = render(FakeRenderStore(tmp_path / "renders"), song, instrument, concurrency=1)
 
@@ -314,7 +319,7 @@ def test_an_effect_renders_after_the_stems_it_reads(tmp_path: Path) -> None:
 
 def perform_frames(song: Song) -> int:
     """The frames every node of the song renders: the performance's samples, as the plan holds."""
-    return perform(song.graph(), song.tracks[0]).samples
+    return perform(song.graph(), tracks_of(song)[0]).samples
 
 
 def test_identical_units_render_once_under_concurrency(tmp_path: Path) -> None:

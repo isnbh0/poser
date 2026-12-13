@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from fakes import FakeInstrument, FakeRenderStore, FakeSound, NpyAudioFiles, adapter_context
-from helpers import REPO_DIR, SCAFFOLD_DIR, SURGE_DIR
+from helpers import REPO_DIR, SCAFFOLD_DIR, SURGE_DIR, tracks_of
 
 from poser import compose
 from poser.adapters.song_formats import SONG_FORMATS
@@ -131,7 +131,7 @@ def test_examples_load_in_both_modes(tmp_path: Path, enabled: bool) -> None:
         path.write_text(body, encoding="utf-8", newline="\n")
         song = load_song(path, SONG_FORMATS).source
         assert isinstance(song, Song | Graph)
-        sources = song.tracks if isinstance(song, Song) else song.instrument_nodes
+        sources = tracks_of(song) if isinstance(song, Song) else song.instrument_nodes
         assert sources[0].sound == "synth"
 
 
@@ -188,6 +188,8 @@ def test_guidance_toggle_preserves_rendered_bytes_keys_and_cache(
                 effects=configured.effects(),
                 scratch=configured.context.scratch,
                 force=force,
+                decoders=(),
+                song_dir=Path(),
             )
 
         result = render()

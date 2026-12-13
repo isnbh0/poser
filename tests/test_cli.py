@@ -45,7 +45,9 @@ def stem(workspace: CommandWorkspace, track: str, song: str = SONG) -> Path:
     """Where the store keeps the track's stem: its unit's object, at the track's position."""
     composition = load(workspace.config, workspace.root / "sounds", workspace.renders)
     graph = load_song(workspace.root / song, SONG_FORMATS).graph
-    resolved = resolve_all(graph, composition.instruments(), composition.effects())
+    resolved = resolve_all(
+        graph, composition.instruments(), composition.effects(), decoders=(), song_dir=Path()
+    )
     unit, index = plan(graph, resolved).place(NodeName(track))
     assert not isinstance(unit, Unplanned)
     return workspace.renders / song / "objects" / unit.key / f"{index}.wav"
