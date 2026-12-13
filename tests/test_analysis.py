@@ -35,7 +35,7 @@ from poser.core.audio import (
     measure_peak_dbfs,
     write_raw_audio,
 )
-from poser.core.graph import DelayNode, EffectNode, Graph, TrackNode, Wire
+from poser.core.graph import DelayNode, EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import LoadedSong
 from poser.core.meter import Meter, MeterSpan
 
@@ -341,9 +341,9 @@ def test_mix_is_the_gain_weighted_sum_of_the_stems(tmp_path: Path) -> None:
     mix = setup.audio_files.read(setup.mix_path(), make_song().graph().timeline.frames)
     assert np.allclose(mix.samples, 0.5 * 10 ** (-6 / 20) + 0.2)
     lead, bass = report.nodes
-    assert lead.gain_db == -6.0
+    assert lead.gain == -6.0
     assert lead.measurements.peak_dbfs == pytest.approx(20 * np.log10(0.5))
-    assert bass.gain_db == 0.0
+    assert bass.gain == 0.0
 
 
 def test_stray_stem_does_not_enter_the_mix(tmp_path: Path) -> None:
@@ -432,7 +432,7 @@ def test_an_unusable_stem_fails_the_run_into_a_swept_draft(
     assert (bass.status, bass.detail) == (status, detail)
     assert bass.node_key == node_key_of(song, 1, setup)
     assert bass.sound_key is not None
-    assert (bass.gain_db, bass.kind, bass.upstream) == (0.0, "track", ())
+    assert (bass.gain, bass.kind, bass.upstream) == (0.0, "instrument_track", ())
     assert report_failed(report)
     assert setup.store.latest() is None
     # Keys address complete artifacts only: the partial report is a draft, swept by the next
@@ -513,7 +513,7 @@ def test_an_unplannable_node_reports_render_songs_status(
 
     assert isinstance(report, IncompleteReport)
     _, bass = report.nodes
-    assert bass == UnplannedNode("bass", "track", (), 0.0, None, status, detail)
+    assert bass == UnplannedNode("bass", "instrument_track", (), 0.0, None, status, detail)
     assert setup.store.latest() is None
 
 
@@ -717,10 +717,10 @@ def test_visualizer_error_propagates_and_publishes_no_record(tmp_path: Path) -> 
 
 def graph_song(*, rewired: bool = False, lead: str = "fake") -> Graph:
     """A lead through one drive, wired by hand, and an untouched bass."""
-    lead_node = TrackNode("lead", sound=lead, notes=BAR)
-    drive = EffectNode("lead.drive", effect="drive", gain_db=-6.0)
-    bass = TrackNode("bass", sound="fake:pad", notes=BAR)
-    send = Wire("lead", "lead.drive", "audio", gain_db=-12.0 if rewired else 0.0)
+    lead_node = InstrumentNode("lead", sound=lead, notes=BAR)
+    drive = EffectNode("lead.drive", effect="drive", gain=-6.0)
+    bass = InstrumentNode("bass", sound="fake:pad", notes=BAR)
+    send = Wire("lead", "lead.drive", "audio", gain=-12.0 if rewired else 0.0)
     return Graph(120, (lead_node, drive, bass), (send,))
 
 
@@ -745,7 +745,7 @@ def test_a_graph_song_is_analyzed_and_its_record_holds_the_wiring(tmp_path: Path
     record = json.loads((setup.record(report.record_key) / "song.json").read_text(encoding="utf-8"))
     assert record["mode"] == "acyclic"
     assert record["wires"] == [
-        {"from_name": "lead", "to_name": "lead.drive", "kind": "audio", "gain_db": 0}
+        {"from_name": "lead", "to_name": "lead.drive", "kind": "audio", "gain": 0}
     ]
     assert (
         report.song_sha256
@@ -763,9 +763,7 @@ def test_rewiring_changes_the_record_digest_and_reanalysis_keeps_it(tmp_path: Pa
     assert rewired.record_key != first.record_key
     assert isinstance(rewired, IncompleteReport)
     draft = setup.records() / f".tmp-records-{rewired.record_key}"
-    assert (
-        json.loads((draft / "song.json").read_text(encoding="utf-8"))["wires"][0]["gain_db"] == -12
-    )
+    assert json.loads((draft / "song.json").read_text(encoding="utf-8"))["wires"][0]["gain"] == -12
 
     again = setup.analyze(graph_song(rewired=True))
 
@@ -912,8 +910,8 @@ def test_a_legacy_numbered_record_is_untouched_and_a_new_one_is_keyed(tmp_path: 
 def loop_graph() -> Graph:
     """RC5: a track into a sum, through a delay and a drive back into the sum, and a leaf."""
     nodes = (
-        TrackNode("track", sound="fake", notes=BAR),
-        TrackNode("bass", sound="fake:pad", notes=BAR),
+        InstrumentNode("track", sound="fake", notes=BAR),
+        InstrumentNode("bass", sound="fake:pad", notes=BAR),
         EffectNode("loop", effect="sum"),
         DelayNode("late", delay_samples=512),
         EffectNode("loop.drive", effect="drive"),

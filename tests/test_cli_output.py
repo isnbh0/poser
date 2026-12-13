@@ -38,7 +38,7 @@ def write_reading_fixture(directory: Path) -> tuple[Path, Path]:
     song = directory / "song.yaml"
     song.write_text(
         "bpm: 120\n"
-        f"marks:\n  parts:\n    - {{beat: 0, end: 4, text: {MARK}}}\n"
+        f"regions:\n  parts:\n    - {{start: 0, end: 4, text: {MARK}}}\n"
         "tracks:\n"
         "  - {name: keys, sound: x, notes: [{beat: 0, pitch: 60, length: 1, velocity: 100}]}\n",
         encoding="utf-8",
@@ -119,8 +119,8 @@ def test_console_utf8_oracles_reject_undecorated_commands(
         assert rb"\ud55c\uae00" in result.stderr
     else:
         assert result.returncode == 1
-        # The actual marks print failed to encode, not an import or configuration operation.
+        # The actual regions print failed to encode, not an import or configuration operation.
         assert b"UnicodeEncodeError:" in result.stderr
-        assert b"print(format_marks(authored, bars))" in result.stderr
+        assert b"print(format_regions(authored, bars))" in result.stderr
     with pytest.raises((AssertionError, UnicodeDecodeError)):
         _assert_utf8_reading(result, error=error)

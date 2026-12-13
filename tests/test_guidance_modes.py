@@ -20,7 +20,7 @@ from poser.core.guide import GENERATED, GuideBlock, compose_guide, observed_advi
 from poser.core.loading import load_song
 from poser.core.names import SongId
 from poser.core.ports import AdviceProvider, ConfigError, Guided
-from poser.core.rendering import Rendered, TrackResult, render_song
+from poser.core.rendering import NodeResult, Rendered, render_song
 from poser.core.song import Song
 from poser.core.statuses import StemStatus
 
@@ -131,7 +131,7 @@ def test_examples_load_in_both_modes(tmp_path: Path, enabled: bool) -> None:
         path.write_text(body, encoding="utf-8", newline="\n")
         song = load_song(path, SONG_FORMATS).source
         assert isinstance(song, Song | Graph)
-        sources = song.tracks if isinstance(song, Song) else song.track_nodes
+        sources = song.tracks if isinstance(song, Song) else song.instrument_nodes
         assert sources[0].sound == "synth"
 
 
@@ -178,7 +178,7 @@ def test_guidance_toggle_preserves_rendered_bytes_keys_and_cache(
 
         def render(
             configured: Composition = configured, *, force: bool = False
-        ) -> list[TrackResult]:
+        ) -> list[NodeResult]:
             return render_song(
                 song,
                 store,

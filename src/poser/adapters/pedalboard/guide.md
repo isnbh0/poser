@@ -78,7 +78,7 @@ Changing `parameters` re-renders that node and everything downstream of it.
 poser adds two builtins of its own, which need no vendor plugin:
 
 - `builtin = "sum"` passes its audio through unchanged, so a node wired to it groups its feeds
-  into a bus. When the bus is a leaf, its node's `gain_db` fades the group in the mix.
+  into a bus. When the bus is a leaf, its node's `gain` fades the group in the mix.
 - `builtin = "duck"` is a sidechain duck: the node's output is pulled down while a `control`
   wire's signal is loud. Its `parameters` are `attack_ms`, `release_ms`, and `amount_db`
   (defaults 10, 150, and 6): the follower rises to a louder control level over `attack_ms`,

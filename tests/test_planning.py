@@ -19,7 +19,15 @@ from poser.core.cache import (
     TrackInput,
     unit_key,
 )
-from poser.core.graph import BUFFER_SIZE, DelayNode, EffectNode, Graph, GraphNode, TrackNode, Wire
+from poser.core.graph import (
+    BUFFER_SIZE,
+    DelayNode,
+    EffectNode,
+    Graph,
+    GraphNode,
+    InstrumentNode,
+    Wire,
+)
 from poser.core.jsonvalue import JsonValue, digest
 from poser.core.meter import Meter, MeterSpan
 from poser.core.names import Identifier, NodeName
@@ -43,7 +51,7 @@ def group_input() -> GroupInput:
     return GroupInput(
         frames=48000,
         members=(EffectMemberInput(NodeName("a"), KEY_A), DelayMemberInput(NodeName("b"), 64)),
-        wires=(Wire("a", "b", "audio"), Wire("b", "a", "audio", gain_db=-6)),
+        wires=(Wire("a", "b", "audio"), Wire("b", "a", "audio", gain=-6)),
         inputs=(GroupFeed(NodeName("a"), REF, "audio"),),
     )
 
@@ -73,7 +81,7 @@ VARIANTS: Mapping[type, Mapping[str, object]] = {
             EffectMemberInput(NodeName("a"), KEY_B),
             DelayMemberInput(NodeName("b"), 64),
         ),
-        "wires": (Wire("a", "b", "audio"), Wire("b", "a", "audio", gain_db=-7)),
+        "wires": (Wire("a", "b", "audio"), Wire("b", "a", "audio", gain=-7)),
         "inputs": (GroupFeed(NodeName("a"), REF, "control"),),
     },
 }
@@ -183,22 +191,22 @@ def chain(
     track: str = "lead",
     sound: str = "fake",
     notes: tuple[Note, ...] = (Note(0, 60, 1, 100),),
-    gain_db: float = 0.0,
+    gain: float = 0.0,
     pad_beats: float = 1,
 ) -> Graph:
     """A track through a drive, and a pad on its own."""
     nodes: tuple[GraphNode, ...] = (
-        TrackNode(track, sound=sound, notes=notes, gain_db=gain_db),
+        InstrumentNode(track, sound=sound, notes=notes, gain=gain),
         EffectNode("drive", effect="drive"),
-        TrackNode("pad", sound="fake:pad", notes=(Note(0, 48, pad_beats, 100),)),
+        InstrumentNode("pad", sound="fake:pad", notes=(Note(0, 48, pad_beats, 100),)),
     )
     return Graph(bpm, nodes, (Wire(track, "drive", "audio"),))
 
 
 def test_a_track_name_or_gain_leaves_its_key_and_its_downstream_key() -> None:
     base = chain()
-    for other in (chain(track="melody"), chain(gain_db=-6.0)):
-        renamed = next(node.name for node in other.nodes if isinstance(node, TrackNode))
+    for other in (chain(track="melody"), chain(gain=-6.0)):
+        renamed = next(node.name for node in other.nodes if isinstance(node, InstrumentNode))
         assert key(other, renamed) == key(base, "lead")
         assert key(other, "drive") == key(base, "drive")
 
@@ -213,7 +221,7 @@ def test_a_meter_is_in_no_key() -> None:
 
 def test_a_wire_gain_into_an_effect_changes_the_effect_key() -> None:
     base = chain()
-    louder = dataclasses.replace(base, wires=(Wire("lead", "drive", "audio", gain_db=-6),))
+    louder = dataclasses.replace(base, wires=(Wire("lead", "drive", "audio", gain=-6),))
     assert key(louder, "lead") == key(base, "lead")
     assert key(louder, "drive") != key(base, "drive")
 
@@ -277,7 +285,7 @@ def test_a_track_unit_holds_the_performance_its_instrument_plays() -> None:
 def loop_graph() -> Graph:
     """A track feeds a sum that loops through a delay and a drive back into itself."""
     nodes: tuple[GraphNode, ...] = (
-        TrackNode("track", sound="fake", notes=(Note(0, 60, 1, 100),)),
+        InstrumentNode("track", sound="fake", notes=(Note(0, 60, 1, 100),)),
         EffectNode("loop", effect="sum"),
         DelayNode("late", delay_samples=BUFFER_SIZE),
         EffectNode("loop.drive", effect="drive"),
@@ -286,7 +294,7 @@ def loop_graph() -> Graph:
         Wire("track", "loop", "audio"),
         Wire("loop", "late", "audio"),
         Wire("late", "loop.drive", "audio"),
-        Wire("loop.drive", "loop", "audio", gain_db=-12),
+        Wire("loop.drive", "loop", "audio", gain=-12),
     )
     return Graph(120, nodes, wires, "feedback")
 
@@ -307,7 +315,10 @@ def test_the_members_of_a_cycle_group_share_one_unit_and_key() -> None:
 
 def test_a_cycle_group_whose_feed_fails_fails_whole_naming_the_feed() -> None:
     graph = loop_graph()
-    nodes = (TrackNode("track", sound="fake:gone", notes=(Note(0, 60, 1, 100),)), *graph.nodes[1:])
+    nodes = (
+        InstrumentNode("track", sound="fake:gone", notes=(Note(0, 60, 1, 100),)),
+        *graph.nodes[1:],
+    )
     unit = unit_of(dataclasses.replace(graph, nodes=nodes), "loop")
 
     assert isinstance(unit, Unplanned)

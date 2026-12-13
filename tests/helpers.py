@@ -27,7 +27,7 @@ from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.names import SongId
 from poser.core.ports import WorkerReport
-from poser.core.rendering import TrackResult, render_song
+from poser.core.rendering import NodeResult, render_song
 from poser.core.report import Report
 from poser.core.song import Song
 
@@ -103,7 +103,7 @@ def loaded_song(song: LoadedSong | Song | Graph) -> LoadedSong:
     return song if isinstance(song, LoadedSong) else LoadedSong(song)
 
 
-def real_render(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) -> list[TrackResult]:
+def real_render(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) -> list[NodeResult]:
     """Render a song through the real composition, as `render-song` does."""
     composition = real_composition(tmp_path)
     return render_song(

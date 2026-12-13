@@ -246,8 +246,7 @@ class GroupInput:
             frames=self.frames,
             members=[member.to_data() for member in self.members],
             wires=[
-                [wire.from_name, wire.to_name, wire.kind, float(wire.gain_db)]
-                for wire in self.wires
+                [wire.from_name, wire.to_name, wire.kind, float(wire.gain)] for wire in self.wires
             ],
             inputs=[feed.to_data() for feed in self.inputs],
         )

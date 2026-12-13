@@ -50,7 +50,7 @@ def assert_demo_song_renders_aligned_audible_stems(directory: Path) -> None:
     results = real_render(directory, song, "songs/demo.yaml")
 
     # Render order is the graph's topological order, not the report's song order.
-    assert [result.track for result in results] == [node.name for node in song.graph.topological()]
+    assert [result.node for result in results] == [node.name for node in song.graph.topological()]
     for result in results:
         assert isinstance(result, Rendered), result
         assert result.status is StemStatus.RENDERED

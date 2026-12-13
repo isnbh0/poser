@@ -66,7 +66,7 @@ def format_table(report: Report, record: str) -> str:
     rows = [("NAME", "STATUS", "GAIN DB", "PEAK DBFS", "LUFS", "CLIPPED", "DEFECTS")]
     details: list[str] = []
     for node in report.nodes:
-        gain = number(node.gain_db)
+        gain = number(node.gain)
         match node:
             case AnalyzedNode() | MeasuredNode():
                 rows.append(measured(node.name, node.status, gain, node.measurements, node.defects))

@@ -5,9 +5,15 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Literal, NotRequired, TypedDict
 
-from poser.core.marks import NO_MARKS, Marks, MarksData, layers_to_data, marks_field_problems
 from poser.core.meter import NO_METER, Meter, MeterData, meter_field_problems, meter_to_data
 from poser.core.names import NodeName
+from poser.core.regions import (
+    NO_REGIONS,
+    Regions,
+    RegionsData,
+    layers_to_data,
+    regions_field_problems,
+)
 from poser.core.rules import (
     GAIN_MAX_DB,
     GAIN_MIN_DB,
@@ -29,11 +35,11 @@ from poser.core.rules import (
 from poser.core.timeline import Timeline
 
 # A node is a track, an effect chain, or a delay line; a wire carries audio or control.
-type NodeKind = Literal["track", "effect", "delay"]
+type NodeKind = Literal["instrument_track", "effect", "delay"]
 type WireKind = Literal["audio", "control"]
 type Mode = Literal["acyclic", "feedback"]
 
-NODE_KINDS: tuple[NodeKind, ...] = ("track", "effect", "delay")
+NODE_KINDS: tuple[NodeKind, ...] = ("instrument_track", "effect", "delay")
 WIRE_KINDS: tuple[WireKind, ...] = ("audio", "control")
 MODES: tuple[Mode, ...] = ("acyclic", "feedback")
 
@@ -50,7 +56,7 @@ BUFFER_SIZE = 512
 # number of audio wires into its one delayed line, and takes no control edge: its equation has
 # no steering input.
 ACCEPTS_WIRES: dict[NodeKind, dict[WireKind, int | None]] = {
-    "track": {"audio": 0, "control": 0},
+    "instrument_track": {"audio": 0, "control": 0},
     "effect": {"audio": None, "control": 1},
     "delay": {"audio": None, "control": 0},
 }
@@ -67,31 +73,31 @@ class GraphError(Exception):
 # Every graph object is valid: its constructor raises `GraphError` listing every problem.
 
 
-def _node_problems(name: object, gain_db: object) -> list[str]:
+def _node_problems(name: object, gain: object) -> list[str]:
     """Check the name and fader every kind of node carries."""
     # Chain nodes carry their track's name and recipe with dots between, so dots are legal here
     # where a track's own name forbids them.
     problems: list[str] = []
     if (problem := NodeName.problem(name)) is not None:
         problems.append(f"Node.name: {problem}")
-    return problems + _gain_problems(gain_db, "Node.gain_db")
+    return problems + _gain_problems(gain, "Node.gain")
 
 
 @dataclass(frozen=True)
-class TrackNode:
+class InstrumentNode:
     """A source node: an instrument's sound playing notes and controller changes."""
 
-    kind: ClassVar[NodeKind] = "track"
+    kind: ClassVar[NodeKind] = "instrument_track"
     name: str
     sound: str
     notes: tuple[Note, ...]
-    gain_db: float = 0.0
+    gain: float = 0.0
     cc: tuple[ControlChange, ...] = ()
     # Compiled from its track: False when the pitches select keys of the sound, such as drums.
     pitched: bool = True
 
     def __post_init__(self) -> None:
-        problems = _node_problems(self.name, self.gain_db)
+        problems = _node_problems(self.name, self.gain)
         problems += track_problems(
             {"sound": self.sound, "notes": self.notes, "cc": self.cc, "pitched": self.pitched},
             "Node",
@@ -101,7 +107,7 @@ class TrackNode:
         # A list becomes a tuple, so a node built from lists equals one compiled from a song.
         object.__setattr__(self, "notes", tuple(self.notes))
         object.__setattr__(self, "cc", tuple(self.cc))
-        object.__setattr__(self, "gain_db", float(self.gain_db))
+        object.__setattr__(self, "gain", float(self.gain))
 
 
 @dataclass(frozen=True)
@@ -111,16 +117,16 @@ class EffectNode:
     kind: ClassVar[NodeKind] = "effect"
     name: str
     effect: str
-    gain_db: float = 0.0
+    gain: float = 0.0
 
     def __post_init__(self) -> None:
-        problems = _node_problems(self.name, self.gain_db)
+        problems = _node_problems(self.name, self.gain)
         # Recipes resolve at compose time, so an unknown reference cannot be checked here yet.
         if not (isinstance(self.effect, str) and self.effect):
             problems.append(f"Node.effect: must name a recipe, got {self.effect!r}")
         if problems:
             raise GraphError(problems)
-        object.__setattr__(self, "gain_db", float(self.gain_db))
+        object.__setattr__(self, "gain", float(self.gain))
 
 
 @dataclass(frozen=True)
@@ -130,10 +136,10 @@ class DelayNode:
     kind: ClassVar[NodeKind] = "delay"
     name: str
     delay_samples: int
-    gain_db: float = 0.0
+    gain: float = 0.0
 
     def __post_init__(self) -> None:
-        problems = _node_problems(self.name, self.gain_db)
+        problems = _node_problems(self.name, self.gain)
         if not (is_int(self.delay_samples) and self.delay_samples > 0):
             problems.append(
                 "Node.delay_samples: must be a positive number of samples, "
@@ -141,10 +147,10 @@ class DelayNode:
             )
         if problems:
             raise GraphError(problems)
-        object.__setattr__(self, "gain_db", float(self.gain_db))
+        object.__setattr__(self, "gain", float(self.gain))
 
 
-type GraphNode = TrackNode | EffectNode | DelayNode
+type GraphNode = InstrumentNode | EffectNode | DelayNode
 
 
 @dataclass(frozen=True)
@@ -154,7 +160,7 @@ class Wire:
     from_name: str
     to_name: str
     kind: WireKind
-    gain_db: float = 0.0
+    gain: float = 0.0
 
     def __post_init__(self) -> None:
         problems: list[str] = []
@@ -164,13 +170,13 @@ class Wire:
                 problems.append(f"Wire.{field}: {problem}")
         if self.kind not in WIRE_KINDS:
             problems.append(f"Wire.kind: must be audio or control, got {self.kind!r}")
-        problems += _gain_problems(self.gain_db, "Wire.gain_db")
+        problems += _gain_problems(self.gain, "Wire.gain")
         # A control wire steers; the loudness law travels on audio wires alone.
-        if self.kind == "control" and self.gain_db != 0:
-            problems.append(f"Wire.gain_db: a control wire takes no gain, got {self.gain_db!r}")
+        if self.kind == "control" and self.gain != 0:
+            problems.append(f"Wire.gain: a control wire takes no gain, got {self.gain!r}")
         if problems:
             raise GraphError(problems)
-        object.__setattr__(self, "gain_db", float(self.gain_db))
+        object.__setattr__(self, "gain", float(self.gain))
 
 
 @dataclass(frozen=True)
@@ -181,8 +187,8 @@ class Graph:
     nodes: tuple[GraphNode, ...]
     wires: tuple[Wire, ...] = ()
     mode: Mode = "acyclic"
-    # The author's marks, which no render, key, or reading uses.
-    marks: Marks = NO_MARKS
+    # The author's regions, which no render, key, or reading uses.
+    regions: Regions = NO_REGIONS
     # The declared bars, which no render or key uses.
     meter: Meter = NO_METER
 
@@ -193,9 +199,9 @@ class Graph:
         object.__setattr__(self, "wires", tuple(self.wires))
 
     @property
-    def track_nodes(self) -> tuple[TrackNode, ...]:
+    def instrument_nodes(self) -> tuple[InstrumentNode, ...]:
         """The graph's track nodes, in node order."""
-        return tuple(node for node in self.nodes if isinstance(node, TrackNode))
+        return tuple(node for node in self.nodes if isinstance(node, InstrumentNode))
 
     def incoming(self, name: str) -> tuple[Wire, ...]:
         """Return the wires into the named node, in declaration order."""
@@ -204,7 +210,7 @@ class Graph:
     @property
     def timeline(self) -> Timeline:
         """The graph's tempo and last beat as the one converter of positions to time."""
-        return Timeline(self.bpm, last_beat(self.track_nodes))
+        return Timeline(self.bpm, last_beat(self.instrument_nodes))
 
     def to_data(self) -> "GraphData":
         """Return the graph as plain data: its tempo and mode, each node's kind payload, and every
@@ -212,7 +218,7 @@ class Graph:
 
         This is the analysis record's song text for a graph song. Numbers are written in one
         spelling and the field order is fixed, so structurally equal graphs give equal data and
-        two graphs that differ in any node, wire, gain, mode, mark, or meter span give different
+        two graphs that differ in any node, wire, gain, mode, region, or meter span give different
         data.
         """
         data: GraphData = {
@@ -224,14 +230,14 @@ class Graph:
                     "from_name": wire.from_name,
                     "to_name": wire.to_name,
                     "kind": wire.kind,
-                    "gain_db": plain_number(wire.gain_db),
+                    "gain": plain_number(wire.gain),
                 }
                 for wire in self.wires
             ],
         }
-        # A graph without marks keeps the record text it had before marks existed.
-        if self.marks:
-            data["marks"] = layers_to_data(self.marks)
+        # A graph without regions keeps the record text it had before regions existed.
+        if self.regions:
+            data["regions"] = layers_to_data(self.regions)
         # A graph without a meter keeps the record text it had before meter existed.
         if self.meter:
             data["meter"] = meter_to_data(self.meter)
@@ -297,15 +303,12 @@ class Graph:
         return tuple(ordered)
 
 
-def _gain_problems(gain_db: object, where: str) -> list[str]:
+def _gain_problems(gain: object, where: str) -> list[str]:
     """Check a fader against the same decibel range as a track's gain."""
-    if is_number(gain_db) and GAIN_MIN_DB <= gain_db <= GAIN_MAX_DB:
+    if is_number(gain) and GAIN_MIN_DB <= gain <= GAIN_MAX_DB:
         return []
     return [
-        (
-            f"{where}: must be a number of decibels from {GAIN_MIN_DB} to {GAIN_MAX_DB}, "
-            f"got {gain_db!r}"
-        )
+        (f"{where}: must be a number of decibels from {GAIN_MIN_DB} to {GAIN_MAX_DB}, got {gain!r}")
     ]
 
 
@@ -321,19 +324,21 @@ def _graph_problems(graph: Graph) -> list[str]:
     )
     if graph.mode not in MODES:
         problems.append(f"Graph.mode: must be acyclic or feedback, got {graph.mode!r}")
-    problems += marks_field_problems(graph.marks, "Graph")
+    problems += regions_field_problems(graph.regions, "Graph")
     problems += meter_field_problems(graph.meter, "Graph")
     node_items = _listed(graph.nodes)
     problems += [
         f"Graph.nodes[{index}]: must be a graph node, got {node!r}"
         for index, node in enumerate(node_items)
-        if not isinstance(node, TrackNode | EffectNode | DelayNode)
+        if not isinstance(node, InstrumentNode | EffectNode | DelayNode)
     ]
-    nodes = [node for node in node_items if isinstance(node, TrackNode | EffectNode | DelayNode)]
+    nodes = [
+        node for node in node_items if isinstance(node, InstrumentNode | EffectNode | DelayNode)
+    ]
     problems += duplicate_name_problems(nodes, "Graph", group="nodes", noun="node")
     # The timeline rule needs a valid bpm and valid nodes, so other problems are reported first.
     if not problems and is_number(graph.bpm):
-        tracks = [node for node in nodes if isinstance(node, TrackNode)]
+        tracks = [node for node in nodes if isinstance(node, InstrumentNode)]
         problems += length_problems(graph.bpm, tracks, "Graph")
     wire_items = _listed(graph.wires)
     problems += [
@@ -409,9 +414,9 @@ def _acceptance_problems(nodes: Sequence[GraphNode], wires: Sequence[Wire]) -> l
 
 def _node_to_data(node: GraphNode) -> "NodeData":
     """Return a node as plain data: its name, fader, and the payload its kind carries."""
-    data: NodeData = {"name": node.name, "kind": node.kind, "gain_db": plain_number(node.gain_db)}
+    data: NodeData = {"name": node.name, "kind": node.kind, "gain": plain_number(node.gain)}
     match node:
-        case TrackNode():
+        case InstrumentNode():
             data["sound"] = node.sound
             data["notes"] = [note_to_data(note) for note in node.notes]
             if node.cc:
@@ -430,7 +435,7 @@ class NodeData(TypedDict):
 
     name: str
     kind: str
-    gain_db: float
+    gain: float
     sound: NotRequired[str]
     notes: NotRequired[list[NoteData]]
     cc: NotRequired[list[ControlData]]
@@ -445,7 +450,7 @@ class WireData(TypedDict):
     from_name: str
     to_name: str
     kind: str
-    gain_db: float
+    gain: float
 
 
 class GraphData(TypedDict):
@@ -455,7 +460,7 @@ class GraphData(TypedDict):
     mode: str
     nodes: list[NodeData]
     wires: list[WireData]
-    marks: NotRequired[MarksData]
+    regions: NotRequired[RegionsData]
     meter: NotRequired[MeterData]
 
 

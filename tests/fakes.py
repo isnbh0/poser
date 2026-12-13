@@ -406,7 +406,7 @@ class FakeEffect:
                     else:
                         sample = buffers[wire.from_name][:, start:end]
                     if wire.kind == "audio":
-                        block += sample.astype(np.float64) * 10 ** (wire.gain_db / 20)
+                        block += sample.astype(np.float64) * 10 ** (wire.gain / 20)
                     else:
                         control = sample
                 stepped = block.astype(np.float32)

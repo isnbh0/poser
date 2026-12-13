@@ -6,7 +6,7 @@ clusters, and generated tonal songs (`tests/test_tonal.py`); changing one means 
 calibration.
 
 The module also holds the `key` vocabulary, which reads stated keys such as `A minor` from a
-song's `key` mark layer.
+song's `key` region layer.
 """
 
 import dataclasses
@@ -320,7 +320,7 @@ def create_tonal(options: Mapping[str, JsonValue], _context: AdapterContext) -> 
 
 type KeyMode = Literal["major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian"]
 
-# The modes a `key` mark may state. Each key has one spelling, so `ionian` and `aeolian` are out.
+# The modes a `key` region may state. Each key has one spelling, so `ionian` and `aeolian` are out.
 KEY_MODES: tuple[KeyMode, ...] = (
     "major",
     "minor",
@@ -347,7 +347,7 @@ KEY_SCALES: Mapping[KeyMode, tuple[str, ...]] = {
 }
 
 KEY_GUIDE = """\
-## Key marks
+## Key regions
 
 The `key` layer states the author's key, written as a tonic `A` to `G` with an optional `#` or
 `b`, a space, and a mode, such as `A minor`, `F# major`, or `D dorian`. The modes are `major`,
@@ -356,14 +356,14 @@ the readings, as written. It never changes `tonal`'s reading. A `warning` names 
 written and spells notes with flats when the tonic is written with a flat, and with sharps
 otherwise.
 
-`read-song` checks each key mark against the notes inside its span, counting each note for the
-beats it sounds there under its nearest twelve-tone pitch class. The mark is contradicted, with
+`read-song` checks each key region against the notes inside its span, counting each note for the
+beats it sounds there under its nearest twelve-tone pitch class. The region is contradicted, with
 a `warning`, when more than {limit} of the sounding time is outside the mode's scale on the
-stated tonic. `minor` also allows the raised sixth and seventh. The mark is `unchecked` when
+stated tonic. `minor` also allows the raised sixth and seventh. The region is `unchecked` when
 no selected notes sound in its span, when less than {little} beats of sound do, or when more than
 {between} of the sounding time lies between twelve-tone pitch classes.
 
-A passing check is weak evidence. The mark is contradicted only when more than {limit} of the
+A passing check is weak evidence. The region is contradicted only when more than {limit} of the
 sounding time is outside the scale, so a label one scale degree off usually passes: over a C
 major scale `C lydian`, `C mixolydian`, and `C minor` all pass, and over C, F, and G triads
 `C lydian` and `C mixolydian` still pass while `C minor` is contradicted.
@@ -374,7 +374,7 @@ a wrong `minor` label often passes, and so does a label a fourth or fifth from t
 blues in dominant sevenths contradicts `major` and agrees with `mixolydian`. A line in the wrong
 key passes under a thick texture; `--track` checks the line alone, which is how to find one part
 that disagrees with a key the full mix satisfies. Where that track is otherwise silent in a
-mark's span, its notes that ring briefly into the span from before it are all that is checked,
+region's span, its notes that ring briefly into the span from before it are all that is checked,
 and together they can pass {little} beats and give a warning.
 """.format(
     limit=f"{KEY_OUTSIDE_LIMIT:.0%}",
@@ -384,8 +384,8 @@ and together they can pass {little} beats and give a warning.
 
 
 @dataclass(frozen=True)
-class KeyMark:
-    """A key an author states in a `key` mark.
+class KeyRegion:
+    """A key an author states in a `key` region.
 
     `label` is the key as its author wrote it, which check sentences echo; it is empty for a key
     built from a pitch class, and two keys that differ only in it are equal.
@@ -397,9 +397,9 @@ class KeyMark:
 
     def __post_init__(self) -> None:
         if not (is_int(self.tonic) and 0 <= self.tonic <= 11):
-            raise ValueError(f"KeyMark.tonic must be an int from 0 to 11, got {self.tonic!r}")
+            raise ValueError(f"KeyRegion.tonic must be an int from 0 to 11, got {self.tonic!r}")
         if self.mode not in KEY_MODES:
-            raise ValueError(f"KeyMark.mode must be {KEY_MODE_LIST}, got {self.mode!r}")
+            raise ValueError(f"KeyRegion.mode must be {KEY_MODE_LIST}, got {self.mode!r}")
 
     @property
     def name(self) -> str:
@@ -445,13 +445,13 @@ class KeyVocabulary:
     def guide(self) -> str:
         return KEY_GUIDE
 
-    def parse(self, text: str) -> KeyMark | Rejected:
+    def parse(self, text: str) -> KeyRegion | Rejected:
         match = KEY_PATTERN.fullmatch(text)
         if match is None:
             return Rejected(KEY_REJECTION)
         letter, accidental, mode = match.groups()
         tonic = (LETTER_SEMITONES[letter] + ACCIDENTALS[accidental]) % 12
-        return KeyMark(tonic, KEY_MODES_BY_NAME[mode], text)
+        return KeyRegion(tonic, KEY_MODES_BY_NAME[mode], text)
 
 
 def create_key(options: Mapping[str, JsonValue], _context: AdapterContext) -> KeyVocabulary:

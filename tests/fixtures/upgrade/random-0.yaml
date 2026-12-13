@@ -1,0 +1,172 @@
+bpm: 120
+tracks:
+- name: t0
+  sound: synth
+  notes:
+  - beat: 2.5
+    pitch: 89
+    length: 1
+    velocity: 118
+  - beat: 19.25
+    pitch: 69
+    length: 2
+    velocity: 117
+  - beat: 13.75
+    pitch: 60.25
+    length: 0.5
+    velocity: 80
+  - beat: 16
+    pitch: 63.25
+    length: 0.5
+    velocity: 116
+  - beat: 43.75
+    pitch: 84
+    length: 1
+    velocity: 46
+  - beat: 27.75
+    pitch: 102
+    length: 1
+    velocity: 27
+  - beat: 35.25
+    pitch: 80
+    length: 2
+    velocity: 34
+  - beat: 3.75
+    pitch: 35
+    length: 0.25
+    velocity: 52
+  - beat: 45.25
+    pitch: 102
+    length: 0.25
+    velocity: 112
+  - beat: 21.25
+    pitch: 65
+    length: 0.5
+    velocity: 9
+  - beat: 12
+    pitch: 54
+    length: 0.5
+    velocity: 19
+  - beat: 34.75
+    pitch: 35.5
+    length: 2
+    velocity: 113
+  - beat: 32.5
+    pitch: 37
+    length: 2
+    velocity: 38
+  - beat: 45
+    pitch: 94
+    length: 0.25
+    velocity: 119
+  - beat: 34.5
+    pitch: 101
+    length: 0.5
+    velocity: 37
+  - beat: 28.25
+    pitch: 100
+    length: 0.25
+    velocity: 41
+  - beat: 36.75
+    pitch: 61.25
+    length: 0.5
+    velocity: 5
+  - beat: 39
+    pitch: 84.25
+    length: 1
+    velocity: 113
+  - beat: 9.5
+    pitch: 34
+    length: 0.25
+    velocity: 119
+  - beat: 34.5
+    pitch: 91
+    length: 2
+    velocity: 104
+  - beat: 15
+    pitch: 99
+    length: 0.5
+    velocity: 54
+  - beat: 37
+    pitch: 81
+    length: 1
+    velocity: 83
+  - beat: 44.75
+    pitch: 34
+    length: 1
+    velocity: 15
+  - beat: 31
+    pitch: 48
+    length: 1
+    velocity: 94
+  - beat: 17.25
+    pitch: 52
+    length: 0.25
+    velocity: 22
+  - beat: 21.25
+    pitch: 31.25
+    length: 2
+    velocity: 110
+  - beat: 44.5
+    pitch: 29
+    length: 0.5
+    velocity: 82
+  - beat: 34
+    pitch: 27.25
+    length: 0.25
+    velocity: 78
+  - beat: 36.75
+    pitch: 74.25
+    length: 0.25
+    velocity: 5
+  - beat: 38.75
+    pitch: 48
+    length: 0.25
+    velocity: 24
+- name: t1
+  sound: synth
+  notes:
+  - beat: 30.5
+    pitch: 31
+    length: 0.5
+    velocity: 3
+  - beat: 34.75
+    pitch: 103.5
+    length: 2
+    velocity: 9
+  - beat: 14
+    pitch: 62
+    length: 0.25
+    velocity: 24
+  - beat: 3.75
+    pitch: 29
+    length: 2
+    velocity: 90
+  - beat: 25
+    pitch: 57
+    length: 0.5
+    velocity: 94
+  - beat: 30
+    pitch: 50
+    length: 0.5
+    velocity: 8
+  - beat: 43.25
+    pitch: 44
+    length: 0.5
+    velocity: 33
+  - beat: 7.5
+    pitch: 46.5
+    length: 2
+    velocity: 116
+  - beat: 36.25
+    pitch: 69
+    length: 1
+    velocity: 85
+  - beat: 16
+    pitch: 95
+    length: 0.5
+    velocity: 59
+  - beat: 47.25
+    pitch: 66
+    length: 0.25
+    velocity: 70

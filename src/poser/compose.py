@@ -39,7 +39,6 @@ from typing import TYPE_CHECKING, Protocol, cast, get_protocol_members
 from poser.adapters.loading import load_object
 from poser.core.guide import FrameworkListing, GuideBlock, InstrumentNote
 from poser.core.jsonvalue import JsonValue, is_json_value
-from poser.core.marks import LAYER_PATTERN
 from poser.core.names import Identifier, Suffix
 from poser.core.ports import (
     UPGRADING_URL,
@@ -67,6 +66,7 @@ from poser.core.ports import (
     WorkspaceInitializer,
     default_concurrency,
 )
+from poser.core.regions import LAYER_PATTERN
 from poser.core.text import AUTHORED_ENCODING
 
 if TYPE_CHECKING:
@@ -146,7 +146,7 @@ PRESET_KEYS: Mapping[str, str] = MappingProxyType(
     {FRAMEWORKS: "framework", VOCABULARIES: "vocabulary"}
 )
 # Named sets of frameworks and vocabularies, by list key. A preset is poser's current
-# recommendation and may gain members in later versions; readings and parsed marks are never
+# recommendation and may gain members in later versions; readings and parsed regions are never
 # stored, so a changed preset stales no data. A studio pins its frameworks or vocabularies by
 # listing them.
 PRESETS: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType(

@@ -128,7 +128,7 @@ def test_refactor_keeps_performances_and_keys() -> None:
         ),
     )
     graph = song.graph()
-    performance = perform(graph, graph.track_nodes[0])
+    performance = perform(graph, graph.instrument_nodes[0])
 
     assert performance_to_data(performance) == GOLDEN_PERFORMANCE
     assert unit_key(TrackInput("a" * 64, performance)) == GOLDEN_UNIT_KEY

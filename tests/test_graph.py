@@ -20,12 +20,12 @@ from poser.core.graph import (
     Graph,
     GraphError,
     GraphNode,
-    TrackNode,
+    InstrumentNode,
     Wire,
     instantaneous_order,
 )
-from poser.core.marks import Mark, Marks
 from poser.core.meter import NO_METER, Meter, MeterSpan
+from poser.core.regions import Region, Regions
 from poser.core.song import ControlChange, Note, Song, Track, parse_song
 
 
@@ -37,16 +37,16 @@ def construct[T](cls: type[T], **values: object) -> T:
 NOTE: tuple[Note, ...] = (Note(0, 60, 1, 100),)
 
 
-def make_node(**changes: object) -> TrackNode:
+def make_node(**changes: object) -> InstrumentNode:
     """A track node like every song track compiles to, with the changes applied."""
     values: dict[str, object] = {
         "name": "lead",
-        "gain_db": 0.0,
+        "gain": 0.0,
         "sound": "serum",
         "notes": NOTE,
         "cc": (),
     }
-    return construct(TrackNode, **(values | changes))
+    return construct(InstrumentNode, **(values | changes))
 
 
 def named_nodes(*names: str) -> tuple[GraphNode, ...]:
@@ -208,7 +208,7 @@ def test_a_track_node_rejects_every_incoming_wire() -> None:
         with pytest.raises(GraphError) as raised:
             Graph(120, named_nodes("lead", "wet"), (Wire("wet", "lead", kind),))
         assert raised.value.problems == [
-            f"Graph.wires[0]: node 'lead' of kind 'track' accepts no {kind} wires"
+            f"Graph.wires[0]: node 'lead' of kind 'instrument_track' accepts no {kind} wires"
         ]
 
 
@@ -272,9 +272,9 @@ def test_wire_to_an_unknown_node_names_it(wire: Wire) -> None:
 
 def test_control_wire_takes_no_gain() -> None:
     with pytest.raises(GraphError) as raised:
-        Wire("a", "b", "control", gain_db=-3)
-    assert raised.value.problems == ["Wire.gain_db: a control wire takes no gain, got -3"]
-    assert Wire("a", "b", "audio", gain_db=-3).gain_db == -3.0
+        Wire("a", "b", "control", gain=-3)
+    assert raised.value.problems == ["Wire.gain: a control wire takes no gain, got -3"]
+    assert Wire("a", "b", "audio", gain=-3).gain == -3.0
 
 
 # The record (C17): to_data writes the graph as plain data, equal graphs alike.
@@ -283,8 +283,8 @@ def test_control_wire_takes_no_gain() -> None:
 def test_to_data_writes_the_record_of_a_wired_graph() -> None:
     wired = Graph(
         120,
-        (make_node(name="lead", gain_db=-3), effect_nodes("drive")[0]),
-        (Wire("lead", "drive", "audio", gain_db=-6),),
+        (make_node(name="lead", gain=-3), effect_nodes("drive")[0]),
+        (Wire("lead", "drive", "audio", gain=-6),),
     )
 
     assert wired.to_data() == {
@@ -293,14 +293,14 @@ def test_to_data_writes_the_record_of_a_wired_graph() -> None:
         "nodes": [
             {
                 "name": "lead",
-                "kind": "track",
-                "gain_db": -3,
+                "kind": "instrument_track",
+                "gain": -3,
                 "sound": "serum",
                 "notes": [{"beat": 0, "pitch": 60, "length": 1, "velocity": 100}],
             },
-            {"name": "drive", "kind": "effect", "gain_db": 0, "effect": "drive"},
+            {"name": "drive", "kind": "effect", "gain": 0, "effect": "drive"},
         ],
-        "wires": [{"from_name": "lead", "to_name": "drive", "kind": "audio", "gain_db": -6}],
+        "wires": [{"from_name": "lead", "to_name": "drive", "kind": "audio", "gain": -6}],
     }
 
 
@@ -313,7 +313,7 @@ def test_to_data_separates_graphs_that_differ_and_joins_equal_ones() -> None:
     record = wired.to_data()
 
     # A changed send gain changes the record, as does a changed mode; equal graphs do not differ.
-    assert Graph(120, wired.nodes, (Wire("lead", "drive", "audio", gain_db=-12),)).to_data() != (
+    assert Graph(120, wired.nodes, (Wire("lead", "drive", "audio", gain=-12),)).to_data() != (
         record
     )
     assert Graph(120, wired.nodes, wired.wires, "feedback").to_data() != record
@@ -327,8 +327,8 @@ def test_to_data_separates_graphs_that_differ_and_joins_equal_ones() -> None:
 @pytest.mark.parametrize(
     ("build", "location"),
     [
-        (lambda: make_node(gain_db=13), "Node.gain_db:"),
-        (lambda: make_node(gain_db="loud"), "Node.gain_db:"),
+        (lambda: make_node(gain=13), "Node.gain:"),
+        (lambda: make_node(gain="loud"), "Node.gain:"),
         (lambda: make_node(sound=None), "Node.sound:"),
         (lambda: make_node(sound="bad name"), "Node.sound:"),
         (lambda: make_node(notes=()), "Node.notes:"),
@@ -341,7 +341,7 @@ def test_to_data_separates_graphs_that_differ_and_joins_equal_ones() -> None:
         (lambda: make_node(cc=(ControlChange(0, 1, 0, "linear"),)), "Node.cc[0].shape:"),
         (lambda: construct(EffectNode, name="wet", effect=""), "Node.effect:"),
         (lambda: construct(EffectNode, name="wet", effect=None), "Node.effect:"),
-        (lambda: construct(EffectNode, name="wet", effect="drive", gain_db=13), "Node.gain_db:"),
+        (lambda: construct(EffectNode, name="wet", effect="drive", gain=13), "Node.gain:"),
         (lambda: construct(DelayNode, name="late", delay_samples=0), "Node.delay_samples:"),
         (lambda: construct(DelayNode, name="late", delay_samples=-5), "Node.delay_samples:"),
         (
@@ -352,7 +352,7 @@ def test_to_data_separates_graphs_that_differ_and_joins_equal_ones() -> None:
         (lambda: Wire("a b", "b", "audio"), "Wire.from_name:"),
         (lambda: Wire("a", "b/c", "audio"), "Wire.to_name:"),
         (lambda: construct(Wire, from_name="a", to_name="b", kind="midi"), "Wire.kind:"),
-        (lambda: Wire("a", "b", "audio", gain_db=13), "Wire.gain_db:"),
+        (lambda: Wire("a", "b", "audio", gain=13), "Wire.gain:"),
         (lambda: make_graph(bpm=0), "Graph.bpm:"),
         (lambda: make_graph(bpm="fast"), "Graph.bpm:"),
         (lambda: make_graph(bpm=True), "Graph.bpm:"),
@@ -455,8 +455,8 @@ def test_song_graph_is_one_isolated_node_per_track(song: Song) -> None:
     assert graph.timeline.seconds(1) == pytest.approx(60 / song.bpm)
     assert [node.name for node in graph.nodes] == [track.name for track in song.tracks]
     for node, track in zip(graph.nodes, song.tracks, strict=True):
-        assert isinstance(node, TrackNode)
-        assert node.gain_db == track.gain
+        assert isinstance(node, InstrumentNode)
+        assert node.gain == track.gain
         assert node.sound == track.sound
         assert node.notes == track.notes
         assert node.cc == track.cc
@@ -713,26 +713,26 @@ def test_instantaneous_order_is_deterministic_and_ties_break_by_name() -> None:
         instantaneous_order(["a", "b"], [], [("a", "b"), ("b", "a")])
 
 
-# Marks: a graph holds the author's marks and writes them only when there are any.
+# Regions: a graph holds the author's regions and writes them only when there are any.
 
 
-def test_a_graph_accepts_marks_and_rejects_anything_else() -> None:
-    marks = Marks({"parts": [Mark(0, 4, "intro")]})
-    assert Graph(120, (make_node(),), marks=marks).marks == marks
-    assert Graph(120, (make_node(),)).marks == Marks()
-    with pytest.raises(GraphError, match=r"Graph\.marks: must be Marks"):
-        Graph(120, (make_node(),), marks={"parts": []})  # ty: ignore[invalid-argument-type]
+def test_a_graph_accepts_regions_and_rejects_anything_else() -> None:
+    regions = Regions({"parts": [Region(0, 4, "intro")]})
+    assert Graph(120, (make_node(),), regions=regions).regions == regions
+    assert Graph(120, (make_node(),)).regions == Regions()
+    with pytest.raises(GraphError, match=r"Graph\.regions: must be Regions"):
+        Graph(120, (make_node(),), regions={"parts": []})  # ty: ignore[invalid-argument-type]
 
 
-def test_to_data_writes_marks_only_when_there_are_any() -> None:
+def test_to_data_writes_regions_only_when_there_are_any() -> None:
     plain = Graph(120, (make_node(),))
-    marked = Graph(120, (make_node(),), marks=Marks({"parts": [Mark(0, 4.5, "intro")]}))
+    marked = Graph(120, (make_node(),), regions=Regions({"parts": [Region(0, 4.5, "intro")]}))
 
-    assert "marks" not in plain.to_data()
-    assert plain.to_data() == Graph(120, (make_node(),), marks=Marks()).to_data()
-    assert list(marked.to_data()) == ["bpm", "mode", "nodes", "wires", "marks"]
-    assert marked.to_data()["marks"] == {"parts": [{"beat": 0, "end": 4.5, "text": "intro"}]}
-    assert {k: v for k, v in marked.to_data().items() if k != "marks"} == plain.to_data()
+    assert "regions" not in plain.to_data()
+    assert plain.to_data() == Graph(120, (make_node(),), regions=Regions()).to_data()
+    assert list(marked.to_data()) == ["bpm", "mode", "nodes", "wires", "regions"]
+    assert marked.to_data()["regions"] == {"parts": [{"start": 0, "end": 4.5, "text": "intro"}]}
+    assert {k: v for k, v in marked.to_data().items() if k != "regions"} == plain.to_data()
 
 
 # Typed nodes: one type per kind, so no node carries another kind's payload.
@@ -743,15 +743,15 @@ def test_a_graph_of_each_node_type_keeps_its_plain_data() -> None:
     graph = Graph(
         120,
         (
-            TrackNode(
+            InstrumentNode(
                 "lead",
                 sound="synth",
                 notes=(Note(0, 60.5, 1, 100),),
                 cc=(ControlChange(0, 1, 64),),
-                gain_db=-3,
+                gain=-3,
             ),
-            TrackNode("kit", sound="kit", notes=(Note(0, 36, 1, 90),), pitched=False),
-            EffectNode("wet", effect="reverb", gain_db=-6.0),
+            InstrumentNode("kit", sound="kit", notes=(Note(0, 36, 1, 90),), pitched=False),
+            EffectNode("wet", effect="reverb", gain=-6.0),
             DelayNode("late", delay_samples=240),
         ),
         (
@@ -767,27 +767,27 @@ def test_a_graph_of_each_node_type_keeps_its_plain_data() -> None:
         "nodes": [
             {
                 "name": "lead",
-                "kind": "track",
-                "gain_db": -3,
+                "kind": "instrument_track",
+                "gain": -3,
                 "sound": "synth",
                 "notes": [{"beat": 0, "pitch": 60.5, "length": 1, "velocity": 100}],
                 "cc": [{"beat": 0, "control": 1, "value": 64}],
             },
             {
                 "name": "kit",
-                "kind": "track",
-                "gain_db": 0,
+                "kind": "instrument_track",
+                "gain": 0,
                 "sound": "kit",
                 "notes": [{"beat": 0, "pitch": 36, "length": 1, "velocity": 90}],
                 "pitched": False,
             },
-            {"name": "wet", "kind": "effect", "gain_db": -6, "effect": "reverb"},
-            {"name": "late", "kind": "delay", "gain_db": 0, "delay_samples": 240},
+            {"name": "wet", "kind": "effect", "gain": -6, "effect": "reverb"},
+            {"name": "late", "kind": "delay", "gain": 0, "delay_samples": 240},
         ],
         "wires": [
-            {"from_name": "lead", "to_name": "wet", "kind": "audio", "gain_db": -3},
-            {"from_name": "kit", "to_name": "wet", "kind": "audio", "gain_db": 0},
-            {"from_name": "wet", "to_name": "late", "kind": "audio", "gain_db": 0},
+            {"from_name": "lead", "to_name": "wet", "kind": "audio", "gain": -3},
+            {"from_name": "kit", "to_name": "wet", "kind": "audio", "gain": 0},
+            {"from_name": "wet", "to_name": "late", "kind": "audio", "gain": 0},
         ],
     }
 
@@ -798,8 +798,12 @@ def test_a_node_type_takes_no_other_kinds_payload() -> None:
     with pytest.raises(TypeError):
         construct(DelayNode, name="late", delay_samples=5, effect="reverb")
     with pytest.raises(TypeError):
-        construct(TrackNode, name="lead", sound="serum", notes=NOTE, delay_samples=5)
-    assert (TrackNode.kind, EffectNode.kind, DelayNode.kind) == ("track", "effect", "delay")
+        construct(InstrumentNode, name="lead", sound="serum", notes=NOTE, delay_samples=5)
+    assert (InstrumentNode.kind, EffectNode.kind, DelayNode.kind) == (
+        "instrument_track",
+        "effect",
+        "delay",
+    )
 
 
 def test_a_graph_refuses_what_is_not_a_graph_node() -> None:
@@ -810,7 +814,7 @@ def test_a_graph_refuses_what_is_not_a_graph_node() -> None:
 
 def test_the_composer_api_has_no_untyped_node() -> None:
     assert not hasattr(poser, "Node")
-    assert {"TrackNode", "EffectNode", "DelayNode", "GraphNode"} <= set(poser.__all__)
+    assert {"InstrumentNode", "EffectNode", "DelayNode", "GraphNode"} <= set(poser.__all__)
 
 
 def test_incoming_returns_the_wires_into_a_node_in_declaration_order() -> None:
@@ -852,7 +856,7 @@ def test_a_graph_accepts_a_meter_and_rejects_anything_else() -> None:
 
 def test_to_data_writes_a_meter_only_when_there_is_one() -> None:
     plain = Graph(120, (make_node(),))
-    marks = Marks({"parts": [Mark(0, 4.5, "intro")]})
+    regions = Regions({"parts": [Region(0, 4.5, "intro")]})
     meter = Meter([MeterSpan(0, 7, 14), MeterSpan(14, 3.5)])
     metered = Graph(120, (make_node(),), meter=meter)
     assert "meter" not in plain.to_data()
@@ -863,5 +867,5 @@ def test_to_data_writes_a_meter_only_when_there_is_one() -> None:
         {"beat": 14, "bar": 3.5},
     ]
     assert {k: v for k, v in metered.to_data().items() if k != "meter"} == plain.to_data()
-    both = Graph(120, (make_node(),), marks=marks, meter=meter)
-    assert list(both.to_data()) == ["bpm", "mode", "nodes", "wires", "marks", "meter"]
+    both = Graph(120, (make_node(),), regions=regions, meter=meter)
+    assert list(both.to_data()) == ["bpm", "mode", "nodes", "wires", "regions", "meter"]

@@ -51,27 +51,28 @@ def build() -> Song:
 | `gain` | track, optional | decibels | -60 to 12 |
 | `cc` | track, optional | list of controller changes, in time order | |
 | `pitched` | track, optional | true or false | false for drums and other key-mapped sounds |
-| `beat` | note, controller change, mark, meter span | number | 0 or later |
+| `beat` | note, controller change, meter span | number | 0 or later |
+| `start` | region | number | 0 or later |
 | `pitch` | note | number | 0 to 127 |
 | `length` | note | beats | above 0 |
 | `velocity` | note | integer | 1 to 127 |
 | `control` | controller change | integer | 0 to 119 |
 | `value` | controller change | integer | 0 to 127 |
 | `shape` | controller change, optional | `step` or `linear` | |
-| `marks` | song, optional | layer names to lists of marks | lowercase letters, digits, `_`, `-`, starting with a letter or digit |
-| `end` | mark; meter span, optional | number | after `beat` |
-| `text` | mark | text | one line, no leading or trailing spaces |
-| `deliberate` | mark, optional | `true` or `false` | true when the label is intended despite the notes |
+| `regions` | song, optional | layer names to lists of regions | lowercase letters, digits, `_`, `-`, starting with a letter or digit |
+| `end` | region; meter span, optional | number | after `start` or `beat` |
+| `text` | region | text | one line, no leading or trailing spaces |
+| `deliberate` | region, optional | `true` or `false` | true when the label is intended despite the notes |
 | `meter` | song, optional | list of meter spans | in order without overlap |
 | `bar` | meter span | beats | at least 1 |
 
 A `step` holds until that controller's next change; `linear` ramps to it and needs a later one.
 
-Marks are the author's labels over spans of beats, in layers named for what they describe, such as
-`chords`, `key`, or `parts`. Marks in a layer are in order and do not overlap, and a gap means
-nothing was said there. Marks may extend past the last note; anything reading them stops at the
-song's end. Marks never change audio or readings. In Python, write
-`marks=Marks({"chords": [Mark(0, 4, "Am"), Mark(4, 8, "F")]})`. A configured vocabulary reads the
+Regions are the author's labels over spans of beats, in layers named for what they describe, such as
+`chords`, `key`, or `parts`. Regions in a layer are in order and do not overlap, and a gap means
+nothing was said there. Regions may extend past the last note; anything reading them stops at the
+song's end. Regions never change audio or readings. In Python, write
+`regions=Regions({"chords": [Region(0, 4, "Am"), Region(4, 8, "F")]})`. A configured vocabulary reads the
 layer with its name; see Framework readings.
 
 A song may declare its meter as spans, each giving the length of a bar in beats from its `beat`,
@@ -83,8 +84,8 @@ add no bar. The join happens within a span, so a span whose `end` sits on the la
 leaves a tail past it unmetered; leave the last span open to let a ringing tail join the last
 bar. Meter never changes audio. In Python, write
 `meter=Meter([MeterSpan(0, 7)])`. Bars are numbered from 1 across the song's spans, and
-`Meter.beat_of` gives the beat a bar starts on, for placing notes and marks by bar:
-`Mark(meter.beat_of(5), meter.beat_of(9), "Am")` covers bars 5 to 8. `read-song` prints these bar
+`Meter.beat_of` gives the beat a bar starts on, for placing notes and regions by bar:
+`Region(meter.beat_of(5), meter.beat_of(9), "Am")` covers bars 5 to 8. `read-song` prints these bar
 numbers.
 
 Track `effects` form a recipe chain: the first hears the track, each next hears its predecessor.
@@ -140,14 +141,14 @@ that run's wall time by design — and the summary line counts the same units ei
 
 Exit codes, for both `render-song` and `analyze-song`:
 - 0: everything passed.
-- 1: from `render-song`, a track did not end `rendered`; from `analyze-song`, a node or the mix
+- 1: from `render-song`, a node did not end `rendered`; from `analyze-song`, a node or the mix
   failed. The report says which.
 - 2: the song or `poser.toml` could not be read; the message names the problem.
 - 3: another run holds this song's lock; wait and rerun.
 
 ## Reading the analysis
 
-`uv run analyze-song <song> --json` mixes leaf stems with each leaf node's `gain_db` and prints
+`uv run analyze-song <song> --json` mixes leaf stems with each leaf node's `gain` and prints
 the report, which names the files it wrote: the mix, and a spectrogram per node and for the mix.
 A complete analysis keeps one record under `records/`, addressed by a digest of what it holds —
 the analysis definition, the mix key, and the song snapshot — so a comment-only edit or a renamed
@@ -198,7 +199,7 @@ progress stream. A completing analysis relinks `latest` as before.
 
 The report's `status` is `complete` when every node analyzed, and only then does it have a `mix`
 and images; otherwise it is `incomplete`, with no `mix` key. Every node has `name`, `kind`,
-`upstream`, `gain_db`, and `status`, and only the fields its status gives it:
+`upstream`, `gain`, and `status`, and only the fields its status gives it:
 
 - `analyzed`: `node_key`, `sound_key`, `measurements`, `defects`, and `spectrogram`.
 - `measured`, a readable node in an incomplete analysis, which draws no images: `node_key`,
@@ -215,11 +216,11 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | Field | Meaning |
 |---|---|
 | `record_key` | Digest addressing the record: the record schema version, the analysis definition, the mix key, and the song snapshot the record holds — its text digest and the song file's name — so a comment-only edit or a rename is a new record, and unchanged inputs reuse it |
-| `mix_key` | Digest of the mix's bytes: the leaf stems' unit keys in mix order and each leaf's `gain_db`; a complete report's only, since an incomplete analysis keeps no mix |
+| `mix_key` | Digest of the mix's bytes: the leaf stems' unit keys in mix order and each leaf's `gain`; a complete report's only, since an incomplete analysis keeps no mix |
 | `song_sha256` | Digest of the loaded song as the record writer serializes it; it differs from a hash of the source file |
-| `node_key` | Digest of the node's render input: for a track, its sound and the samples and events it plays; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain_db` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
+| `node_key` | Digest of the node's render input: for a track, its sound and the samples and events it plays; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
 | `sound_key` | Digest of the sound or recipe itself; it changes when a preset, saved sound file, or effect parameters change. Null for a delay or a sound that does not resolve |
-| `gain_db` | The node's terminal mix fader, in decibels |
+| `gain` | The node's terminal mix fader, in decibels |
 | `peak_dbfs` | Highest sample level, in dB relative to full scale |
 | `integrated_lufs` | Loudness over the whole song; null when the audio is too short to measure |
 | `bands_db` | Level in each frequency band, relative and uncalibrated |
@@ -230,7 +231,7 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | `path` | The mix's audio file, as a path relative to the record directory |
 
 Node measurements are of that node's own output: the sound as played, or the effect's output
-before its `gain_db`; mix measurements include leaf faders.
+before its `gain`; mix measurements include leaf faders.
 
 The bands are `sub` 20–60 Hz, `bass` 60–250 Hz, `low_mid` 250–500 Hz, `mid` 500–2000 Hz,
 `high_mid` 2000–6000 Hz, and `high` 6000–20000 Hz.
@@ -278,15 +279,15 @@ for manifest details, portability, and reproducibility limits.
 ## Routing
 
 With the script format enabled, `build()` may return a `Graph` of named nodes joined by `Wire`s.
-A `TrackNode` plays a sound and is a source, taking no incoming wires. An `EffectNode` names a
+An `InstrumentNode` plays a sound and is a source, taking no incoming wires. An `EffectNode` names a
 recipe from `poser.toml`. A `DelayNode` delays its summed inputs by `delay_samples`, with no dry
-signal. A node may feed many nodes. A wire carries `audio`, scaled by its `gain_db`, or `control`.
+signal. A node may feed many nodes. A wire carries `audio`, scaled by its `gain`, or `control`.
 A node accepts at most one control wire, and only if its recipe documents a control input (a
 sidechain duck, for example).
 
-The mix sums only leaf nodes (nodes without outgoing wires), applying each leaf's `gain_db`.
-A node's `gain_db` is a terminal mix fader: it does not scale outgoing audio. A bus feeding
-another node therefore needs wire `gain_db` to change that send's level, or an upstream gain
+The mix sums only leaf nodes (nodes without outgoing wires), applying each leaf's `gain`.
+A node's `gain` is a terminal mix fader: it does not scale outgoing audio. A bus feeding
+another node therefore needs wire `gain` to change that send's level, or an upstream gain
 processing effect to change the signal itself. Wire gain changes render inputs; node fader
 changes reuse stems. The mix itself is not a wire target.
 
@@ -295,20 +296,20 @@ authored. This example assumes recipes named `reverb` and `sum` in `poser.toml`,
 passthrough:
 
 ```python
-from poser import DelayNode, EffectNode, Graph, Meter, MeterSpan, TrackNode, Wire, notes
+from poser import DelayNode, EffectNode, Graph, InstrumentNode, Meter, MeterSpan, Wire, notes
 
 
 def build() -> Graph:
     return Graph(
         bpm=100,
         nodes=(
-            TrackNode("lead", sound="{first_instrument}", notes=notes([60], 0, 1, 100)),
+            InstrumentNode("lead", sound="{first_instrument}", notes=notes([60], 0, 1, 100)),
             DelayNode("pre", delay_samples=2400),
-            EffectNode("wet", effect="reverb", gain_db=-6),
-            EffectNode("dry", effect="sum", gain_db=-3),
+            EffectNode("wet", effect="reverb", gain=-6),
+            EffectNode("dry", effect="sum", gain=-3),
         ),
         wires=(
-            Wire("lead", "pre", "audio", gain_db=-12),
+            Wire("lead", "pre", "audio", gain=-12),
             Wire("pre", "wet", "audio"),
             Wire("lead", "dry", "audio"),
         ),
@@ -353,42 +354,42 @@ frameworks, and each framework's own section says what it reads.
 
 `uv run read-song <song>` first prints the song's meter, when it declares one: a `meter` block
 with a line for each metered stretch up to the song's end, such as `beats 0-84: 7-beat bars`.
-Every range of beats it then prints, for marks and for readings, names its bars when it starts on
+Every range of beats it then prints, for regions and for readings, names its bars when it starts on
 a bar's start, ends on a bar's end, and every beat between lies in a bar, as in
 `beats 84-112 (bars 13-19)` or `beats 112-116 (bar 20)`; any other range, such as one that
 crosses beats with no meter, prints beats only. A last bar that a remainder shorter than 0.25 beats
 joined runs past its bar line, and is also named by a range that ends on that line.
 
-It next prints each of the song's mark layers, up to the song's end, with
-each mark's text as written. A layer named like a configured vocabulary shows that vocabulary's
+It next prints each of the song's region layers, up to the song's end, with
+each region's text as written. A layer named like a configured vocabulary shows that vocabulary's
 reading of its labels, and other layers show as text; "Frameworks here" lists this workspace's
-vocabularies. Frameworks never see marks, so the authored and the inferred appear side by side.
+vocabularies. Frameworks never see regions, so the authored and the inferred appear side by side.
 
-A vocabulary may compare a mark's label with the notes inside the mark's span. `read-song` prints
-`warning: <detail>` under a mark the notes contradict and `unchecked: <reason>` under one it could
-not judge; a mark with neither line agreed, or belongs to a layer nothing checks. JSON carries
-each checked mark's result as `check`: `agrees`, `contradicts`, or `unchecked`, with the detail
+A vocabulary may compare a region's label with the notes inside the region's span. `read-song` prints
+`warning: <detail>` under a region the notes contradict and `unchecked: <reason>` under one it could
+not judge; a region with neither line agreed, or belongs to a layer nothing checks. JSON carries
+each checked region's result as `check`: `agrees`, `contradicts`, or `unchecked`, with the detail
 or reason as `detail`. Neither line changes the exit code. Each vocabulary's own section states
-its rule. Set `deliberate` on a mark whose label is intended despite the notes, as in
-`Mark(0, 4, "C", deliberate=True)`: the check still runs, and its warning becomes a
-`deliberate: <detail>` line. A `deliberate` mark the notes agree with, or one in a layer nothing
+its rule. Set `deliberate` on a region whose label is intended despite the notes, as in
+`Region(0, 4, "C", deliberate=True)`: the check still runs, and its warning becomes a
+`deliberate: <detail>` line. A `deliberate` region the notes agree with, or one in a layer nothing
 checks, says so on its `deliberate` line.
 
 It then prints each framework's reading, without loading plugins or touching renders. Repeat
 `--track <name>` to read only those pitched tracks (the default is every pitched track), and
-`--framework <name>` to use only those configured frameworks (the default is all). Every mark
+`--framework <name>` to use only those configured frameworks (the default is all). Every region
 is still shown, and `--track` narrows the notes a claim is checked against. `deliberate` answers
 the reading of the selected notes as a whole, every pitched track by default, and belongs on a
-mark the author stands by against all of them. A warning that appears only under `--track` is
-information about that part: fix the note if it is wrong, otherwise leave the mark as it is. `--json` prints the
-readings as JSON, with a `marks` object when the song has marks and, when it declares a meter, a
+region the author stands by against all of them. A warning that appears only under `--track` is
+information about that part: fix the note if it is wrong, otherwise leave the region as it is. `--json` prints the
+readings as JSON, with a `regions` object when the song has regions and, when it declares a meter, a
 `meter` list of the metered stretches, such as `{"beat": 0, "end": 84, "bar": 7}`; JSON carries
 no bar numbers. `--config` selects a workspace explicitly. Exit codes: 0 when every framework
 returned a reading, whatever its outcomes; 1 when a framework failed, printed as
-`<name>: error: <detail>`, or a vocabulary failed, printed as `<layer> marks: error: <detail>`;
+`<name>: error: <detail>`, or a vocabulary failed, printed as `<layer> regions: error: <detail>`;
 2 when the song or `poser.toml` cannot be read, a `--track` or `--framework` name is unknown or
-the track is unpitched, or a vocabulary rejects a label, naming the mark, such as
-`marks.chords[0]`.
+the track is unpitched, or a vocabulary rejects a label, naming the region, such as
+`regions.chords[0]`.
 
 `[adapters] frameworks` in `poser.toml` takes a preset name or a list of frameworks. The
 `western` preset, Western tonal harmony, is the default; `neutral` turns readings off. A preset
@@ -403,7 +404,7 @@ pins them.
 - `uv run render-song` and `uv run analyze-song`: render and analyze a song, as above.
 - `uv run prune-records`: keep a song's newest keyed records and delete the rest, as above.
 - `uv run piano-roll`: create an authored-note PNG with required `--output`, as above.
-- `uv run read-song`: show a song's marks and read its score through the configured frameworks,
+- `uv run read-song`: show a song's regions and read its score through the configured frameworks,
   as above.
 - `uv run list-sounds`: every sound a song can name, with a description.
 - `uv run check-instruments`: checks that each instrument loads and plays notes. An instrument

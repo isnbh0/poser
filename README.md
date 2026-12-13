@@ -47,7 +47,7 @@ to its record:
   "nodes": [
     {
       "name": "lead",
-      "gain_db": -3.0,
+      "gain": -3.0,
       "status": "analyzed",
       "measurements": {
         "peak_dbfs": -10.383672189873698,
@@ -131,7 +131,7 @@ instrument notes. The guide, `POSER.md`, is generated; run `uv run update-guide`
   `--instrument` and `--match`, and add `--json` for JSON.
 - `uv run piano-roll <song> --output <path.png>`: draw authored notes without plugins or audio;
   `--replace` replaces an existing PNG.
-- `uv run read-song <song>`: show the song's authored marks, such as its chords, and read its
+- `uv run read-song <song>`: show the song's authored regions, such as its chords, and read its
   authored notes through the configured frameworks, such as key reading, without plugins or
   audio; add `--json` for JSON.
 - `uv run render-song <song>`: render one aligned stem per track, rendering again only tracks

@@ -151,14 +151,14 @@ def late_start_s(samples: np.ndarray, performance: Performance) -> float | None:
 class Rendered:
     """A node with a stem: rendered this run, or found under its key when `cached`."""
 
-    track: NodeName
+    node: NodeName
     status: StemStatus
     peak_dbfs: float
     stem: Path
     cached: bool = False
 
     def __post_init__(self) -> None:
-        _require("Rendered", "track", self.track, NodeName)
+        _require("Rendered", "node", self.node, NodeName)
         _require("Rendered", "status", self.status, StemStatus)
         _finite("Rendered", "peak_dbfs", self.peak_dbfs)
         _require("Rendered", "stem", self.stem, Path)
@@ -169,20 +169,20 @@ class Rendered:
 class NotRendered:
     """A node left without a stem, and why."""
 
-    track: NodeName
+    node: NodeName
     status: SoundFailureStatus | SkipStatus | RenderFailureStatus
     detail: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.track, NodeName):
-            raise ValueError(f"NotRendered.track must be a NodeName, got {self.track!r}")
+        if not isinstance(self.node, NodeName):
+            raise ValueError(f"NotRendered.node must be a NodeName, got {self.node!r}")
         if not isinstance(self.status, SoundFailureStatus | SkipStatus | RenderFailureStatus):
             raise ValueError(f"NotRendered.status must be a failure status, got {self.status!r}")
         if not (isinstance(self.detail, str) and self.detail):
             raise ValueError(f"NotRendered.detail must be a non-empty str, got {self.detail!r}")
 
 
-type TrackResult = Rendered | NotRendered
+type NodeResult = Rendered | NotRendered
 
 
 def require_stem_format(renders: RenderStore, audio_files: AudioFiles) -> None:
@@ -243,7 +243,7 @@ class _RenderRun:
     force: bool
     notify: Notify
     scratch: Scratch
-    results: dict[NodeName, TrackResult] = field(default_factory=dict[NodeName, TrackResult])
+    results: dict[NodeName, NodeResult] = field(default_factory=dict[NodeName, NodeResult])
     workers: WorkerPool | None = None
     """The run's resolved pool: the caller's explicit one, else the registered factory's
     product, else None for the fresh one-shot path."""
@@ -283,7 +283,7 @@ def render_song(
     concurrency: int | None = None,
     workers: WorkerPool | None = None,
     workers_factory: Callable[[], WorkerPool] | None = None,
-) -> list[TrackResult]:
+) -> list[NodeResult]:
     """Render each unit whose key the store does not hold, or every unit if forced.
 
     The run's renders are served through `workers`, the caller's own pool, when given; else
@@ -342,7 +342,7 @@ def _render(
     concurrency: int | None = None,
     workers: WorkerPool | None = None,
     workers_factory: Callable[[], WorkerPool] | None = None,
-) -> tuple[list[TrackResult], RenderTiming]:
+) -> tuple[list[NodeResult], RenderTiming]:
     """Render inside a caller-owned song session; never acquire a second lock. Returns the
     results with the run's timing: the units it published, their audio's total length, and the
     run's wall time. A run that raises, or reports failed nodes, and publishes nothing relinks
@@ -430,7 +430,7 @@ def _render_all(run: _RenderRun, concurrency: int) -> list[tuple[Unit, float]]:
     ready = deque(index for index, count in enumerate(pending) if count == 0)
     timed: list[tuple[Unit, float]] = []
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        running: dict[Future[tuple[tuple[TrackResult, ...], float]], int] = {}
+        running: dict[Future[tuple[tuple[NodeResult, ...], float]], int] = {}
         while ready or running:
             while ready:
                 index = ready.popleft()
@@ -444,7 +444,7 @@ def _render_all(run: _RenderRun, concurrency: int) -> list[tuple[Unit, float]]:
                 results, seconds = future.result()
                 timed.append((run.plan.units[index], seconds))
                 for result in results:
-                    run.results[result.track] = result
+                    run.results[result.node] = result
                 for follower in dependents.pop(index, ()):
                     pending[follower] -= 1
                     if pending[follower] == 0:
@@ -452,7 +452,7 @@ def _render_all(run: _RenderRun, concurrency: int) -> list[tuple[Unit, float]]:
     return timed
 
 
-def _timed_unit(run: _RenderRun, unit: Unit) -> tuple[tuple[TrackResult, ...], float]:
+def _timed_unit(run: _RenderRun, unit: Unit) -> tuple[tuple[NodeResult, ...], float]:
     """One unit's job: its results, and the job's wall time. A sleeping retry of a late start
     holds this unit's executor slot, as it holds one worker; the run goes on without it."""
     began = perf_counter()
@@ -460,7 +460,7 @@ def _timed_unit(run: _RenderRun, unit: Unit) -> tuple[tuple[TrackResult, ...], f
     return results, perf_counter() - began
 
 
-def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
+def _render_unit(run: _RenderRun, unit: Unit) -> tuple[NodeResult, ...]:
     """Return one result per node of the unit, in the unit's node order.
 
     Safe beside any other unit's job: a planned unit renders under its key's lock, so units
@@ -483,7 +483,7 @@ def _render_unit(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...]:
         return _render_input(run, unit)
 
 
-def _render_input(run: _RenderRun, unit: Planned) -> tuple[TrackResult, ...]:
+def _render_input(run: _RenderRun, unit: Planned) -> tuple[NodeResult, ...]:
     """Render one planned unit whose upstream stems are ready, under its key's lock."""
     stored = _find(run, unit.key)
     current = not run.force or unit.key in run.published
@@ -543,7 +543,7 @@ def _publish(
     outputs: tuple[Audio, ...],
     *,
     seconds: float,
-) -> tuple[TrackResult, ...]:
+) -> tuple[NodeResult, ...]:
     """Write a unit's finished renders as its stems, publish them under its key, and report them.
 
     Bytes under a key never change: identical stems are a no-op and different ones are refused by
@@ -569,7 +569,7 @@ def _publish(
     )
 
 
-def _upstream_skips(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...] | None:
+def _upstream_skips(run: _RenderRun, unit: Unit) -> tuple[NodeResult, ...] | None:
     """Fail the unit naming its unmet upstream, or return None when every upstream has a stem.
 
     A node with an upstream outside the unit that produced no stem names that upstream; any other
@@ -597,7 +597,7 @@ def _upstream_skips(run: _RenderRun, unit: Unit) -> tuple[TrackResult, ...] | No
     )
 
 
-def _cached(nodes: tuple[NodeName, ...], stored: StoredUnit) -> tuple[TrackResult, ...]:
+def _cached(nodes: tuple[NodeName, ...], stored: StoredUnit) -> tuple[NodeResult, ...]:
     """Return every node's result from the unit the store holds under its key."""
     return tuple(
         Rendered(name, meta.status, meta.peak_dbfs, stored.stem_path(index), cached=True)

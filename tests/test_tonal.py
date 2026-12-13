@@ -24,7 +24,7 @@ from poser.adapters.tonal import (
     NO_FIT,
     SILENCE,
     TOO_FEW,
-    KeyMark,
+    KeyRegion,
     KeyVocabulary,
     TonalKey,
     create_key,
@@ -370,7 +370,7 @@ def test_the_guide_states_every_reason() -> None:
         assert reason in text
 
 
-# The key vocabulary: stated keys in a `key` mark layer.
+# The key vocabulary: stated keys in a `key` region layer.
 
 KEY_REASON = (
     "must be a tonic A to G with optional # or b, then major, minor, dorian, phrygian, lydian, "
@@ -417,7 +417,7 @@ def test_the_key_guide_names_every_mode() -> None:
 @pytest.mark.parametrize(("text", "tonic", "mode"), KEY_GRID)
 def test_the_key_vocabulary_parses_every_tonic_and_mode(text: str, tonic: int, mode: str) -> None:
     parsed = KeyVocabulary().parse(text)
-    assert isinstance(parsed, KeyMark)
+    assert isinstance(parsed, KeyRegion)
     assert (parsed.tonic, parsed.mode) == (tonic, mode)
 
 
@@ -426,7 +426,7 @@ def test_the_key_vocabulary_parses_every_tonic_and_mode(text: str, tonic: int, m
 )
 def test_accidentals_wrap_around_the_octave(text: str, tonic: int) -> None:
     parsed = KeyVocabulary().parse(text)
-    assert isinstance(parsed, KeyMark)
+    assert isinstance(parsed, KeyRegion)
     assert parsed.tonic == tonic
 
 
@@ -460,42 +460,42 @@ def test_a_parsed_key_describes_itself_as_a_label_it_parses_back(
 ) -> None:
     vocabulary = KeyVocabulary()
     parsed = vocabulary.parse(text)
-    assert isinstance(parsed, KeyMark)
+    assert isinstance(parsed, KeyRegion)
     assert vocabulary.parse(parsed.describe()) == parsed
 
 
-def test_a_key_mark_writes_its_name_tonic_and_mode() -> None:
-    mark = KeyMark(9, "minor")
-    assert mark.describe() == "A minor"
-    assert mark.to_data() == {"key": "A minor", "tonic": 9, "mode": "minor"}
-    assert KeyMark(10, "major").describe() == "A# major"
-    assert KeyMark(2, "dorian").describe() == "D dorian"
-    assert KeyMark(2, "dorian").to_data() == {"key": "D dorian", "tonic": 2, "mode": "dorian"}
+def test_a_key_region_writes_its_name_tonic_and_mode() -> None:
+    region = KeyRegion(9, "minor")
+    assert region.describe() == "A minor"
+    assert region.to_data() == {"key": "A minor", "tonic": 9, "mode": "minor"}
+    assert KeyRegion(10, "major").describe() == "A# major"
+    assert KeyRegion(2, "dorian").describe() == "D dorian"
+    assert KeyRegion(2, "dorian").to_data() == {"key": "D dorian", "tonic": 2, "mode": "dorian"}
 
 
 @pytest.mark.parametrize(
     ("tonic", "mode", "message"),
     [
-        (-1, "major", "KeyMark.tonic"),
-        (12, "major", "KeyMark.tonic"),
-        (1.0, "major", "KeyMark.tonic"),
-        (True, "major", "KeyMark.tonic"),
-        ("C", "major", "KeyMark.tonic"),
-        (0, "Major", "KeyMark.mode"),
-        (0, "ionian", "KeyMark.mode"),
-        (0, "harmonic_minor", "KeyMark.mode"),
+        (-1, "major", "KeyRegion.tonic"),
+        (12, "major", "KeyRegion.tonic"),
+        (1.0, "major", "KeyRegion.tonic"),
+        (True, "major", "KeyRegion.tonic"),
+        ("C", "major", "KeyRegion.tonic"),
+        (0, "Major", "KeyRegion.mode"),
+        (0, "ionian", "KeyRegion.mode"),
+        (0, "harmonic_minor", "KeyRegion.mode"),
     ],
 )
-def test_a_key_mark_validates_like_a_tonal_key(tonic: object, mode: object, message: str) -> None:
+def test_a_key_region_validates_like_a_tonal_key(tonic: object, mode: object, message: str) -> None:
     with pytest.raises(ValueError, match=message):
-        KeyMark(tonic, mode)  # ty: ignore[invalid-argument-type]
-    with pytest.raises(ValueError, match=message.replace("KeyMark", "TonalKey")):
+        KeyRegion(tonic, mode)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match=message.replace("KeyRegion", "TonalKey")):
         TonalKey(tonic, mode, 0.9, 0.0)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("mode", [mode for mode in KEY_MODES if mode not in ("major", "minor")])
-def test_a_key_mark_accepts_a_mode_a_tonal_key_refuses(mode: str) -> None:
-    assert KeyMark(0, mode).mode == mode  # ty: ignore[invalid-argument-type]
+def test_a_key_region_accepts_a_mode_a_tonal_key_refuses(mode: str) -> None:
+    assert KeyRegion(0, mode).mode == mode  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="must be major or minor"):
         TonalKey(0, mode, 0.9, 0.0)  # ty: ignore[invalid-argument-type]
 
@@ -507,7 +507,7 @@ def test_the_key_factory_builds_a_vocabulary_and_takes_no_options() -> None:
     assert isinstance(vocabulary, Vocabulary)
     assert vocabulary.name == "key"
     assert vocabulary.guide == KEY_GUIDE
-    assert vocabulary.guide.startswith("## Key marks")
+    assert vocabulary.guide.startswith("## Key regions")
     with pytest.raises(ConfigError, match="'window_beats'"):
         create_key({"window_beats": 8}, context)
 
@@ -577,7 +577,7 @@ def test_the_default_tonal_songs_are_pinned() -> None:
     digest = hashlib.sha256()
     for seed in SEEDS:
         digest.update(repr(tonal_song(seed)).encode())
-    assert digest.hexdigest() == "10208a797778f839a6fe805d07f7f49091a20bc2f04306a83ef12ff2b2f42ed9"
+    assert digest.hexdigest() == "f37a8fabc2ae81b9483ca2886b37d6e7c76e6be0dca7d053425ffd7415608cff"
     assert tonal_song(5, 4) == tonal_song(5)
     song, _ = tonal_song(5, 7)
     assert ScoreRequest.default(song.graph()).end == 4 * 4 * 7

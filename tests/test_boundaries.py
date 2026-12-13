@@ -535,7 +535,7 @@ def test_the_file_change_check_can_fail(tmp_path: Path, call: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "call", ["text.replace('a', 'b')", "dataclasses.replace(song, marks=())", "items.remove(x)"]
+    "call", ["text.replace('a', 'b')", "dataclasses.replace(song, regions=())", "items.remove(x)"]
 )
 def test_the_file_change_check_passes_other_calls(tmp_path: Path, call: str) -> None:
     (tmp_path / "good.py").write_text(f"{call}\n", encoding="utf-8", newline="\n")
@@ -573,20 +573,20 @@ def test_the_showcase_states_its_chords() -> None:
     from fakes import adapter_context
 
     from poser.adapters.chords import Chord, create_chords
-    from poser.core.interpreting import interpret_marks
+    from poser.core.interpreting import interpret_regions
     from poser.core.reading import ParsedLayer, ScoreRequest
     from poser.reference_setups.surge.showcase import build
 
     song = build()
-    chords = song.marks.layers["chords"]
+    chords = song.regions.layers["chords"]
     assert len(chords) == 16
-    assert (chords[0].beat, chords[-1].end) == (0, 64)
+    assert (chords[0].start, chords[-1].end) == (0, 64)
     root = Path()
-    layer = interpret_marks(
+    layer = interpret_regions(
         ScoreRequest.default(song.graph()), [create_chords({}, adapter_context(root, root, root))]
     ).layers["chords"]
     assert isinstance(layer, ParsedLayer)
-    values = [parsed.value for parsed in layer.marks]
+    values = [parsed.value for parsed in layer.regions]
     assert len(values) == 16
     assert values[:4] == [
         Chord(9, "min", 9),
@@ -594,26 +594,26 @@ def test_the_showcase_states_its_chords() -> None:
         Chord(0, "maj", 0),
         Chord(7, "maj", 7),
     ]
-    assert layer.marks[-1].mark.end == 63.5
+    assert layer.regions[-1].region.end == 63.5
 
 
 def test_the_showcase_states_its_key() -> None:
     from fakes import adapter_context
 
-    from poser.adapters.tonal import KeyMark, create_key
-    from poser.core.interpreting import interpret_marks
+    from poser.adapters.tonal import KeyRegion, create_key
+    from poser.core.interpreting import interpret_regions
     from poser.core.reading import ParsedLayer, ScoreRequest
     from poser.reference_setups.surge.showcase import build
 
     song = build()
-    (mark,) = song.marks.layers["key"]
-    assert (mark.beat, mark.end, mark.text) == (0, 64, "A minor")
+    (region,) = song.regions.layers["key"]
+    assert (region.start, region.end, region.text) == (0, 64, "A minor")
     root = Path()
-    layer = interpret_marks(
+    layer = interpret_regions(
         ScoreRequest.default(song.graph()), [create_key({}, adapter_context(root, root, root))]
     ).layers["key"]
     assert isinstance(layer, ParsedLayer)
-    assert [parsed.value for parsed in layer.marks] == [KeyMark(9, "minor")]
+    assert [parsed.value for parsed in layer.regions] == [KeyRegion(9, "minor")]
 
 
 SAMPLE_RATE_ARITHMETIC = {

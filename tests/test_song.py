@@ -6,12 +6,12 @@ from typing import cast
 
 import pytest
 
-from poser.core.graph import EffectNode, Graph, TrackNode, Wire
+from poser.core.graph import EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import check_effect_recipes
-from poser.core.marks import NO_MARKS, Mark, Marks
 from poser.core.meter import NO_METER, Meter, MeterSpan
 from poser.core.music import chord, notes, pitch, scale, swing
 from poser.core.names import Identifier, TrackName
+from poser.core.regions import NO_REGIONS, Region, Regions
 from poser.core.song import (
     ControlChange,
     Note,
@@ -613,14 +613,14 @@ def test_song_graph_compiles_and_is_frozen() -> None:
     assert [node.name for node in graph.nodes] == ["lead", "pad"]
     assert graph.bpm == song.bpm
     assert graph.wires == ()
-    node = graph.track_nodes[0]
-    assert node.gain_db == song.tracks[0].gain
+    node = graph.instrument_nodes[0]
+    assert node.gain == song.tracks[0].gain
     assert node.notes == song.tracks[0].notes
     # No mutable state is aliased: the graph holds tuples, and the node refuses assignment.
     assert isinstance(graph.nodes, tuple)
     assert isinstance(node.notes, tuple)
     with pytest.raises(FrozenInstanceError):
-        node.gain_db = 3.0  # ty: ignore[invalid-assignment]
+        node.gain = 3.0  # ty: ignore[invalid-assignment]
     with pytest.raises(FrozenInstanceError):
         graph.nodes = ()  # ty: ignore[invalid-assignment]
 
@@ -697,17 +697,17 @@ def test_a_chain_compiles_in_series_with_the_fader_on_its_leaf() -> None:
     graph = chain_song("drive", "crush").graph()
 
     assert [node.name for node in graph.nodes] == ["bass", "bass.drive", "bass.crush"]
-    assert [node.kind for node in graph.nodes] == ["track", "effect", "effect"]
-    assert [node.gain_db for node in graph.nodes] == [0.0, 0.0, -6.0]
-    assert [(w.from_name, w.to_name, w.kind, w.gain_db) for w in graph.wires] == [
+    assert [node.kind for node in graph.nodes] == ["instrument_track", "effect", "effect"]
+    assert [node.gain for node in graph.nodes] == [0.0, 0.0, -6.0]
+    assert [(w.from_name, w.to_name, w.kind, w.gain) for w in graph.wires] == [
         ("bass", "bass.drive", "audio", 0.0),
         ("bass.drive", "bass.crush", "audio", 0.0),
     ]
     assert graph.nodes[1:] == (
         EffectNode("bass.drive", effect="drive"),
-        EffectNode("bass.crush", effect="crush", gain_db=-6.0),
+        EffectNode("bass.crush", effect="crush", gain=-6.0),
     )
-    assert graph.track_nodes[0].sound == "serum"
+    assert graph.instrument_nodes[0].sound == "serum"
 
 
 def test_a_track_without_effects_compiles_as_before() -> None:
@@ -716,7 +716,7 @@ def test_a_track_without_effects_compiles_as_before() -> None:
 
     assert [node.name for node in graph.nodes] == ["bass"]
     assert graph.wires == ()
-    assert graph.nodes[0].gain_db == -6.0
+    assert graph.nodes[0].gain == -6.0
 
 
 def test_repeated_recipe_instances_take_ordinals() -> None:
@@ -750,7 +750,7 @@ def test_two_tracks_chains_stay_distinct_and_the_compile_is_deterministic() -> N
 
 def graph_song() -> Graph:
     """A direct-frontend graph: a lead into one drive, as its author named every node."""
-    lead = TrackNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))
+    lead = InstrumentNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))
     drive = EffectNode("lead.drive", effect="drive")
     return Graph(120, (lead, drive), (Wire("lead", "lead.drive", "audio"),))
 
@@ -885,7 +885,7 @@ def test_a_compiled_graph_carries_pitched_on_the_track_node() -> None:
 
     graph = song.graph()
 
-    assert [(node.name, node.pitched) for node in graph.track_nodes] == [
+    assert [(node.name, node.pitched) for node in graph.instrument_nodes] == [
         ("lead", True),
         ("kit", False),
     ]
@@ -893,29 +893,29 @@ def test_a_compiled_graph_carries_pitched_on_the_track_node() -> None:
     assert "pitched" not in graph.to_data()["nodes"][0]
 
 
-# Marks: no law ties them to the notes, compiled graphs drop them, and YAML carries them.
+# Regions: no law ties them to the notes, compiled graphs drop them, and YAML carries them.
 
 
-def one_track_song(marks: Marks = NO_MARKS) -> Song:
+def one_track_song(regions: Regions = NO_REGIONS) -> Song:
     """A song whose last beat is 4."""
-    return Song(100, (Track("lead", "serum", (Note(0, 60, 4, 90),)),), marks=marks)
+    return Song(100, (Track("lead", "serum", (Note(0, 60, 4, 90),)),), regions=regions)
 
 
 @pytest.mark.parametrize("beat", [0, 3.5, 100])
-def test_marks_may_start_anywhere_after_the_song_starts(beat: float) -> None:
-    song = one_track_song(Marks({"parts": [Mark(beat, beat + 8, "x")]}))
-    assert song.marks.layers["parts"][0].beat == beat
+def test_regions_may_start_anywhere_after_the_song_starts(beat: float) -> None:
+    song = one_track_song(Regions({"parts": [Region(beat, beat + 8, "x")]}))
+    assert song.regions.layers["parts"][0].start == beat
 
 
-def test_a_song_rejects_marks_that_are_not_marks() -> None:
-    with pytest.raises(SongError, match=r"Song\.marks: must be Marks"):
-        Song(100, one_track_song().tracks, marks={"parts": []})  # ty: ignore[invalid-argument-type]
+def test_a_song_rejects_regions_that_are_not_regions() -> None:
+    with pytest.raises(SongError, match=r"Song\.regions: must be Regions"):
+        Song(100, one_track_song().tracks, regions={"parts": []})  # ty: ignore[invalid-argument-type]
 
 
-def test_compiled_graphs_carry_the_songs_marks() -> None:
-    marks = Marks({"parts": [Mark(0, 4, "intro")]})
-    song = one_track_song(marks)
-    assert song.graph().marks == marks
+def test_compiled_graphs_carry_the_songs_regions() -> None:
+    regions = Regions({"parts": [Region(0, 4, "intro")]})
+    song = one_track_song(regions)
+    assert song.graph().regions == regions
     assert song.graph() != one_track_song().graph()
 
 
@@ -923,118 +923,124 @@ def two_layer_song() -> Song:
     return Song(
         helper_song().bpm,
         helper_song().tracks,
-        marks=Marks(
+        regions=Regions(
             {
-                "chords": [Mark(0, 4, "Am"), Mark(4, 8.5, "F/C")],
-                "parts": [Mark(0, 2, "intro"), Mark(6, 100, "verse")],
+                "chords": [Region(0, 4, "Am"), Region(4, 8.5, "F/C")],
+                "parts": [Region(0, 2, "intro"), Region(6, 100, "verse")],
             }
         ),
     )
 
 
-def test_songs_with_marks_round_trip_through_parse_song() -> None:
+def test_songs_with_regions_round_trip_through_parse_song() -> None:
     song = two_layer_song()
     data = song_to_data(song)
-    assert list(data) == ["bpm", "tracks", "marks"]
-    assert data["marks"]["chords"][1] == {"beat": 4, "end": 8.5, "text": "F/C"}
+    assert list(data) == ["bpm", "tracks", "regions"]
+    assert data["regions"]["chords"][1] == {"start": 4, "end": 8.5, "text": "F/C"}
     assert parse_song(data) == song
 
 
-def test_songs_without_marks_write_no_marks_key() -> None:
+def test_songs_without_regions_write_no_regions_key() -> None:
     data = song_to_data(helper_song())
-    assert "marks" not in data
-    assert data == {k: v for k, v in song_to_data(two_layer_song()).items() if k != "marks"}
+    assert "regions" not in data
+    assert data == {k: v for k, v in song_to_data(two_layer_song()).items() if k != "regions"}
 
 
-def test_a_deliberate_mark_round_trips_through_parse_song() -> None:
-    marks = Marks({"chords": [Mark(0, 4, "Am"), Mark(4, 8, "C", deliberate=True)]})
-    song = Song(helper_song().bpm, helper_song().tracks, marks=marks)
+def test_a_deliberate_region_round_trips_through_parse_song() -> None:
+    regions = Regions({"chords": [Region(0, 4, "Am"), Region(4, 8, "C", deliberate=True)]})
+    song = Song(helper_song().bpm, helper_song().tracks, regions=regions)
 
     data = song_to_data(song)
 
-    assert data["marks"]["chords"] == [
-        {"beat": 0, "end": 4, "text": "Am"},
-        {"beat": 4, "end": 8, "text": "C", "deliberate": True},
+    assert data["regions"]["chords"] == [
+        {"start": 0, "end": 4, "text": "Am"},
+        {"start": 4, "end": 8, "text": "C", "deliberate": True},
     ]
     assert parse_song(data) == song
-    assert song.graph().marks == marks
+    assert song.graph().regions == regions
 
 
 def test_a_false_deliberate_flag_reads_as_an_unset_one() -> None:
-    data = with_marks({"chords": [{**MARK, "deliberate": False}]})
+    data = with_regions({"chords": [{**MARK, "deliberate": False}]})
 
-    assert parse_song(data).marks == Marks({"chords": [Mark(0, 4, "Am")]})
+    assert parse_song(data).regions == Regions({"chords": [Region(0, 4, "Am")]})
 
 
 def test_a_song_without_the_flag_writes_the_data_it_always_did() -> None:
-    assert song_to_data(two_layer_song())["marks"] == {
+    assert song_to_data(two_layer_song())["regions"] == {
         "chords": [
-            {"beat": 0, "end": 4, "text": "Am"},
-            {"beat": 4, "end": 8.5, "text": "F/C"},
+            {"start": 0, "end": 4, "text": "Am"},
+            {"start": 4, "end": 8.5, "text": "F/C"},
         ],
         "parts": [
-            {"beat": 0, "end": 2, "text": "intro"},
-            {"beat": 6, "end": 100, "text": "verse"},
+            {"start": 0, "end": 2, "text": "intro"},
+            {"start": 6, "end": 100, "text": "verse"},
         ],
     }
 
 
-def with_marks(marks: object) -> dict[str, object]:
-    return {**valid_song(), "marks": marks}
+def with_regions(regions: object) -> dict[str, object]:
+    return {**valid_song(), "regions": regions}
 
 
-MARK = {"beat": 0, "end": 4, "text": "Am"}
+MARK = {"start": 0, "end": 4, "text": "Am"}
 
 
 @pytest.mark.parametrize(
-    ("marks", "problem"),
+    ("regions", "problem"),
     [
-        ([MARK], "marks: must be a mapping of layer names to marks"),
-        ({"chords": MARK}, "marks.chords: must be a list of marks"),
-        ({"chords": []}, "marks.chords: must list at least one mark"),
-        ({"chords": ["Am"]}, "marks.chords[0]: must be a mapping"),
-        ({"chords": [{"beat": 0, "text": "Am"}]}, "marks.chords[0]: missing key 'end'"),
-        ({"chords": [{"beat": -1, "text": "Am"}]}, "marks.chords[0].beat: must not be negative"),
-        ({"chords": [{**MARK, "bass": 1}]}, "marks.chords[0]: unknown key 'bass'"),
-        ({"chords": [{**MARK, "text": 7}]}, "marks.chords[0].text: must be text; quote numbers"),
-        ({"chords": [{**MARK, "text": True}]}, "marks.chords[0].text: must be text"),
-        ({"chords": [{**MARK, "end": 0}]}, "marks.chords[0].end: must be after beat"),
+        ([MARK], "regions: must be a mapping of layer names to regions"),
+        ({"chords": MARK}, "regions.chords: must be a list of regions"),
+        ({"chords": []}, "regions.chords: must list at least one region"),
+        ({"chords": ["Am"]}, "regions.chords[0]: must be a mapping"),
+        ({"chords": [{"start": 0, "text": "Am"}]}, "regions.chords[0]: missing key 'end'"),
+        (
+            {"chords": [{"start": -1, "text": "Am"}]},
+            "regions.chords[0].start: must not be negative",
+        ),
+        ({"chords": [{**MARK, "bass": 1}]}, "regions.chords[0]: unknown key 'bass'"),
+        ({"chords": [{**MARK, "text": 7}]}, "regions.chords[0].text: must be text; quote numbers"),
+        ({"chords": [{**MARK, "text": True}]}, "regions.chords[0].text: must be text"),
+        ({"chords": [{**MARK, "end": 0}]}, "regions.chords[0].end: must be after start"),
         (
             {"chords": [{**MARK, "deliberate": "yes"}]},
-            "marks.chords[0].deliberate: must be true or false, got 'yes'",
+            "regions.chords[0].deliberate: must be true or false, got 'yes'",
         ),
-        ({"chords": [{**MARK, "deliberate": 1}]}, "marks.chords[0].deliberate: must be true"),
+        ({"chords": [{**MARK, "deliberate": 1}]}, "regions.chords[0].deliberate: must be true"),
         (
-            {"chords": [MARK, {**MARK, "beat": 3, "end": 5}]},
-            "marks.chords[1]: must start at or after the previous mark's end, beat 4, got beat 3",
+            {"chords": [MARK, {**MARK, "start": 3, "end": 5}]},
+            (
+                "regions.chords[1]: must start at or after the previous region's end, "
+                "beat 4, got beat 3"
+            ),
         ),
-        ({"Chords": [MARK]}, "marks.Chords: layer names are lowercase letters"),
-        ({1: [MARK]}, "marks.1: layer names are lowercase letters"),
-        ({"": [MARK]}, "marks.'': layer names are lowercase letters"),
-        ({"a b": [MARK]}, "marks.'a b': layer names are lowercase letters"),
+        ({"Chords": [MARK]}, "regions.Chords: layer names are lowercase letters"),
+        ({1: [MARK]}, "regions.1: layer names are lowercase letters"),
+        ({"": [MARK]}, "regions.'': layer names are lowercase letters"),
+        ({"a b": [MARK]}, "regions.'a b': layer names are lowercase letters"),
     ],
 )
-def test_yaml_marks_problems_name_their_path(marks: object, problem: str) -> None:
+def test_yaml_regions_problems_name_their_path(regions: object, problem: str) -> None:
     with pytest.raises(SongError) as error:
-        parse_song(with_marks(marks))
+        parse_song(with_regions(regions))
     assert any(p.startswith(problem) for p in error.value.problems), error.value.problems
 
 
-def test_every_broken_mark_is_reported_at_once() -> None:
-    marks = {
-        "chords": [{"beat": 0, "end": 4}, {**MARK, "text": " Am"}],
+def test_every_broken_region_is_reported_at_once() -> None:
+    regions = {
+        "chords": [{"start": 0, "end": 4}, {**MARK, "text": " Am"}],
         "Parts": [MARK],
-        "key": [MARK, {**MARK, "beat": 1}],
+        "key": [MARK, {**MARK, "start": 1}],
     }
     with pytest.raises(SongError) as error:
-        parse_song({**with_marks(marks), "bpm": 0})
+        parse_song({**with_regions(regions), "bpm": 0})
     paths = [problem.split(":")[0] for problem in error.value.problems]
     assert paths == [
         "bpm",
-        "marks.chords[0]",
-        "marks.chords[1].text",
-        "marks.Parts",
-        "marks.key[1]",
+        "regions.chords[0]",
+        "regions.chords[1].text",
+        "regions.Parts",
+        "regions.key[1]",
     ]
 
 
@@ -1066,8 +1072,8 @@ def test_a_song_with_a_meter_round_trips_through_parse_song() -> None:
     assert list(data) == ["bpm", "tracks", "meter"]
     assert data["meter"] == [{"beat": 0, "end": 84, "bar": 7}, {"beat": 84, "bar": 3.5}]
     assert parse_song(data) == song
-    both = Song(song.bpm, song.tracks, marks=two_layer_song().marks, meter=song.meter)
-    assert list(song_to_data(both)) == ["bpm", "tracks", "marks", "meter"]
+    both = Song(song.bpm, song.tracks, regions=two_layer_song().regions, meter=song.meter)
+    assert list(song_to_data(both)) == ["bpm", "tracks", "regions", "meter"]
     assert parse_song(song_to_data(both)) == both
 
 

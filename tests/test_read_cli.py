@@ -1,4 +1,4 @@
-"""`read-song`: marks and readings in text and JSON, exit codes, and no instrument built."""
+"""`read-song`: regions and readings in text and JSON, exit codes, and no instrument built."""
 
 import json
 from collections.abc import Sequence
@@ -29,11 +29,11 @@ def track(
 
 
 def write(
-    path: Path, *tracks: dict[str, object], marks: object = None, meter: object = None
+    path: Path, *tracks: dict[str, object], regions: object = None, meter: object = None
 ) -> Path:
     data: dict[str, object] = {"bpm": 60, "tracks": list(tracks)}
-    if marks is not None:
-        data["marks"] = marks
+    if regions is not None:
+        data["regions"] = regions
     if meter is not None:
         data["meter"] = meter
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8", newline="\n")
@@ -193,7 +193,7 @@ def test_a_range_names_bars_only_when_every_beat_in_it_lies_in_a_bar() -> None:
 def test_a_range_names_a_last_bar_that_a_sliver_joined() -> None:
     bars = Meter([MeterSpan(0, 4)]).bars(176.0036)
     assert read._span(160, 176.0036, bars) == "beats 160-176.0036 (bars 41-44)"
-    # A mark placed by bar ends on the bar line the sliver runs past.
+    # A region placed by bar ends on the bar line the sliver runs past.
     assert read._span(172, 176, bars) == "beats 172-176 (bar 44)"
     assert read._span(172, 175, bars) == "beats 172-175"
 
@@ -206,14 +206,14 @@ def test_a_range_matches_bars_whose_beats_print_the_same() -> None:
     assert read._span(3.31, 6.6, bars) == "beats 3.31-6.6"
 
 
-# Marks
+# Regions
 
 CHORDS = [
-    {"beat": 0, "end": 4, "text": "Am"},
-    {"beat": 4, "end": 8, "text": "F/A"},
-    {"beat": 24, "end": 32, "text": "G7"},
+    {"start": 0, "end": 4, "text": "Am"},
+    {"start": 4, "end": 8, "text": "F/A"},
+    {"start": 24, "end": 32, "text": "G7"},
 ]
-PARTS = [{"beat": 0, "end": 16, "text": "opening"}, {"beat": 16, "end": 27.5, "text": "lift"}]
+PARTS = [{"start": 0, "end": 16, "text": "opening"}, {"start": 16, "end": 27.5, "text": "lift"}]
 
 
 def marked(workspace: CommandWorkspace, chords: object = CHORDS) -> Path:
@@ -222,7 +222,7 @@ def marked(workspace: CommandWorkspace, chords: object = CHORDS) -> Path:
         workspace.root / "marked.yaml",
         track("keys", CADENCE + raised),
         track("bass", [(0, 48, 2), (4, 43, 2), (16, 54, 2), (20, 49, 2)]),
-        marks={"chords": chords, "parts": PARTS},
+        regions={"chords": chords, "parts": PARTS},
     )
 
 
@@ -236,7 +236,7 @@ TONAL_TEXT = (
 )
 
 
-# Exactly what `read-song --json` printed for the `song` fixture before songs had marks.
+# Exactly what `read-song --json` printed for the `song` fixture before songs had regions.
 TONAL_JSON = {
     "end": 27,
     "tracks": ["keys", "bass"],
@@ -273,46 +273,46 @@ TONAL_JSON = {
 }
 
 
-def test_marks_print_above_the_readings(
+def test_regions_print_above_the_readings(
     workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert read.main([str(marked(workspace))]) == 0
 
     assert capsys.readouterr().out == (
-        "chords marks (chords vocabulary)\n"
+        "chords regions (chords vocabulary)\n"
         "  beats 0-4: Am\n"
         "  beats 4-8: F/A\n"
         f"    warning: {F_A_DETAIL}\n"
         "  beats 24-27: G7\n"
         f"    warning: {G7_DETAIL}\n"
-        "parts marks (text)\n"
+        "parts regions (text)\n"
         "  beats 0-16: opening\n"
         "  beats 16-27: lift\n" + TONAL_TEXT
     )
 
 
-def test_options_show_every_mark(
+def test_options_show_every_region(
     workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert read.main([str(marked(workspace)), "--track", "keys", "--framework", "tonal"]) == 0
 
     out = capsys.readouterr().out
-    assert out.startswith("chords marks (chords vocabulary)\n")
-    assert "parts marks (text)\n" in out
+    assert out.startswith("chords regions (chords vocabulary)\n")
+    assert "parts regions (text)\n" in out
 
 
-def test_json_adds_the_marks(
+def test_json_adds_the_regions(
     workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert read.main([str(marked(workspace)), "--json"]) == 0
 
     data = json_object(json.loads(capsys.readouterr().out))
     assert data is not None
-    assert list(data) == ["end", "tracks", "frameworks", "marks"]
-    assert data["marks"] == {
+    assert list(data) == ["end", "tracks", "frameworks", "regions"]
+    assert data["regions"] == {
         "chords": {
             "vocabulary": "chords",
-            "marks": [
+            "regions": [
                 {
                     "beat": 0,
                     "end": 4,
@@ -340,7 +340,7 @@ def test_json_adds_the_marks(
         },
         "parts": {
             "vocabulary": None,
-            "marks": [
+            "regions": [
                 {"beat": 0, "end": 16, "text": "opening"},
                 {"beat": 16, "end": 27, "text": "lift"},
             ],
@@ -348,16 +348,16 @@ def test_json_adds_the_marks(
     }
 
 
-def test_a_rejected_label_exits_2_naming_the_mark(
+def test_a_rejected_label_exits_2_naming_the_region(
     workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    song = marked(workspace, [{"beat": 0, "end": 4, "text": "Amj7"}])
+    song = marked(workspace, [{"start": 0, "end": 4, "text": "Amj7"}])
 
     assert read.main([str(song)]) == 2
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "marks.chords[0]" in captured.err
+    assert "regions.chords[0]" in captured.err
     assert "'Amj7'" in captured.err
 
 
@@ -367,7 +367,7 @@ def keyed(workspace: CommandWorkspace, text: str) -> Path:
         workspace.root / "keyed.yaml",
         track("keys", CADENCE + raised),
         track("bass", [(0, 48, 2), (4, 43, 2), (16, 54, 2), (20, 49, 2)]),
-        marks={"key": [{"beat": 0, "end": 64, "text": text}]},
+        regions={"key": [{"start": 0, "end": 64, "text": text}]},
     )
 
 
@@ -378,17 +378,17 @@ def test_a_stated_key_prints_above_the_inferred_key(
 
     assert read.main([str(song)]) == 0
     assert capsys.readouterr().out == (
-        f"key marks (key vocabulary)\n  beats 0-27: A minor\n    warning: {A_MINOR_DETAIL}\n"
+        f"key regions (key vocabulary)\n  beats 0-27: A minor\n    warning: {A_MINOR_DETAIL}\n"
         + TONAL_TEXT
     )
 
     assert read.main([str(song), "--json"]) == 0
     data = json_object(json.loads(capsys.readouterr().out))
     assert data is not None
-    assert data["marks"] == {
+    assert data["regions"] == {
         "key": {
             "vocabulary": "key",
-            "marks": [
+            "regions": [
                 {
                     "beat": 0,
                     "end": 27,
@@ -402,18 +402,18 @@ def test_a_stated_key_prints_above_the_inferred_key(
     }
 
 
-def test_a_misspelled_key_exits_2_naming_the_mark(
+def test_a_misspelled_key_exits_2_naming_the_region(
     workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert read.main([str(keyed(workspace, "A mnior"))]) == 2
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "marks.key[0]" in captured.err
+    assert "regions.key[0]" in captured.err
     assert "'A mnior'" in captured.err
 
 
-def test_a_song_without_marks_prints_what_it_always_did(
+def test_a_song_without_regions_prints_what_it_always_did(
     song: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert read.main([str(song)]) == 0
@@ -429,14 +429,14 @@ def test_the_neutral_vocabularies_show_chords_as_text(
         workspace.config.read_text(encoding="utf-8")
         + '[adapters]\nframeworks = "neutral"\nvocabularies = "neutral"\n'
     )
-    song = marked(workspace, [{"beat": 0, "end": 4, "text": "Amj7"}])
+    song = marked(workspace, [{"start": 0, "end": 4, "text": "Amj7"}])
 
     assert read.main([str(song)]) == 0
 
     assert capsys.readouterr().out == (
-        "chords marks (text)\n"
+        "chords regions (text)\n"
         "  beats 0-4: Amj7\n"
-        "parts marks (text)\n"
+        "parts regions (text)\n"
         "  beats 0-16: opening\n"
         "  beats 16-27: lift\n"
         "no frameworks are configured (preset neutral)\n"
@@ -454,33 +454,35 @@ def test_a_failing_vocabulary_exits_1(
     assert read.main([str(marked(workspace))]) == 1
 
     out = capsys.readouterr().out
-    assert out.startswith("chords marks: error: RuntimeError: cannot parse\nparts marks (text)\n")
+    assert out.startswith(
+        "chords regions: error: RuntimeError: cannot parse\nparts regions (text)\n"
+    )
     assert out.endswith(TONAL_TEXT)
 
 
-# Claim checks: one line at most under a mark, by its check and its `deliberate` flag.
+# Claim checks: one line at most under a region, by its check and its `deliberate` flag.
 
 NOTHING_SOUNDS = "no selected notes sound"
 
 
 @pytest.mark.parametrize(
-    ("mark", "line", "check"),
+    ("region", "line", "check"),
     [
-        ({"beat": 4, "end": 8, "text": "F/A"}, f"warning: {F_A_DETAIL}", "contradicts"),
+        ({"start": 4, "end": 8, "text": "F/A"}, f"warning: {F_A_DETAIL}", "contradicts"),
         (
-            {"beat": 4, "end": 8, "text": "F/A", "deliberate": True},
+            {"start": 4, "end": 8, "text": "F/A", "deliberate": True},
             f"deliberate: {F_A_DETAIL}",
             "contradicts",
         ),
-        ({"beat": 12, "end": 16, "text": "C"}, f"unchecked: {NOTHING_SOUNDS}", "unchecked"),
+        ({"start": 12, "end": 16, "text": "C"}, f"unchecked: {NOTHING_SOUNDS}", "unchecked"),
         (
-            {"beat": 12, "end": 16, "text": "C", "deliberate": True},
+            {"start": 12, "end": 16, "text": "C", "deliberate": True},
             f"unchecked: {NOTHING_SOUNDS}",
             "unchecked",
         ),
-        ({"beat": 0, "end": 4, "text": "Am"}, None, "agrees"),
+        ({"start": 0, "end": 4, "text": "Am"}, None, "agrees"),
         (
-            {"beat": 0, "end": 4, "text": "Am", "deliberate": True},
+            {"start": 0, "end": 4, "text": "Am", "deliberate": True},
             "deliberate: not needed, the notes agree",
             "agrees",
         ),
@@ -494,34 +496,34 @@ NOTHING_SOUNDS = "no selected notes sound"
         "agrees-deliberate",
     ],
 )
-def test_a_checked_mark_prints_at_most_one_line_about_its_check(
+def test_a_checked_region_prints_at_most_one_line_about_its_check(
     workspace: CommandWorkspace,
     capsys: pytest.CaptureFixture[str],
-    mark: dict[str, object],
+    region: dict[str, object],
     line: str | None,
     check: str,
 ) -> None:
-    song = marked(workspace, [mark])
-    span = f"  beats {mark['beat']}-{mark['end']}: {mark['text']}\n"
+    song = marked(workspace, [region])
+    span = f"  beats {region['start']}-{region['end']}: {region['text']}\n"
     under = "" if line is None else f"    {line}\n"
 
     assert read.main([str(song)]) == 0
     assert capsys.readouterr().out == (
-        "chords marks (chords vocabulary)\n"
+        "chords regions (chords vocabulary)\n"
         + span
         + under
-        + "parts marks (text)\n  beats 0-16: opening\n  beats 16-27: lift\n"
+        + "parts regions (text)\n  beats 0-16: opening\n  beats 16-27: lift\n"
         + TONAL_TEXT
     )
 
     assert read.main([str(song), "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    (written,) = data["marks"]["chords"]["marks"]
+    (written,) = data["regions"]["chords"]["regions"]
     assert written["check"] == check
     assert written.get("detail") == (
         None if line is None or check == "agrees" else line.split(": ", 1)[1]
     )
-    assert written.get("deliberate") == mark.get("deliberate")
+    assert written.get("deliberate") == region.get("deliberate")
 
 
 @pytest.mark.parametrize(
@@ -529,7 +531,7 @@ def test_a_checked_mark_prints_at_most_one_line_about_its_check(
     [({}, ""), ({"deliberate": True}, "    deliberate: nothing checks this layer\n")],
     ids=["plain", "deliberate"],
 )
-def test_a_mark_nothing_checks_says_so_only_when_deliberate(
+def test_a_region_nothing_checks_says_so_only_when_deliberate(
     workspace: CommandWorkspace,
     capsys: pytest.CaptureFixture[str],
     flag: dict[str, object],
@@ -538,15 +540,15 @@ def test_a_mark_nothing_checks_says_so_only_when_deliberate(
     song = write(
         workspace.root / "parts.yaml",
         track("keys", CADENCE),
-        marks={"parts": [{"beat": 0, "end": 11, "text": "opening", **flag}]},
+        regions={"parts": [{"start": 0, "end": 11, "text": "opening", **flag}]},
     )
 
     assert read.main([str(song)]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("parts marks (text)\n  beats 0-11: opening\n" + under + "tonal (")
+    assert out.startswith("parts regions (text)\n  beats 0-11: opening\n" + under + "tonal (")
 
     assert read.main([str(song), "--json"]) == 0
-    (written,) = json.loads(capsys.readouterr().out)["marks"]["parts"]["marks"]
+    (written,) = json.loads(capsys.readouterr().out)["regions"]["parts"]["regions"]
     assert written == {"beat": 0, "end": 11, "text": "opening", **flag}
 
 
@@ -557,9 +559,9 @@ def test_a_track_selection_narrows_the_notes_a_claim_is_checked_against(
         workspace.root / "layered.yaml",
         track("keys", [(0, 60, 4), (0, 64, 4), (0, 67, 4)]),
         track("other", [(0, pitch, 4) for pitch in (54, 58, 61, 63, 68)]),
-        marks={"chords": [{"beat": 0, "end": 4, "text": "C"}]},
+        regions={"chords": [{"start": 0, "end": 4, "text": "C"}]},
     )
-    header = "chords marks (chords vocabulary)\n  beats 0-4: C\n"
+    header = "chords regions (chords vocabulary)\n  beats 0-4: C\n"
 
     assert read.main([str(song)]) == 0
     assert capsys.readouterr().out.startswith(
@@ -571,7 +573,7 @@ def test_a_track_selection_narrows_the_notes_a_claim_is_checked_against(
     assert capsys.readouterr().out.startswith(header + "tonal (tracks: keys)\n")
 
 
-def test_marks_that_agree_print_what_they_always_did(
+def test_regions_that_agree_print_what_they_always_did(
     workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     raised = [(beat + 16, pitch + 6, length) for beat, pitch, length in CADENCE]
@@ -579,11 +581,11 @@ def test_marks_that_agree_print_what_they_always_did(
         workspace.root / "agreeing.yaml",
         track("keys", CADENCE + raised),
         track("bass", [(0, 48, 2), (4, 43, 2), (16, 54, 2), (20, 49, 2)]),
-        marks={
-            "chords": [{"beat": 0, "end": 4, "text": "Am"}, {"beat": 7, "end": 11, "text": "C"}],
+        regions={
+            "chords": [{"start": 0, "end": 4, "text": "Am"}, {"start": 7, "end": 11, "text": "C"}],
             "key": [
-                {"beat": 0, "end": 16, "text": "C major"},
-                {"beat": 16, "end": 27, "text": "F# major"},
+                {"start": 0, "end": 16, "text": "C major"},
+                {"start": 16, "end": 27, "text": "F# major"},
             ],
         },
     )
@@ -591,10 +593,10 @@ def test_marks_that_agree_print_what_they_always_did(
     assert read.main([str(song)]) == 0
 
     assert capsys.readouterr().out == (
-        "chords marks (chords vocabulary)\n"
+        "chords regions (chords vocabulary)\n"
         "  beats 0-4: Am\n"
         "  beats 7-11: C\n"
-        "key marks (key vocabulary)\n"
+        "key regions (key vocabulary)\n"
         "  beats 0-16: C major\n"
         "  beats 16-27: F# major\n" + TONAL_TEXT
     )
@@ -603,26 +605,26 @@ def test_marks_that_agree_print_what_they_always_did(
 # Meter
 
 
-def metered(workspace: CommandWorkspace, meter: object, marks: object = None) -> Path:
+def metered(workspace: CommandWorkspace, meter: object, regions: object = None) -> Path:
     """The `song` fixture's pitched tracks, which end at beat 27, with a meter."""
     raised = [(beat + 16, pitch + 6, length) for beat, pitch, length in CADENCE]
     return write(
         workspace.root / "metered.yaml",
         track("keys", CADENCE + raised),
         track("bass", [(0, 48, 2), (4, 43, 2), (16, 54, 2), (20, 49, 2)]),
-        marks=marks,
+        regions=regions,
         meter=meter,
     )
 
 
-def test_a_meter_prints_before_the_marks_with_bar_numbers(
+def test_a_meter_prints_before_the_regions_with_bar_numbers(
     workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     parts = [
-        {"beat": 0, "end": 16, "text": "opening"},
-        {"beat": 16, "end": 20, "text": "turn"},
-        {"beat": 20, "end": 22, "text": "half"},
-        {"beat": 22, "end": 40, "text": "lift"},
+        {"start": 0, "end": 16, "text": "opening"},
+        {"start": 16, "end": 20, "text": "turn"},
+        {"start": 20, "end": 22, "text": "half"},
+        {"start": 22, "end": 40, "text": "lift"},
     ]
     path = metered(workspace, [{"beat": 0, "bar": 4}], {"chords": CHORDS, "parts": parts})
 
@@ -631,13 +633,13 @@ def test_a_meter_prints_before_the_marks_with_bar_numbers(
     assert capsys.readouterr().out == (
         "meter\n"
         "  beats 0-27: 4-beat bars\n"
-        "chords marks (chords vocabulary)\n"
+        "chords regions (chords vocabulary)\n"
         "  beats 0-4 (bar 1): Am\n"
         "  beats 4-8 (bar 2): F/A\n"
         f"    warning: {F_A_DETAIL}\n"
         "  beats 24-27 (bar 7): G7\n"
         f"    warning: {G7_DETAIL}\n"
-        "parts marks (text)\n"
+        "parts regions (text)\n"
         "  beats 0-16 (bars 1-4): opening\n"
         "  beats 16-20 (bar 5): turn\n"
         "  beats 20-22: half\n"
@@ -655,7 +657,7 @@ def test_notes_ringing_just_past_the_last_bar_line_add_no_bar(
     path = write(
         workspace.root / "ringing.yaml",
         track("keys", [*CADENCE, *raised, (23, 78, 9.0036)]),
-        marks={"parts": [{"beat": 16, "end": 32, "text": "ending"}]},
+        regions={"parts": [{"start": 16, "end": 32, "text": "ending"}]},
         meter=[{"beat": 0, "bar": 4}],
     )
 
@@ -672,11 +674,11 @@ def test_changing_and_fractional_meters_number_bars_across_gaps(
 ) -> None:
     meter = [{"beat": 2, "bar": 3.5, "end": 9}, {"beat": 16, "bar": 5}, {"beat": 40, "bar": 4}]
     parts = [
-        {"beat": 0, "end": 2, "text": "free"},
-        {"beat": 2, "end": 9, "text": "sevens"},
-        {"beat": 9, "end": 16, "text": "gap"},
-        {"beat": 16, "end": 21, "text": "five"},
-        {"beat": 21, "end": 27, "text": "rest"},
+        {"start": 0, "end": 2, "text": "free"},
+        {"start": 2, "end": 9, "text": "sevens"},
+        {"start": 9, "end": 16, "text": "gap"},
+        {"start": 16, "end": 21, "text": "five"},
+        {"start": 21, "end": 27, "text": "rest"},
     ]
     path = metered(workspace, meter, {"parts": parts})
 
@@ -686,7 +688,7 @@ def test_changing_and_fractional_meters_number_bars_across_gaps(
         "meter\n"
         "  beats 2-9: 3.5-beat bars\n"
         "  beats 16-27: 5-beat bars\n"
-        "parts marks (text)\n"
+        "parts regions (text)\n"
         "  beats 0-2: free\n"
         "  beats 2-9 (bars 1-2): sevens\n"
         "  beats 9-16: gap\n"
@@ -710,7 +712,7 @@ def test_json_adds_the_meter_after_the_end(
     data = json_object(json.loads(capsys.readouterr().out))
 
     assert data is not None
-    assert list(data) == ["end", "meter", "tracks", "frameworks", "marks"]
+    assert list(data) == ["end", "meter", "tracks", "frameworks", "regions"]
     assert data["meter"] == [
         {"beat": 2, "end": 9, "bar": 3.5},
         {"beat": 16, "end": 27, "bar": 5},
@@ -735,9 +737,9 @@ def test_json_adds_the_meter_after_the_end(
         (9, 16),
         (16, 27),
     ]
-    plain_marks = json_object(plain["marks"])
-    assert plain_marks is not None
-    assert data["marks"] == {"parts": plain_marks["parts"]}
+    plain_regions = json_object(plain["regions"])
+    assert plain_regions is not None
+    assert data["regions"] == {"parts": plain_regions["parts"]}
 
 
 def test_a_meter_that_starts_after_the_song_prints_no_block(

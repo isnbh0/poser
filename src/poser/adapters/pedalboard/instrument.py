@@ -604,7 +604,7 @@ class PedalboardEffect:
             "frames": request.frames,
             "members": members,
             "wires": [
-                [wire.from_name, wire.to_name, wire.kind, wire.gain_db] for wire in request.wires
+                [wire.from_name, wire.to_name, wire.kind, wire.gain] for wire in request.wires
             ],
         }
         # The worker reports one load per member, whether or not the member loads a plugin.

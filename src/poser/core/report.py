@@ -181,7 +181,7 @@ class _Node:
     name: str
     kind: NodeKind
     upstream: tuple[str, ...]
-    gain_db: float
+    gain: float
 
     def __post_init__(self) -> None:
         owner = type(self).__name__
@@ -189,7 +189,7 @@ class _Node:
             raise ValueError(f"{owner}.name must be a str, got {self.name!r}")
         if self.kind not in NODE_KINDS:
             raise ValueError(f"{owner}.kind must be one of {NODE_KINDS}, got {self.kind!r}")
-        _finite(owner, "gain_db", self.gain_db)
+        _finite(owner, "gain", self.gain)
         object.__setattr__(self, "upstream", _members(owner, "upstream", self.upstream, str))
 
 
@@ -407,7 +407,7 @@ def _node_to_data(node: NodeRecord) -> JsonValue:
         "name": node.name,
         "kind": node.kind,
         "upstream": list(node.upstream),
-        "gain_db": node.gain_db,
+        "gain": node.gain,
         "status": str(node.status),
     }
     match node:
@@ -481,7 +481,7 @@ COMPLETE_REPORT_KEYS = {
 INCOMPLETE_REPORT_KEYS = {"status", "song", "record_key", "song_sha256", "spans", "nodes"}
 MEASUREMENT_KEYS = {"peak_dbfs", "integrated_lufs", "clipped_samples", "bands_db", "span_dbfs"}
 MIX_KEYS = {"path", "measurements", "spectrogram", "defects"}
-_NODE_BASE_KEYS = {"name", "kind", "upstream", "gain_db", "status"}
+_NODE_BASE_KEYS = {"name", "kind", "upstream", "gain", "status"}
 _ANALYZED_KEYS = _NODE_BASE_KEYS | {
     "node_key",
     "sound_key",
@@ -529,14 +529,14 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
     name = cast("str", data.get("name"))
     kind = cast("NodeKind", data.get("kind"))
     upstream = tuple(cast("list[str]", data.get("upstream", [])))
-    gain_db = cast("float", data.get("gain_db"))
+    gain = cast("float", data.get("gain"))
     if status == "analyzed":
         fields = _exact_fields("node", data, _ANALYZED_KEYS)
         return AnalyzedNode(
             name,
             kind,
             upstream,
-            gain_db,
+            gain,
             cast("str", fields["node_key"]),
             cast("str | None", fields["sound_key"]),
             _measurements_from_data(fields["measurements"]),
@@ -549,7 +549,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
             name,
             kind,
             upstream,
-            gain_db,
+            gain,
             cast("str", fields["node_key"]),
             cast("str | None", fields["sound_key"]),
             _measurements_from_data(fields["measurements"]),
@@ -561,7 +561,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
             name,
             kind,
             upstream,
-            gain_db,
+            gain,
             cast("str", fields["node_key"]),
             cast("str | None", fields["sound_key"]),
             UnrenderedStatus(status),
@@ -573,7 +573,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
             name,
             kind,
             upstream,
-            gain_db,
+            gain,
             cast("str | None", fields["sound_key"]),
             SoundFailureStatus(status),
             cast("str", fields["detail"]),
@@ -584,7 +584,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
             name,
             kind,
             upstream,
-            gain_db,
+            gain,
             cast("str | None", fields["sound_key"]),
             SkipStatus(status),
             cast("str", fields["detail"]),

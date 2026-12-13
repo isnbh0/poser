@@ -1,5 +1,5 @@
 """Readings: what a framework finds in a song's score, as outcomes over contiguous spans of beats,
-and what a vocabulary makes of a song's authored marks.
+and what a vocabulary makes of a song's authored regions.
 
 Every type is a frozen dataclass whose constructor raises ValueError on a broken law, so a
 malformed reading cannot be built. A framework owns its value type: a consumer narrows a value
@@ -13,10 +13,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import ClassVar, Protocol, cast, runtime_checkable
 
-from poser.core.graph import Graph, TrackNode
+from poser.core.graph import Graph, InstrumentNode
 from poser.core.jsonvalue import JsonValue
-from poser.core.marks import LAYER_PATTERN, LayerName, Mark
 from poser.core.names import Identifier, NodeName
+from poser.core.regions import LAYER_PATTERN, LayerName, Region
 from poser.core.rules import Note, line_problems, plain_number, span_problems
 from poser.core.song import is_number
 
@@ -178,7 +178,7 @@ class ScoreRequest:
             if not isinstance(name, str) or name not in known:
                 raise ValueError(f"no track {name!r} in the song")
             node = known[name]
-            if not isinstance(node, TrackNode):
+            if not isinstance(node, InstrumentNode):
                 raise ValueError(f"{name!r} is not a track; readings take pitched tracks only")
             if not node.pitched:
                 raise ValueError(f"track {name!r} is unpitched; readings take pitched tracks only")
@@ -190,7 +190,9 @@ class ScoreRequest:
     @classmethod
     def default(cls, song: Graph) -> "ScoreRequest":
         """Select every pitched track, in source order."""
-        return cls(song, tuple(NodeName(node.name) for node in song.track_nodes if node.pitched))
+        return cls(
+            song, tuple(NodeName(node.name) for node in song.instrument_nodes if node.pitched)
+        )
 
     @property
     def end(self) -> float:
@@ -199,7 +201,7 @@ class ScoreRequest:
 
     def notes(self) -> tuple[Note, ...]:
         """The selected tracks' notes, track by track in selection order."""
-        known = {node.name: node for node in self.song.track_nodes}
+        known = {node.name: node for node in self.song.instrument_nodes}
         return tuple(note for name in self.tracks for note in known[name].notes)
 
 
@@ -257,7 +259,7 @@ def readings_to_data(readings: SongReadings) -> JsonValue:
     }
 
 
-# Authored marks, as the configured vocabularies read them
+# Authored regions, as the configured vocabularies read them
 
 
 def _sequence(owner: str, field: str, value: object) -> tuple[object, ...]:
@@ -269,12 +271,12 @@ def _sequence(owner: str, field: str, value: object) -> tuple[object, ...]:
     return items
 
 
-def _ordered(owner: str, marks: Sequence[Mark]) -> None:
-    for previous, mark in itertools.pairwise(marks):
-        if mark.beat < previous.end:
+def _ordered(owner: str, regions: Sequence[Region]) -> None:
+    for previous, region in itertools.pairwise(regions):
+        if region.start < previous.end:
             raise ValueError(
-                f"{owner}'s marks must be in order without overlap: one ends at "
-                f"{previous.end!r} and the next starts at {mark.beat!r}"
+                f"{owner}'s regions must be in order without overlap: one ends at "
+                f"{previous.end!r} and the next starts at {region.start!r}"
             )
 
 
@@ -285,14 +287,14 @@ def _identifier(owner: str, value: object) -> None:
 
 @dataclass(frozen=True)
 class Agrees:
-    """The notes in a mark's span are consistent with its label."""
+    """The notes in a region's span are consistent with its label."""
 
     TAG: ClassVar[str] = "agrees"
 
 
 @dataclass(frozen=True)
 class Contradicts:
-    """The notes in a mark's span contradict its label; `detail` is a sentence saying how."""
+    """The notes in a region's span contradict its label; `detail` is a sentence saying how."""
 
     TAG: ClassVar[str] = "contradicts"
     detail: str
@@ -304,7 +306,7 @@ class Contradicts:
 
 @dataclass(frozen=True)
 class Unchecked:
-    """A mark's label could not be compared with the notes in its span, for the stated reason."""
+    """A region's label could not be compared with the notes in its span, for the stated reason."""
 
     TAG: ClassVar[str] = "unchecked"
     reason: str
@@ -318,61 +320,61 @@ type Check = Agrees | Contradicts | Unchecked
 
 
 @dataclass(frozen=True)
-class ParsedMark:
-    """An authored mark, after clipping to the song's end, the value its label names, and the
-    result of checking that value against the notes in the mark's span.
+class ParsedRegion:
+    """An authored region, after clipping to the song's end, the value its label names, and the
+    result of checking that value against the notes in the region's span.
 
     `check` is None when the value makes no claim about the notes.
     """
 
-    mark: Mark
+    region: Region
     value: ReadingValue
     check: Check | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.mark, Mark):
-            raise ValueError(f"ParsedMark.mark must be a Mark, got {self.mark!r}")
+        if not isinstance(self.region, Region):
+            raise ValueError(f"ParsedRegion.region must be a Region, got {self.region!r}")
         if not isinstance(self.value, ReadingValue):
-            raise ValueError(f"ParsedMark.value must be a ReadingValue, got {self.value!r}")
+            raise ValueError(f"ParsedRegion.value must be a ReadingValue, got {self.value!r}")
         if not (self.check is None or isinstance(self.check, Agrees | Contradicts | Unchecked)):
             raise ValueError(
-                f"ParsedMark.check must be Agrees, Contradicts, Unchecked, or None, got "
+                f"ParsedRegion.check must be Agrees, Contradicts, Unchecked, or None, got "
                 f"{self.check!r}"
             )
 
 
 @dataclass(frozen=True)
 class ParsedLayer:
-    """A layer that the vocabulary named `vocabulary` read: its marks, in order, with values."""
+    """A layer that the vocabulary named `vocabulary` read: its regions, in order, with values."""
 
     vocabulary: Identifier
-    marks: tuple[ParsedMark, ...]
+    regions: tuple[ParsedRegion, ...]
 
     def __post_init__(self) -> None:
         _identifier("ParsedLayer", self.vocabulary)
-        items = _sequence("ParsedLayer", "marks", self.marks)
+        items = _sequence("ParsedLayer", "regions", self.regions)
         for item in items:
-            if not isinstance(item, ParsedMark):
-                raise ValueError(f"ParsedLayer.marks must hold only ParsedMark, got {item!r}")
-        marks = cast("tuple[ParsedMark, ...]", items)
-        _ordered("ParsedLayer", [parsed.mark for parsed in marks])
-        object.__setattr__(self, "marks", marks)
+            if not isinstance(item, ParsedRegion):
+                raise ValueError(f"ParsedLayer.regions must hold only ParsedRegion, got {item!r}")
+        regions = cast("tuple[ParsedRegion, ...]", items)
+        _ordered("ParsedLayer", [parsed.region for parsed in regions])
+        object.__setattr__(self, "regions", regions)
 
 
 @dataclass(frozen=True)
 class TextLayer:
-    """A layer no configured vocabulary reads: its marks, in order, as authored text."""
+    """A layer no configured vocabulary reads: its regions, in order, as authored text."""
 
-    marks: tuple[Mark, ...]
+    regions: tuple[Region, ...]
 
     def __post_init__(self) -> None:
-        items = _sequence("TextLayer", "marks", self.marks)
+        items = _sequence("TextLayer", "regions", self.regions)
         for item in items:
-            if not isinstance(item, Mark):
-                raise ValueError(f"TextLayer.marks must hold only Mark, got {item!r}")
-        marks = cast("tuple[Mark, ...]", items)
-        _ordered("TextLayer", marks)
-        object.__setattr__(self, "marks", marks)
+            if not isinstance(item, Region):
+                raise ValueError(f"TextLayer.regions must hold only Region, got {item!r}")
+        regions = cast("tuple[Region, ...]", items)
+        _ordered("TextLayer", regions)
+        object.__setattr__(self, "regions", regions)
 
 
 @dataclass(frozen=True)
@@ -391,45 +393,46 @@ class LayerError:
 type LayerOutcome = ParsedLayer | TextLayer | LayerError
 
 
-def _layer_marks(layer: LayerOutcome) -> tuple[Mark, ...]:
+def _layer_regions(layer: LayerOutcome) -> tuple[Region, ...]:
     match layer:
-        case ParsedLayer(marks=marks):
-            return tuple(parsed.mark for parsed in marks)
-        case TextLayer(marks=marks):
-            return marks
+        case ParsedLayer(regions=regions):
+            return tuple(parsed.region for parsed in regions)
+        case TextLayer(regions=regions):
+            return regions
         case LayerError():
             return ()
 
 
 @dataclass(frozen=True)
-class AuthoredMarks:
-    """A song's mark layers, in authored order, each parsed, kept as text, or failed.
+class AuthoredRegions:
+    """A song's region layers, in authored order, each parsed, kept as text, or failed.
 
-    Every mark ends at or before `end`, the song's last beat.
+    Every region ends at or before `end`, the song's last beat.
     """
 
     end: float
     layers: Mapping[LayerName, LayerOutcome]
 
     def __post_init__(self) -> None:
-        end = _finite("AuthoredMarks", "end", self.end)
+        end = _finite("AuthoredRegions", "end", self.end)
         if end <= 0:
-            raise ValueError(f"AuthoredMarks.end must be above 0, got {end!r}")
+            raise ValueError(f"AuthoredRegions.end must be above 0, got {end!r}")
         if not isinstance(self.layers, Mapping):
-            raise ValueError(f"AuthoredMarks.layers must be a mapping, got {self.layers!r}")
+            raise ValueError(f"AuthoredRegions.layers must be a mapping, got {self.layers!r}")
         layers = dict(cast("Mapping[object, object]", self.layers))
         for name, layer in layers.items():
             if not (isinstance(name, str) and LAYER_PATTERN.fullmatch(name)):
-                raise ValueError(f"AuthoredMarks has a layer named {name!r}, not a layer name")
+                raise ValueError(f"AuthoredRegions has a layer named {name!r}, not a layer name")
             if not isinstance(layer, ParsedLayer | TextLayer | LayerError):
                 raise ValueError(
-                    f"AuthoredMarks.layers[{name!r}] must be a ParsedLayer, TextLayer, or "
+                    f"AuthoredRegions.layers[{name!r}] must be a ParsedLayer, TextLayer, or "
                     f"LayerError, got {layer!r}"
                 )
-            for mark in _layer_marks(layer):
-                if mark.end > end:
+            for region in _layer_regions(layer):
+                if region.end > end:
                     raise ValueError(
-                        f"AuthoredMarks.layers[{name!r}] has a mark ending at beat {mark.end!r}, "
+                        f"AuthoredRegions.layers[{name!r}] has a region ending at beat "
+                        f"{region.end!r}, "
                         f"after the end, beat {end!r}"
                     )
         object.__setattr__(self, "end", end)
@@ -438,12 +441,16 @@ class AuthoredMarks:
         )
 
 
-def _mark_data(mark: Mark) -> dict[str, JsonValue]:
-    return {"beat": plain_number(mark.beat), "end": plain_number(mark.end), "text": mark.text}
+def _region_data(region: Region) -> dict[str, JsonValue]:
+    return {
+        "beat": plain_number(region.start),
+        "end": plain_number(region.end),
+        "text": region.text,
+    }
 
 
-def _flag_data(mark: Mark) -> dict[str, JsonValue]:
-    return {"deliberate": True} if mark.deliberate else {}
+def _flag_data(region: Region) -> dict[str, JsonValue]:
+    return {"deliberate": True} if region.deliberate else {}
 
 
 def _check_data(check: Check | None) -> dict[str, JsonValue]:
@@ -458,30 +465,30 @@ def _check_data(check: Check | None) -> dict[str, JsonValue]:
             return {"check": Unchecked.TAG, "detail": reason}
 
 
-def marks_to_data(authored: AuthoredMarks) -> JsonValue:
+def regions_to_data(authored: AuthoredRegions) -> JsonValue:
     """Return the layers' JSON form, in authored order; each value is written by its `to_data`.
 
-    A checked mark carries `check`, with `detail` unless it agrees, and a mark that sets its
+    A checked region carries `check`, with `detail` unless it agrees, and a region that sets its
     `deliberate` flag carries it.
     """
     layers: dict[str, JsonValue] = {}
     for name, layer in authored.layers.items():
         match layer:
-            case ParsedLayer(vocabulary=vocabulary, marks=marks):
+            case ParsedLayer(vocabulary=vocabulary, regions=regions):
                 layers[name] = {
                     "vocabulary": vocabulary,
-                    "marks": [
-                        _mark_data(parsed.mark)
+                    "regions": [
+                        _region_data(parsed.region)
                         | {"value": parsed.value.to_data()}
                         | _check_data(parsed.check)
-                        | _flag_data(parsed.mark)
-                        for parsed in marks
+                        | _flag_data(parsed.region)
+                        for parsed in regions
                     ],
                 }
-            case TextLayer(marks=marks):
+            case TextLayer(regions=regions):
                 layers[name] = {
                     "vocabulary": None,
-                    "marks": [_mark_data(mark) | _flag_data(mark) for mark in marks],
+                    "regions": [_region_data(region) | _flag_data(region) for region in regions],
                 }
             case LayerError(vocabulary=vocabulary, detail=detail):
                 layers[name] = {"vocabulary": vocabulary, "error": detail}

@@ -459,7 +459,15 @@ def test_readme_analysis_example_matches_serialized_report() -> None:
     bands = dict.fromkeys(BANDS, -30.0)
     measurements = Measurements(-6.0, -14.0, 0, bands, (-12.0,))
     node = AnalyzedNode(
-        "lead", "track", (), 0.0, "0" * 64, "1" * 64, measurements, (), "images/node-0.png"
+        "lead",
+        "instrument_track",
+        (),
+        0.0,
+        "0" * 64,
+        "1" * 64,
+        measurements,
+        (),
+        "images/node-0.png",
     )
     mix = MixReport("audio/mix.wav", measurements, "images/mix.png", ())
     serialized = report_to_data(

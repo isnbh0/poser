@@ -1,0 +1,247 @@
+bpm: 120
+tracks:
+- name: t0
+  sound: synth
+  notes:
+  - beat: 31
+    pitch: 28.5
+    length: 1
+    velocity: 124
+  - beat: 47
+    pitch: 64
+    length: 1
+    velocity: 35
+  - beat: 31.25
+    pitch: 76
+    length: 0.5
+    velocity: 70
+  - beat: 43.5
+    pitch: 48
+    length: 0.25
+    velocity: 90
+  - beat: 46.5
+    pitch: 102
+    length: 1
+    velocity: 109
+  - beat: 27
+    pitch: 35
+    length: 1
+    velocity: 53
+  - beat: 16
+    pitch: 36
+    length: 2
+    velocity: 90
+  - beat: 40.5
+    pitch: 36
+    length: 1
+    velocity: 76
+  - beat: 12.75
+    pitch: 86
+    length: 1
+    velocity: 117
+- name: t1
+  sound: synth
+  notes:
+  - beat: 32.75
+    pitch: 70
+    length: 0.25
+    velocity: 56
+  - beat: 19.25
+    pitch: 99.25
+    length: 1
+    velocity: 15
+  - beat: 38.75
+    pitch: 63
+    length: 1
+    velocity: 49
+  - beat: 30.75
+    pitch: 41
+    length: 0.5
+    velocity: 107
+  - beat: 44.5
+    pitch: 48
+    length: 0.25
+    velocity: 3
+  - beat: 41.25
+    pitch: 95
+    length: 1
+    velocity: 80
+  - beat: 39.5
+    pitch: 71
+    length: 1
+    velocity: 50
+  - beat: 18.5
+    pitch: 86.5
+    length: 0.5
+    velocity: 77
+  - beat: 47.75
+    pitch: 36
+    length: 2
+    velocity: 32
+  - beat: 5.5
+    pitch: 81
+    length: 2
+    velocity: 49
+  - beat: 4.75
+    pitch: 84
+    length: 2
+    velocity: 105
+  - beat: 26
+    pitch: 48
+    length: 0.25
+    velocity: 35
+  - beat: 28.75
+    pitch: 46.25
+    length: 2
+    velocity: 33
+  - beat: 37.5
+    pitch: 48
+    length: 1
+    velocity: 58
+  - beat: 21
+    pitch: 76
+    length: 1
+    velocity: 54
+  - beat: 39
+    pitch: 58
+    length: 2
+    velocity: 85
+- name: t2
+  sound: synth
+  notes:
+  - beat: 31.25
+    pitch: 72
+    length: 0.5
+    velocity: 82
+  - beat: 29.75
+    pitch: 70
+    length: 1
+    velocity: 125
+  - beat: 39.5
+    pitch: 101
+    length: 2
+    velocity: 83
+  - beat: 25.25
+    pitch: 44
+    length: 2
+    velocity: 38
+  - beat: 35.75
+    pitch: 103
+    length: 0.25
+    velocity: 8
+  - beat: 11.5
+    pitch: 102
+    length: 0.25
+    velocity: 15
+  - beat: 43.5
+    pitch: 70
+    length: 1
+    velocity: 64
+  - beat: 37.5
+    pitch: 48.5
+    length: 0.25
+    velocity: 79
+  - beat: 0.75
+    pitch: 91
+    length: 2
+    velocity: 61
+  - beat: 14.75
+    pitch: 71
+    length: 0.25
+    velocity: 19
+  - beat: 43.5
+    pitch: 101
+    length: 0.5
+    velocity: 5
+  - beat: 40
+    pitch: 37.5
+    length: 0.25
+    velocity: 60
+  - beat: 46.25
+    pitch: 27
+    length: 0.25
+    velocity: 17
+  - beat: 39.25
+    pitch: 44
+    length: 0.25
+    velocity: 117
+  - beat: 16.75
+    pitch: 87
+    length: 2
+    velocity: 102
+  - beat: 40.75
+    pitch: 48
+    length: 0.5
+    velocity: 57
+  - beat: 30.5
+    pitch: 81
+    length: 2
+    velocity: 62
+  - beat: 45.5
+    pitch: 61
+    length: 0.25
+    velocity: 37
+  - beat: 23
+    pitch: 34
+    length: 0.25
+    velocity: 36
+  - beat: 17.75
+    pitch: 84
+    length: 1
+    velocity: 119
+  - beat: 23.75
+    pitch: 34
+    length: 0.25
+    velocity: 78
+  - beat: 40.75
+    pitch: 92
+    length: 0.5
+    velocity: 95
+  - beat: 11
+    pitch: 71.25
+    length: 1
+    velocity: 90
+  - beat: 27.5
+    pitch: 33.25
+    length: 1
+    velocity: 52
+  - beat: 35
+    pitch: 83
+    length: 0.5
+    velocity: 82
+  - beat: 4.75
+    pitch: 33
+    length: 0.5
+    velocity: 126
+  - beat: 1.75
+    pitch: 91
+    length: 0.5
+    velocity: 24
+  - beat: 18
+    pitch: 88
+    length: 0.5
+    velocity: 50
+  - beat: 14.25
+    pitch: 96
+    length: 0.5
+    velocity: 17
+  - beat: 26.75
+    pitch: 64
+    length: 0.5
+    velocity: 72
+  - beat: 36.5
+    pitch: 96
+    length: 0.25
+    velocity: 98
+  - beat: 20.75
+    pitch: 91
+    length: 2
+    velocity: 51
+  - beat: 33.75
+    pitch: 53
+    length: 0.5
+    velocity: 104
+  - beat: 47.5
+    pitch: 58
+    length: 1
+    velocity: 125

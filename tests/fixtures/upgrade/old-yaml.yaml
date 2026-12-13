@@ -1,0 +1,31 @@
+# Old-style hand-written song for the upgrade trial.
+# Two tracks, a filter sweep, marks, and a meter.
+bpm: 96
+tracks:
+  - name: lead
+    sound: surge
+    gain: -4.5
+    notes:
+      - {beat: 0, pitch: 69, length: 1, velocity: 100}  # opening A
+      - {beat: 1, pitch: 72, length: 1, velocity: 90}
+      - {beat: 2, pitch: 76, length: 2, velocity: 105}
+      - {beat: 4, pitch: 74, length: 1, velocity: 95}
+      - {beat: 5, pitch: 72, length: 1, velocity: 90}
+      - {beat: 6, pitch: 69, length: 2, velocity: 100}
+    cc:
+      - {beat: 0, control: 74, value: 20, shape: linear}
+      - {beat: 8, control: 74, value: 100}
+  - name: bass
+    sound: surge
+    gain: -2
+    notes:
+      - {beat: 0, pitch: 45, length: 4, velocity: 100}
+      - {beat: 4, pitch: 41, length: 4, velocity: 100}
+marks:
+  chords:
+    - {beat: 0, end: 4, text: Am}
+    - {beat: 4, end: 8, text: F}
+  parts:
+    - {beat: 0, end: 8, text: theme}
+meter:
+  - {beat: 0, bar: 4}

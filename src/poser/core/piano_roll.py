@@ -71,6 +71,6 @@ def project_piano_roll(graph: Graph) -> PianoRoll:
     last = graph.timeline.end_beat
     return PianoRoll(
         graph.bpm,
-        tuple(PianoRollPanel(node.name, node.notes) for node in graph.track_nodes),
+        tuple(PianoRollPanel(node.name, node.notes) for node in graph.instrument_nodes),
         tuple(bar.beat for bar in graph.meter.bars(last)),
     )

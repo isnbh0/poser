@@ -414,7 +414,7 @@ def export_song(
             if failed:
                 return RenderFailed(
                     "; ".join(
-                        f"{result.track}: {result.status}: "
+                        f"{result.node}: {result.status}: "
                         f"{result.detail if isinstance(result, NotRendered) else ''}"
                         for result in failed
                     )

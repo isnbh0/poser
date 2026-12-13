@@ -1,4 +1,4 @@
-"""The `chords` vocabulary: chord symbols such as `Am7` or `C/G` in a song's `chords` marks."""
+"""The `chords` vocabulary: chord symbols such as `Am7` or `C/G` in a song's `chords` regions."""
 
 import dataclasses
 import re
@@ -68,23 +68,23 @@ CLASH_NAMES: Mapping[int, str] = {
 GUIDE = """\
 ## Chords
 
-The `chords` vocabulary reads a song's `chords` marks. A label is a root `A` to `G` with an
+The `chords` vocabulary reads a song's `chords` regions. A label is a root `A` to `G` with an
 optional `#` or `b`, then a quality, then an optional `/` and a bass note spelled the same way.
 The qualities are none (major), `m`, `dim`, `aug`, `sus2`, `sus4`, `7`, `maj7`, `m7`, `m7b5`,
 and `dim7`. Spelling is strict: no spaces, no lowercase roots, and no other qualities. For
 example, `Am7` is A minor seventh and `C/G` is C major over G.
 
-`read-song` shows the chords marks above the framework readings, with each label as written. A
+`read-song` shows the chords regions above the framework readings, with each label as written. A
 `warning` names the chord as written and spells notes the way its root is spelled: with flats
 under a flat root such as `Db`, with sharps under a sharp root such as `F#`, and under a natural
 root with sharps, except a clashing minor third or minor seventh, such as `Eb` against `C`.
 
-`read-song` checks each chord mark against the notes inside its span, counting each note for the
+`read-song` checks each chord region against the notes inside its span, counting each note for the
 beats it sounds there under its nearest twelve-tone pitch class. The chord's tones are its root,
-its quality's intervals, and its bass. The mark is contradicted, with a `warning`, when its
+its quality's intervals, and its bass. The region is contradicted, with a `warning`, when its
 tones sound for less than {floor} of the sounding time, or when the tones that would change its
 quality sound for more than {limit}: the other third, the other seventh, or the perfect fifth of
-a chord without one. The mark is `unchecked` when no selected notes sound in its span, when less
+a chord without one. The region is `unchecked` when no selected notes sound in its span, when less
 than {little} beats of sound do, or when more than {between} of the sounding time lies between
 twelve-tone pitch classes.
 
@@ -95,9 +95,9 @@ the lowest note. `sus` and a triad are not told apart: `Csus4` passes over a C m
 `C` passes over C, F, and G. A label that shares most of its tones with the notes passes, such
 as `Am` or `Em` over a C major triad. An unaccompanied scale run can contradict a true label.
 
-With `--track`, a mark is checked against that track alone. Checking one part at a time finds a
+With `--track`, a region is checked against that track alone. Checking one part at a time finds a
 single part that disagrees with a chord the full mix satisfies, such as a wrong bass note. Where
-the track is otherwise silent in a mark's span, its notes that ring briefly over the bar line
+the track is otherwise silent in a region's span, its notes that ring briefly over the bar line
 from the previous chord are all that is checked: several such notes can sum past the
 {little}-beat minimum and give a warning that the chord's tones sound for 0% of the time.
 """.format(

@@ -66,7 +66,7 @@ def test_render_prints_the_table(
     assert render.main([SONG]) == EXIT_ALL_PASS
 
     rows = [
-        ("TRACK", "STATUS", "CACHED", "PEAK DBFS", "STEM"),
+        ("NODE", "STATUS", "CACHED", "PEAK DBFS", "STEM"),
         ("bass", "rendered", "-", "-6.0", str(stem(workspace, "bass"))),
         ("lead", "rendered", "-", "-6.0", str(stem(workspace, "lead"))),
     ]
@@ -91,7 +91,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
 
     assert json.loads(out(capsys)) == [
         {
-            "track": "lead",
+            "node": "lead",
             "status": "rendered",
             "peak_dbfs": pytest.approx(-6.0, abs=0.1),
             "stem": str(stem(workspace, "lead")),
@@ -99,7 +99,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "cached": True,
         },
         {
-            "track": "odd",
+            "node": "odd",
             "status": "unknown_sound",
             "peak_dbfs": None,
             "stem": None,
@@ -107,7 +107,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "cached": False,
         },
         {
-            "track": "pad",
+            "node": "pad",
             "status": "rendered",
             "peak_dbfs": pytest.approx(-6.0, abs=0.1),
             "stem": str(stem(workspace, "pad")),
@@ -125,7 +125,7 @@ def test_result_data_has_exactly_the_documented_keys(
     render.main([SONG, "--json"])
 
     (data,) = json.loads(out(capsys))
-    assert list(data) == ["track", "status", "peak_dbfs", "stem", "detail", "cached"]
+    assert list(data) == ["node", "status", "peak_dbfs", "stem", "detail", "cached"]
 
 
 def test_render_caches_then_force_renders_again(

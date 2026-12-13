@@ -260,11 +260,11 @@ def test_outside_direct_graph(
 ) -> None:
     outside = workspace.parent / f"{workspace.name}-outside.py"
     outside.write_text(
-        "from poser.core.graph import Graph, TrackNode\n"
+        "from poser.core.graph import Graph, InstrumentNode\n"
         "from poser.core.meter import Meter, MeterSpan\n"
         "from poser.core.song import Note\n"
         "def build():\n"
-        "    return Graph(120, (TrackNode('lead', sound='synth', "
+        "    return Graph(120, (InstrumentNode('lead', sound='synth', "
         "notes=(Note(0, 60, 2, 100),)),), meter=Meter((MeterSpan(0, 1.5),)))\n",
         encoding="utf-8",
         newline="\n",

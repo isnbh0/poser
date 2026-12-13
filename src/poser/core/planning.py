@@ -24,7 +24,7 @@ from poser.core.cache import (
     sound_key,
     unit_key,
 )
-from poser.core.graph import DelayNode, EffectNode, Graph, GraphNode, TrackNode, Wire
+from poser.core.graph import DelayNode, EffectNode, Graph, GraphNode, InstrumentNode, Wire
 from poser.core.names import Identifier, NodeName
 from poser.core.performance import PitchProblem, perform_for
 from poser.core.ports import Effect, Instrument, ResolvedEffect, ResolvedSound, SoundFailure
@@ -76,7 +76,7 @@ def resolve_node(
             return ResolvedDelay(node.delay_samples)
         case EffectNode():
             return _resolve_effect(node, effects)
-        case TrackNode():
+        case InstrumentNode():
             return _resolve_track(node, instruments)
 
 
@@ -92,7 +92,7 @@ def resolve_all(
 
 
 def _resolve_track(
-    node: TrackNode, instruments: Mapping[Identifier, Instrument]
+    node: InstrumentNode, instruments: Mapping[Identifier, Instrument]
 ) -> ResolvedInstrument | SoundFailure:
     """Resolve a track node's sound through its instrument, or return why it cannot be used."""
     # The node's constructor checked that its sound parses as a reference.
@@ -317,7 +317,7 @@ def _ref(places: Mapping[str, tuple[Unit, int]], wire: Wire) -> StemRef:
     unit, index = places[wire.from_name]
     if isinstance(unit, Unplanned):
         raise AssertionError(f"wire from unplanned {wire.from_name!r} reached a planned unit")
-    return StemRef(unit.key, index, wire.gain_db)
+    return StemRef(unit.key, index, wire.gain)
 
 
 def _plan_node(
@@ -337,7 +337,7 @@ def _plan_node(
         return Unplanned((name,), resolution.status, resolution.detail, name)
     audio = tuple(_ref(places, wire) for wire in wires if wire.kind == "audio")
     match node, resolution:
-        case TrackNode(), ResolvedInstrument():
+        case InstrumentNode(), ResolvedInstrument():
             performance = perform_for(graph, node, resolution.adapter.pitches)
             if isinstance(performance, PitchProblem):
                 instrument = parse_sound_ref(node.sound).instrument

@@ -4,7 +4,7 @@ See docs/showcase.md for rendering evidence and listening limitations.
 This is not an initialization resource or an advice-free syntax example.
 """
 
-from poser import Mark, Marks, Meter, MeterSpan, Note, Song, Track
+from poser import Meter, MeterSpan, Note, Region, Regions, Song, Track
 
 
 def build() -> Song:
@@ -39,12 +39,12 @@ def build() -> Song:
             Track("pulse", "surge:presets/Polysynths/Past Tense", harmony, gain=-21),
             Track("melody", "surge:presets/Winds/Flute 1", melody, gain=-12),
         ),
-        marks=Marks(
+        regions=Regions(
             {
                 "chords": [
-                    Mark(bar * 4, bar * 4 + 4, name) for bar, (name, _) in enumerate(progression)
+                    Region(bar * 4, bar * 4 + 4, name) for bar, (name, _) in enumerate(progression)
                 ],
-                "key": [Mark(0, 64, "A minor")],
+                "key": [Region(0, 64, "A minor")],
             }
         ),
         meter=Meter([MeterSpan(0, 4)]),

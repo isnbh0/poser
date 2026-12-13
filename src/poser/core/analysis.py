@@ -219,7 +219,7 @@ def _analyze(
         if isinstance(unit, Unplanned):
             status, detail = unit.failure_of(name)
             unplanned[name] = UnplannedNode(
-                node.name, node.kind, upstream, node.gain_db, sound, status, detail
+                node.name, node.kind, upstream, node.gain, sound, status, detail
             )
             continue
         keys[name] = unit.key
@@ -268,7 +268,7 @@ def _analyze(
             node.name,
             node.kind,
             upstream,
-            node.gain_db,
+            node.gain,
             keys[name],
             sound_keys[name],
             status,
@@ -303,7 +303,7 @@ def _analyze(
                             node.name,
                             node.kind,
                             upstream,
-                            node.gain_db,
+                            node.gain,
                             keys[name],
                             sound_keys[name],
                             measurements,
@@ -317,7 +317,7 @@ def _analyze(
                             node.name,
                             node.kind,
                             upstream,
-                            node.gain_db,
+                            node.gain,
                             keys[name],
                             sound_keys[name],
                             measurements,
@@ -358,10 +358,10 @@ def _analyze(
 
 def _mix_key_of(graph: Graph, keys: Mapping[NodeName, str]) -> str:
     """Return the key of the mix the graph's leaves make: their stems, in graph order, each at
-    its `gain_db`. Every leaf must be planned, as a complete analysis's are."""
+    its `gain`. Every leaf must be planned, as a complete analysis's are."""
     leaves = _leaves(graph)
     return mix_key(
-        [float(leaf.gain_db) for leaf in leaves],
+        [float(leaf.gain) for leaf in leaves],
         [keys[NodeName(leaf.name)] for leaf in leaves],
     )
 
@@ -395,7 +395,7 @@ def _mix(
 ) -> MixReport:
     """Mix the leaf stems into the record, draw the mix, and measure it."""
     inputs = tuple(
-        MixInput(NodeName(node.name), stems[NodeName(node.name)], node.gain_db)
+        MixInput(NodeName(node.name), stems[NodeName(node.name)], node.gain)
         for node in _leaves(graph)
     )
     mixed = tools.mixer.mix(inputs, frames)
@@ -416,6 +416,6 @@ def _mix(
 
 def _leaves(graph: Graph) -> tuple[GraphNode, ...]:
     """Return the nodes no wire feeds from: the ones whose stems the mix sums, each at its own
-    `gain_db`. Without wires, every node is a leaf, so the mix is the song's stems as before."""
+    `gain`. Without wires, every node is a leaf, so the mix is the song's stems as before."""
     fed = {wire.from_name for wire in graph.wires}
     return tuple(node for node in graph.nodes if node.name not in fed)

@@ -22,21 +22,21 @@ from poser.cli.workspace import WorkspaceError, fill_path_options, song_id
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import load_song
 from poser.core.ports import ConfigError, SongBusyError
-from poser.core.rendering import NotRendered, Rendered, TrackResult, render_song
+from poser.core.rendering import NodeResult, NotRendered, Rendered, render_song
 from poser.core.song import SongError
 from poser.core.statuses import StemStatus
 
 PROG = "render-song"
 
 
-def result_to_data(result: TrackResult) -> dict[str, JsonValue]:
+def result_to_data(result: NodeResult) -> dict[str, JsonValue]:
     match result:
         case Rendered():
             peak, stem, detail, cached = result.peak_dbfs, str(result.stem), None, result.cached
         case NotRendered():
             peak, stem, detail, cached = None, None, result.detail, False
     return {
-        "track": str(result.track),
+        "node": str(result.node),
         "status": str(result.status),
         "peak_dbfs": peak,
         "stem": stem,
@@ -45,15 +45,15 @@ def result_to_data(result: TrackResult) -> dict[str, JsonValue]:
     }
 
 
-def exit_code(results: list[TrackResult]) -> int:
+def exit_code(results: list[NodeResult]) -> int:
     all_rendered = all(
         isinstance(result, Rendered) and result.status is StemStatus.RENDERED for result in results
     )
     return EXIT_ALL_PASS if all_rendered else EXIT_SOME_FAILED
 
 
-def format_table(results: list[TrackResult]) -> str:
-    rows = [("TRACK", "STATUS", "CACHED", "PEAK DBFS", "STEM")]
+def format_table(results: list[NodeResult]) -> str:
+    rows = [("NODE", "STATUS", "CACHED", "PEAK DBFS", "STEM")]
     details = []
     for result in results:
         match result:
@@ -61,7 +61,7 @@ def format_table(results: list[TrackResult]) -> str:
                 cached = "yes" if result.cached else "-"
                 rows.append(
                     (
-                        result.track,
+                        result.node,
                         str(result.status),
                         cached,
                         f"{result.peak_dbfs:.1f}",
@@ -69,8 +69,8 @@ def format_table(results: list[TrackResult]) -> str:
                     )
                 )
             case NotRendered():
-                rows.append((result.track, str(result.status), "-", "-", "-"))
-                details.append(f"{result.track}: {result.detail}")
+                rows.append((result.node, str(result.status), "-", "-", "-"))
+                details.append(f"{result.node}: {result.detail}")
     return "\n".join([*align_rows(rows), *details])
 
 

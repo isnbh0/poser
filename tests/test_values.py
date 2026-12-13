@@ -88,9 +88,9 @@ def _mix(**changes: object) -> dict[str, object]:
 def _node(**changes: object) -> dict[str, object]:
     fields: dict[str, object] = {
         "name": "lead",
-        "kind": "track",
+        "kind": "instrument_track",
         "upstream": (),
-        "gain_db": 0.0,
+        "gain": 0.0,
     }
     return {**fields, **changes}
 
@@ -477,7 +477,7 @@ NODE_RULES: list[dict[str, object]] = [
     {"kind": "magnet"},
     {"upstream": ("lead", 1)},
     {"upstream": "lead"},
-    {"gain_db": math.nan},
+    {"gain": math.nan},
 ]
 MEASURED_RULES: list[dict[str, object]] = [
     *NODE_RULES,

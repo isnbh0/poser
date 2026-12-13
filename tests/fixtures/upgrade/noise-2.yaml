@@ -1,0 +1,117 @@
+bpm: 120
+tracks:
+- name: cluster
+  sound: synth
+  notes:
+  - beat: 1.4653565984811774
+    pitch: 60
+    length: 1.2012993268776697
+    velocity: 100
+  - beat: 12.94339271422987
+    pitch: 61
+    length: 0.8509499785569794
+    velocity: 100
+  - beat: 3.3955009706976096
+    pitch: 49
+    length: 1.048722410267202
+    velocity: 100
+  - beat: 2.534125924076889
+    pitch: 61
+    length: 1.0830828028628163
+    velocity: 100
+  - beat: 13.763905643799252
+    pitch: 74
+    length: 1.2696372838559462
+    velocity: 100
+  - beat: 8.706832758869133
+    pitch: 62
+    length: 1.0012403753470216
+    velocity: 100
+  - beat: 14.419324759951152
+    pitch: 50
+    length: 0.9184086567084216
+    velocity: 100
+  - beat: 14.524001762868751
+    pitch: 63
+    length: 1.2350736746969724
+    velocity: 100
+  - beat: 8.412044306336453
+    pitch: 75
+    length: 0.8064618612950596
+    velocity: 100
+  - beat: 0.38172926625251513
+    pitch: 64
+    length: 0.8041532522590341
+    velocity: 100
+  - beat: 8.163581533395218
+    pitch: 77
+    length: 1.104687818407522
+    velocity: 100
+  - beat: 2.90949594917031
+    pitch: 65
+    length: 1.1780559528529837
+    velocity: 100
+  - beat: 11.750427070303644
+    pitch: 65
+    length: 1.173848582477058
+    velocity: 100
+  - beat: 5.790182111379691
+    pitch: 66
+    length: 0.7967107919824112
+    velocity: 100
+  - beat: 12.064065146429954
+    pitch: 78
+    length: 1.143154132938713
+    velocity: 100
+  - beat: 8.48569145797512
+    pitch: 67
+    length: 0.8674613457538131
+    velocity: 100
+  - beat: 7.969046890835887
+    pitch: 79
+    length: 1.1989146938750874
+    velocity: 100
+  - beat: 5.662787277899454
+    pitch: 67
+    length: 1.2398203532539753
+    velocity: 100
+  - beat: 5.61239690395654
+    pitch: 80
+    length: 1.2521982635151572
+    velocity: 100
+  - beat: 11.580367261952293
+    pitch: 68
+    length: 1.095331181087245
+    velocity: 100
+  - beat: 13.034938538023427
+    pitch: 57
+    length: 1.2260177056846344
+    velocity: 100
+  - beat: 9.861537250058353
+    pitch: 69
+    length: 0.8857378749696764
+    velocity: 100
+  - beat: 13.2970854645072
+    pitch: 82
+    length: 1.0106486536891313
+    velocity: 100
+  - beat: 10.422630383468652
+    pitch: 82
+    length: 0.9440023167960837
+    velocity: 100
+  - beat: 11.694878006913479
+    pitch: 70
+    length: 1.0071349950131694
+    velocity: 100
+  - beat: 9.972241387613957
+    pitch: 59
+    length: 1.1705679110604525
+    velocity: 100
+  - beat: 5.463342753165875
+    pitch: 59
+    length: 1.2445921725707927
+    velocity: 100
+  - beat: 3.06244373286588
+    pitch: 83
+    length: 0.7636941539887736
+    velocity: 100

@@ -51,15 +51,15 @@ COMPOSER_API = [
     "EffectNode",
     "Graph",
     "GraphNode",
-    "Mark",
-    "Marks",
+    "InstrumentNode",
     "Meter",
     "MeterSpan",
     "Note",
+    "Region",
+    "Regions",
     "Song",
     "SongError",
     "Track",
-    "TrackNode",
     "Wire",
     "chord",
     "degree",
@@ -367,8 +367,8 @@ def test_song_keys_match_the_code() -> None:
     keys = (
         song.SONG_KEYS
         | song.OPTIONAL_SONG_KEYS
-        | song.MARK_KEYS
-        | song.OPTIONAL_MARK_KEYS
+        | song.REGION_KEYS
+        | song.OPTIONAL_REGION_KEYS
         | song.METER_KEYS
         | song.OPTIONAL_METER_KEYS
         | song.TRACK_KEYS
@@ -392,14 +392,14 @@ def with_key(key: str, value: object) -> dict[str, object]:
         "notes": [note],
         "cc": [cc],
     }
-    mark: dict[str, object] = {"beat": 0, "end": 1, "text": "a"}
+    region: dict[str, object] = {"start": 0, "end": 1, "text": "a"}
     span: dict[str, object] = {"beat": 0, "bar": 4}
     data: dict[str, object] = {"bpm": 100, "tracks": [track]}
     if key in song.SONG_KEYS | song.OPTIONAL_SONG_KEYS:
         data[key] = value
-    if key in (song.MARK_KEYS | song.OPTIONAL_MARK_KEYS) - {"beat"}:
-        mark[key] = value
-        data["marks"] = {"parts": [mark]}
+    if key in (song.REGION_KEYS | song.OPTIONAL_REGION_KEYS):
+        region[key] = value
+        data["regions"] = {"parts": [region]}
     if key in (song.METER_KEYS | song.OPTIONAL_METER_KEYS) - {"beat"}:
         span[key] = value
         data["meter"] = [span]
@@ -431,7 +431,8 @@ VALID_VALUES: dict[str, object] = {
     "control": 7,
     "value": 64,
     "shape": "step",
-    "marks": {"parts": [{"beat": 0, "end": 4, "text": "intro"}]},
+    "start": 0.5,
+    "regions": {"parts": [{"start": 0, "end": 4, "text": "intro"}]},
     "end": 8,
     "text": "verse two",
     "deliberate": True,
@@ -448,11 +449,11 @@ def test_every_song_key_is_placed_and_accepts_a_valid_value() -> None:
         parse_song(data)
 
 
-def test_mark_rows_match_validation() -> None:
+def test_region_rows_match_validation() -> None:
     rows = {row[0]: row[1:] for row in table("Songs")}
-    assert rows["`marks`"][0] == "song, optional"
-    assert rows["`end`"] == ["mark; meter span, optional", "number", "after `beat`"]
-    assert rows["`text`"][:2] == ["mark", "text"]
+    assert rows["`regions`"][0] == "song, optional"
+    assert rows["`end`"] == ["region; meter span, optional", "number", "after `start` or `beat`"]
+    assert rows["`text`"][:2] == ["region", "text"]
     for rejected in (0, -1):
         with pytest.raises(SongError):
             parse_song(with_key("end", rejected))
@@ -460,7 +461,7 @@ def test_mark_rows_match_validation() -> None:
         with pytest.raises(SongError):
             parse_song(with_key("text", rejected))
     with pytest.raises(SongError):
-        parse_song(with_key("marks", {"Parts": [{"beat": 0, "end": 1, "text": "a"}]}))
+        parse_song(with_key("regions", {"Parts": [{"start": 0, "end": 1, "text": "a"}]}))
 
 
 def test_the_track_name_row_matches_validation() -> None:
@@ -480,11 +481,11 @@ def test_the_track_name_row_matches_validation() -> None:
 
 def test_the_deliberate_row_matches_validation() -> None:
     rows = {row[0]: row[1:] for row in table("Songs")}
-    assert rows["`deliberate`"][:2] == ["mark, optional", "`true` or `false`"]
+    assert rows["`deliberate`"][:2] == ["region, optional", "`true` or `false`"]
     parse_song(with_key("deliberate", True))
     parse_song(with_key("deliberate", False))
     for rejected in ("yes", 1, None):
-        with pytest.raises(SongError, match=r"marks\.parts\[0\]\.deliberate"):
+        with pytest.raises(SongError, match=r"regions\.parts\[0\]\.deliberate"):
             parse_song(with_key("deliberate", rejected))
 
 
@@ -498,11 +499,11 @@ def test_meter_rows_match_validation() -> None:
     for rejected in (0, 0.99, -4, "4", None):
         with pytest.raises(SongError, match=r"meter\[0\]\.bar"):
             parse_song(with_key("bar", rejected))
-    # `end` is placed on a mark and on a meter span, and both refuse one at or before `beat`.
+    # `end` is placed on a region and on a meter span, and both refuse one at or before `beat`.
     with pytest.raises(SongError) as error:
         parse_song(with_key("end", 0))
     assert [problem.split(":")[0] for problem in error.value.problems] == [
-        "marks.parts[0].end",
+        "regions.parts[0].end",
         "meter[0].end",
     ]
     with pytest.raises(SongError, match=r"meter\[1\]: must start at or after"):
@@ -515,7 +516,7 @@ def test_the_guide_states_the_meter_and_its_examples_declare_one(tmp_path: Path)
     assert "`Meter.beat_of`" in songs
     assert "Meter never changes audio" in songs
     meter = Meter([MeterSpan(0, 7)])
-    assert '`Mark(meter.beat_of(5), meter.beat_of(9), "Am")`' in songs
+    assert '`Region(meter.beat_of(5), meter.beat_of(9), "Am")`' in songs
     assert (meter.beat_of(5), meter.beat_of(9)) == (meter.bars(63)[4].beat, meter.bars(63)[7].end)
     assert all(example.meter for example in python_examples(tmp_path))
     readings = " ".join(section("Framework readings").split())
@@ -533,10 +534,10 @@ def test_framework_readings_cover_claim_checks() -> None:
     named = set(BACKTICKED.findall(text))
     assert {"warning: <detail>", "unchecked: <reason>", "deliberate: <detail>"} <= named
     assert {"check", "detail", "deliberate", Agrees.TAG, Contradicts.TAG, Unchecked.TAG} <= named
-    assert '`Mark(0, 4, "C", deliberate=True)`' in text
+    assert '`Region(0, 4, "C", deliberate=True)`' in text
     assert "`--track` narrows the notes a claim is checked against" in text
     assert "Neither line changes the exit code" in text
-    assert "Marks never change audio or readings" in " ".join(section("Songs").split())
+    assert "Regions never change audio or readings" in " ".join(section("Songs").split())
 
 
 def integer_ranges() -> list[tuple[str, int, int]]:

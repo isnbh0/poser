@@ -1,4 +1,4 @@
-"""`read-song`: show a song's meter and its authored marks, through the configured vocabularies,
+"""`read-song`: show a song's meter and its authored regions, through the configured vocabularies,
 and read its score through the configured frameworks, without loading plugins."""
 
 import argparse
@@ -17,17 +17,16 @@ from poser.cli.common import (
     load_composition,
 )
 from poser.cli.workspace import WorkspaceError, fill_path_options
-from poser.core.interpreting import interpret_marks, read_song
+from poser.core.interpreting import interpret_regions, read_song
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import load_song
-from poser.core.marks import Mark
 from poser.core.meter import Bar, Stretch
 from poser.core.names import NodeName
 from poser.core.ports import ConfigError, Framework, Vocabulary
 from poser.core.reading import (
     Agrees,
     Ambiguous,
-    AuthoredMarks,
+    AuthoredRegions,
     Check,
     Contradicts,
     FrameworkError,
@@ -41,9 +40,10 @@ from poser.core.reading import (
     TextLayer,
     Unchecked,
     Unknowable,
-    marks_to_data,
     readings_to_data,
+    regions_to_data,
 )
+from poser.core.regions import Region
 from poser.core.rules import plain_number
 from poser.core.song import SongError
 
@@ -132,39 +132,39 @@ def format_readings(readings: SongReadings, bars: Sequence[Bar] = ()) -> str:
     return "\n".join(blocks)
 
 
-def _check_line(mark: Mark, check: Check | None) -> str | None:
-    """What to say under a mark about its check: nothing when it agreed and set no flag."""
+def _check_line(region: Region, check: Check | None) -> str | None:
+    """What to say under a region about its check: nothing when it agreed and set no flag."""
     match check:
         case Contradicts(detail=detail):
-            return f"{'deliberate' if mark.deliberate else 'warning'}: {detail}"
+            return f"{'deliberate' if region.deliberate else 'warning'}: {detail}"
         case Unchecked(reason=reason):
             return f"unchecked: {reason}"
         case Agrees():
-            return "deliberate: not needed, the notes agree" if mark.deliberate else None
+            return "deliberate: not needed, the notes agree" if region.deliberate else None
         case None:
-            return "deliberate: nothing checks this layer" if mark.deliberate else None
+            return "deliberate: nothing checks this layer" if region.deliberate else None
 
 
-def format_marks(authored: AuthoredMarks, bars: Sequence[Bar] = ()) -> str:
-    """One block per mark layer: a header naming what read it, then each mark's authored text,
-    naming the bars of `bars` it covers, with a line under a mark whose check did not simply
+def format_regions(authored: AuthoredRegions, bars: Sequence[Bar] = ()) -> str:
+    """One block per region layer: a header naming what read it, then each region's authored text,
+    naming the bars of `bars` it covers, with a line under a region whose check did not simply
     agree."""
     blocks: list[str] = []
     for name, layer in authored.layers.items():
         match layer:
             case LayerError(detail=detail):
-                blocks.append(f"{name} marks: error: {detail}")
+                blocks.append(f"{name} regions: error: {detail}")
                 continue
-            case ParsedLayer(vocabulary=vocabulary, marks=parsed):
-                header = f"{name} marks ({vocabulary} vocabulary)"
-                marks = tuple((item.mark, item.check) for item in parsed)
-            case TextLayer(marks=text_marks):
-                header = f"{name} marks (text)"
-                marks = tuple((mark, None) for mark in text_marks)
+            case ParsedLayer(vocabulary=vocabulary, regions=parsed):
+                header = f"{name} regions ({vocabulary} vocabulary)"
+                regions = tuple((item.region, item.check) for item in parsed)
+            case TextLayer(regions=text_regions):
+                header = f"{name} regions (text)"
+                regions = tuple((region, None) for region in text_regions)
         lines = [header]
-        for mark, check in marks:
-            lines.append(f"  {_span(mark.beat, mark.end, bars)}: {mark.text}")
-            if (line := _check_line(mark, check)) is not None:
+        for region, check in regions:
+            lines.append(f"  {_span(region.start, region.end, bars)}: {region.text}")
+            if (line := _check_line(region, check)) is not None:
                 lines.append(f"    {line}")
         blocks.append("\n".join(lines))
     return "\n".join(blocks)
@@ -223,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         fail(PROG, error)
         return EXIT_BAD_CONFIG
     try:
-        authored = interpret_marks(request, vocabularies)
+        authored = interpret_regions(request, vocabularies)
     except SongError as error:
         fail(PROG, error)
         return EXIT_BAD_CONFIG
@@ -239,13 +239,13 @@ def main(argv: list[str] | None = None) -> int:
                 rest = {key: value for key, value in data.items() if key != "end"}
                 data = {"end": data["end"], "meter": meter_to_json(stretches), **rest}
             if authored.layers:
-                data["marks"] = marks_to_data(authored)
+                data["regions"] = regions_to_data(authored)
         print(json.dumps(data, indent=2))
     else:
         if block := format_meter(stretches):
             print(block)
         if authored.layers:
-            print(format_marks(authored, bars))
+            print(format_regions(authored, bars))
         if not frameworks:
             preset = composition.config.preset
             print("no frameworks are configured" + (f" (preset {preset})" if preset else ""))

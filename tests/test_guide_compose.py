@@ -101,7 +101,7 @@ def test_a_part_without_a_section_heading_is_refused(part: str) -> None:
 TONAL = (Identifier("tonal"),)
 CHORDS = (Identifier("chords"),)
 WESTERN_VOCABULARIES = (Identifier("chords"), Identifier("key"))
-NO_VOCABULARIES = "No vocabularies are configured; every mark layer is text."
+NO_VOCABULARIES = "No vocabularies are configured; every region layer is text."
 
 
 @pytest.mark.parametrize(

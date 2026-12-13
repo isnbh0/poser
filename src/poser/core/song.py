@@ -4,19 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NotRequired, TypedDict, cast
 
-from poser.core.graph import EffectNode, Graph, GraphNode, TrackNode, Wire
-from poser.core.marks import (
-    NO_MARKS,
-    Mark,
-    Marks,
-    MarksData,
-    layer_list_problems,
-    layer_name_problems,
-    layer_order_problems,
-    layers_to_data,
-    mark_problems,
-    marks_field_problems,
-)
+from poser.core.graph import EffectNode, Graph, GraphNode, InstrumentNode, Wire
 from poser.core.meter import (
     NO_METER,
     Meter,
@@ -28,6 +16,18 @@ from poser.core.meter import (
     meter_to_data,
 )
 from poser.core.names import TrackName
+from poser.core.regions import (
+    NO_REGIONS,
+    Region,
+    Regions,
+    RegionsData,
+    layer_list_problems,
+    layer_name_problems,
+    layer_order_problems,
+    layers_to_data,
+    region_problems,
+    regions_field_problems,
+)
 from poser.core.rules import (
     ControlChange,
     ControlData,
@@ -57,11 +57,11 @@ from poser.core.rules import (
 from poser.core.sounds import SoundRef, parse_sound_ref
 
 SONG_KEYS = {"bpm", "tracks"}
-OPTIONAL_SONG_KEYS = {"marks", "meter"}
+OPTIONAL_SONG_KEYS = {"regions", "meter"}
 METER_KEYS = {"beat", "bar"}
 OPTIONAL_METER_KEYS = {"end"}
-MARK_KEYS = {"beat", "end", "text"}
-OPTIONAL_MARK_KEYS = {"deliberate"}
+REGION_KEYS = {"start", "end", "text"}
+OPTIONAL_REGION_KEYS = {"deliberate"}
 TRACK_KEYS = {"name", "sound", "notes"}
 OPTIONAL_TRACK_KEYS = {"gain", "cc", "effects", "pitched"}
 NOTE_KEYS = {"beat", "pitch", "length", "velocity"}
@@ -114,8 +114,8 @@ class Track:
 class Song:
     bpm: float
     tracks: tuple[Track, ...]
-    # The author's marks, which no render, key, or reading uses.
-    marks: Marks = NO_MARKS
+    # The author's regions, which no render, key, or reading uses.
+    regions: Regions = NO_REGIONS
     # The declared bars, which no render or key uses.
     meter: Meter = NO_METER
 
@@ -123,7 +123,7 @@ class Song:
         values = {
             "bpm": self.bpm,
             "tracks": self.tracks,
-            "marks": self.marks,
+            "regions": self.regions,
             "meter": self.meter,
         }
         if problems := _song_problems(values, "Song"):
@@ -132,7 +132,7 @@ class Song:
 
     def graph(self) -> Graph:
         """Compile the song to its graph: each track's node followed by its effect chain, wired
-        in series, in song order, with the song's marks and meter.
+        in series, in song order, with the song's regions and meter.
 
         Chain nodes are named `<track>.<effect>`, and a recipe a track lists twice takes an
         ordinal: `<track>.drive.2`. The track's gain compiles onto the chain's leaf, so the fader
@@ -145,9 +145,9 @@ class Song:
         wires: list[Wire] = []
         for track in self.tracks:
             nodes.append(
-                TrackNode(
+                InstrumentNode(
                     name=track.name,
-                    gain_db=0.0 if track.effects else track.gain,
+                    gain=0.0 if track.effects else track.gain,
                     sound=track.sound,
                     notes=track.notes,
                     cc=track.cc,
@@ -169,16 +169,14 @@ class Song:
                         ]
                     )
                 generated.add(name)
-                nodes.append(
-                    EffectNode(name=name, effect=recipe, gain_db=track.gain if last else 0.0)
-                )
+                nodes.append(EffectNode(name=name, effect=recipe, gain=track.gain if last else 0.0))
                 wires.append(Wire(previous, name, "audio"))
                 previous = name
         return Graph(
             bpm=self.bpm,
             nodes=tuple(nodes),
             wires=tuple(wires),
-            marks=self.marks,
+            regions=self.regions,
             meter=self.meter,
         )
 
@@ -214,15 +212,15 @@ class TrackData(TypedDict):
 class SongData(TypedDict):
     bpm: float
     tracks: list[TrackData]
-    marks: NotRequired[MarksData]
+    regions: NotRequired[RegionsData]
     meter: NotRequired[MeterData]
 
 
 def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
     """Check every field of a song built in code, whose tracks are objects."""
     problems = song_field_problems(values, where)
-    if "marks" in values:
-        problems += marks_field_problems(values["marks"], where)
+    if "regions" in values:
+        problems += regions_field_problems(values["regions"], where)
     if "meter" in values:
         problems += meter_field_problems(values["meter"], where)
     tracks = values["tracks"]
@@ -369,53 +367,53 @@ def _parse_track(value: object, where: str, problems: list[str]) -> Track | None
     )
 
 
-def _parse_mark(value: object, where: str, problems: list[str]) -> Mark | None:
+def _parse_region(value: object, where: str, problems: list[str]) -> Region | None:
     data = _mapping(value)
     if data is None:
         problems.append(f"{where}: must be a mapping, got {value!r}")
         return None
-    _check_keys(data, MARK_KEYS, where, problems, OPTIONAL_MARK_KEYS)
+    _check_keys(data, REGION_KEYS, where, problems, OPTIONAL_REGION_KEYS)
 
-    field_problems = mark_problems(_present(data, MARK_KEYS | OPTIONAL_MARK_KEYS), where)
+    field_problems = region_problems(_present(data, REGION_KEYS | OPTIONAL_REGION_KEYS), where)
     problems += field_problems
-    beat, end, text = data.get("beat"), data.get("end"), data.get("text")
+    start, end, text = data.get("start"), data.get("end"), data.get("text")
     deliberate = data.get("deliberate", False)
     # These fail only when a problem was reported. A missing key reads as None.
     if field_problems or not (
-        is_number(beat)
+        is_number(start)
         and is_number(end)
         and isinstance(text, str)
         and isinstance(deliberate, bool)
     ):
         return None
-    return Mark(beat=beat, end=end, text=text, deliberate=deliberate)
+    return Region(start=start, end=end, text=text, deliberate=deliberate)
 
 
-def _parse_marks(value: object, problems: list[str]) -> Marks:
-    """Parse a song's marks, reporting every problem at its path, such as `marks.chords[1]`."""
+def _parse_regions(value: object, problems: list[str]) -> Regions:
+    """Parse a song's regions, reporting every problem at its path, such as `regions.chords[1]`."""
     data = _mapping(value)
     if data is None:
-        problems.append(f"marks: must be a mapping of layer names to marks, got {value!r}")
-        return Marks()
+        problems.append(f"regions: must be a mapping of layer names to regions, got {value!r}")
+        return Regions()
     before = len(problems)
-    layers: dict[str, list[Mark]] = {}
+    layers: dict[str, list[Region]] = {}
     for name, raw in data.items():
-        where = f"marks.{name}"
-        problems += layer_name_problems(name, "marks")
+        where = f"regions.{name}"
+        problems += layer_name_problems(name, "regions")
         list_problems = layer_list_problems(raw, where)
         problems += list_problems
         if list_problems or not isinstance(raw, list):
             continue
         parsed = [
-            (index, _parse_mark(item, f"{where}[{index}]", problems))
+            (index, _parse_region(item, f"{where}[{index}]", problems))
             for index, item in enumerate(raw)
         ]
-        valid = [(index, mark) for index, mark in parsed if mark is not None]
+        valid = [(index, region) for index, region in parsed if region is not None]
         problems += layer_order_problems(valid, where)
         if isinstance(name, str):
-            layers[name] = [mark for _, mark in valid]
-    # Marks are built only from a layer set without problems, which the constructor accepts.
-    return Marks() if len(problems) > before else Marks(layers)
+            layers[name] = [region for _, region in valid]
+    # Regions are built only from a layer set without problems, which the constructor accepts.
+    return Regions() if len(problems) > before else Regions(layers)
 
 
 def _parse_meter_span(value: object, where: str, problems: list[str]) -> MeterSpan | None:
@@ -472,7 +470,7 @@ def parse_song(value: object) -> Song:
         ]
         tracks = [track for track in parsed if track is not None]
     problems += duplicate_name_problems(tracks, "")
-    marks = _parse_marks(data["marks"], problems) if "marks" in data else Marks()
+    regions = _parse_regions(data["regions"], problems) if "regions" in data else Regions()
     meter = _parse_meter(data["meter"], problems) if "meter" in data else NO_METER
 
     bpm = data.get("bpm")
@@ -481,7 +479,7 @@ def parse_song(value: object) -> Song:
         raise SongError(problems)
     if problems := length_problems(bpm, tracks, "song"):
         raise SongError(problems)
-    return Song(bpm=bpm, tracks=tuple(tracks), marks=marks, meter=meter)
+    return Song(bpm=bpm, tracks=tuple(tracks), regions=regions, meter=meter)
 
 
 def _track_to_data(track: Track) -> TrackData:
@@ -515,9 +513,9 @@ def song_to_data(song: Song) -> SongData:
         "bpm": plain_number(song.bpm),
         "tracks": [_track_to_data(track) for track in song.tracks],
     }
-    # A song without marks keeps the record text it had before marks existed.
-    if song.marks:
-        data["marks"] = layers_to_data(song.marks)
+    # A song without regions keeps the record text it had before regions existed.
+    if song.regions:
+        data["regions"] = layers_to_data(song.regions)
     # A song without a meter keeps the record text it had before meter existed.
     if song.meter:
         data["meter"] = meter_to_data(song.meter)

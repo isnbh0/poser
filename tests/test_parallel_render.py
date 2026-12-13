@@ -44,7 +44,7 @@ from poser.core.ports import (
     RenderRequest,
     WorkerTarget,
 )
-from poser.core.rendering import Rendered, TrackResult, render_song
+from poser.core.rendering import NodeResult, Rendered, render_song
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
 from poser.core.watching import Watch
@@ -158,7 +158,7 @@ def render(
     force: bool = False,
     effect: FakeEffect | None = None,
     workers_factory: Callable[[], WorkerPool] | None = None,
-) -> list[TrackResult]:
+) -> list[NodeResult]:
     """Render the song once on the store, the way a command would."""
     effects = {} if effect is None else {Identifier("drive"): effect}
     return render_song(
@@ -176,7 +176,7 @@ def render(
     )
 
 
-def all_rendered(results: list[TrackResult]) -> bool:
+def all_rendered(results: list[NodeResult]) -> bool:
     return all(
         isinstance(result, Rendered) and result.status is StemStatus.RENDERED for result in results
     )
@@ -332,7 +332,7 @@ def test_identical_units_render_once_under_concurrency(tmp_path: Path) -> None:
         assert all_rendered(results), force
         assert len(instrument.renders) == 1, force  # Rendered once, not once per identical unit.
         assert len(store.song(SONG_ID).state.units) == 1, force
-        names = sorted(str(result.track) for result in results)
+        names = sorted(str(result.node) for result in results)
         assert names == ["bass", "lead"], force
 
 

@@ -1,5 +1,5 @@
 """Claim checks: the pitch-class tally, the key and chord rules with their thresholds, their
-calibration against generated songs, and `interpret_marks` checking claims."""
+calibration against generated songs, and `interpret_regions` checking claims."""
 
 import random
 from collections.abc import Callable, Mapping
@@ -15,7 +15,7 @@ from poser.adapters.chords import (
     ChordsVocabulary,
     parse_chord,
 )
-from poser.adapters.tonal import KEY_OUTSIDE_LIMIT, KeyMark, KeyVocabulary
+from poser.adapters.tonal import KEY_OUTSIDE_LIMIT, KeyRegion, KeyVocabulary
 from poser.core.evidence import (
     BETWEEN,
     TOO_LITTLE,
@@ -25,9 +25,8 @@ from poser.core.evidence import (
     tally_pitches,
     twelve_tone_obstacle,
 )
-from poser.core.interpreting import interpret_marks
+from poser.core.interpreting import interpret_regions
 from poser.core.jsonvalue import JsonValue
-from poser.core.marks import Mark, Marks
 from poser.core.names import Identifier, NodeName
 from poser.core.ports import Claim, Vocabulary
 from poser.core.reading import (
@@ -41,6 +40,7 @@ from poser.core.reading import (
     TextLayer,
     Unchecked,
 )
+from poser.core.regions import Region, Regions
 from poser.core.rules import Note
 from poser.core.song import Song, Track
 from poser.reference_setups.surge.showcase import build as build_showcase
@@ -159,10 +159,10 @@ def test_the_obstacles_to_a_twelve_tone_rule() -> None:
 
 # The key rule
 
-C_MAJOR = KeyMark(0, "major")
+C_MAJOR = KeyRegion(0, "major")
 
 
-def test_key_marks_and_chords_are_claims() -> None:
+def test_key_regions_and_chords_are_claims() -> None:
     assert isinstance(C_MAJOR, Claim)
     assert isinstance(chord("C"), Claim)
 
@@ -179,16 +179,16 @@ def test_a_major_key_is_contradicted_by_a_distant_triad() -> None:
 
 
 def test_minor_allows_the_raised_sixth_and_seventh() -> None:
-    assert KeyMark(9, "minor").check(evenly(A, B, C, D, E, FS, GS, F, G)) == Agrees()
-    assert len(KeyMark(9, "minor").allowed) == 9
+    assert KeyRegion(9, "minor").check(evenly(A, B, C, D, E, FS, GS, F, G)) == Agrees()
+    assert len(KeyRegion(9, "minor").allowed) == 9
 
 
 def test_a_modal_key_agrees_with_its_own_scale() -> None:
     dorian = evenly(D, E, F, G, A, B, C)
 
-    assert KeyMark(2, "dorian").check(dorian) == Agrees()
-    assert KeyMark(2, "minor").check(dorian) == Agrees()
-    assert KeyMark(2, "phrygian").check(dorian) == Contradicts(
+    assert KeyRegion(2, "dorian").check(dorian) == Agrees()
+    assert KeyRegion(2, "minor").check(dorian) == Agrees()
+    assert KeyRegion(2, "phrygian").check(dorian) == Contradicts(
         "29% of the sounding time is outside D phrygian, most on E and B"
     )
 
@@ -202,7 +202,7 @@ def test_the_key_limit_is_pinned() -> None:
 
 
 def test_a_parallel_minor_passage_contradicts_a_major_key() -> None:
-    check = KeyMark(2, "major").check(evenly(D, E, F, G, A, AS, C))
+    check = KeyRegion(2, "major").check(evenly(D, E, F, G, A, AS, C))
 
     assert check == Contradicts("43% of the sounding time is outside D major, most on C, F and A#")
 
@@ -276,8 +276,8 @@ def test_a_key_warning_echoes_the_label_and_spells_notes_as_its_tonic_is_spelled
     outside = "30% of the sounding time is outside {}, most on {}"
     flat, sharp = vocabulary.parse("Db major"), vocabulary.parse("C# major")
 
-    assert isinstance(flat, KeyMark)
-    assert isinstance(sharp, KeyMark)
+    assert isinstance(flat, KeyRegion)
+    assert isinstance(sharp, KeyRegion)
     assert flat == sharp
     assert flat.check(tally) == Contradicts(outside.format("Db major", "D, E and A"))
     assert sharp.check(tally) == Contradicts(outside.format("C# major", "D, E and A"))
@@ -285,8 +285,8 @@ def test_a_key_warning_echoes_the_label_and_spells_notes_as_its_tonic_is_spelled
         "29% of the sounding time is outside Db major, most on D and B"
     )
     flat_f, natural_f = vocabulary.parse("Bb major"), vocabulary.parse("F major")
-    assert isinstance(flat_f, KeyMark)
-    assert isinstance(natural_f, KeyMark)
+    assert isinstance(flat_f, KeyRegion)
+    assert isinstance(natural_f, KeyRegion)
     black = evenly(AS, D, F, CS, FS, GS)
     assert flat_f.check(black) == Contradicts(
         "50% of the sounding time is outside Bb major, most on Db, Gb and Ab"
@@ -299,7 +299,7 @@ def test_a_key_warning_echoes_the_label_and_spells_notes_as_its_tonic_is_spelled
 def test_the_guides_examples_of_wrong_labels_that_pass_behave_as_stated() -> None:
     scale = evenly(C, D, E, F, G, A, B, C + 12)
     triads = held({C: 8, E: 8, G: 8, F: 4, A: 4, C + 12: 4, B: 4, D: 4, G + 12: 4})
-    keys = {mode: KeyMark(0, mode) for mode in ("lydian", "mixolydian", "minor")}
+    keys = {mode: KeyRegion(0, mode) for mode in ("lydian", "mixolydian", "minor")}
 
     assert [key.check(scale) for key in keys.values()] == [Agrees()] * 3
     assert keys["lydian"].check(triads) == keys["mixolydian"].check(triads) == Agrees()
@@ -388,48 +388,48 @@ def test_generated_songs_agree_with_their_own_key_and_not_with_a_distant_one() -
     for seed in SEEDS:
         song, (tonic, mode) = tonal_song(seed)
         tally = whole(song)
-        assert KeyMark(tonic, mode).check(tally) == Agrees(), seed
-        distant = KeyMark((tonic + 6) % 12, mode).check(tally)
+        assert KeyRegion(tonic, mode).check(tally) == Agrees(), seed
+        distant = KeyRegion((tonic + 6) % 12, mode).check(tally)
         contradicted += isinstance(distant, Contradicts)
 
     assert contradicted >= 0.95 * len(SEEDS)
 
 
 def test_generated_chords_agree_with_their_labels_and_not_with_altered_ones() -> None:
-    marks = transposed = swapped = 0
+    regions = transposed = swapped = 0
     for seed in SEEDS:
         song, _ = tonal_song(seed)
         score = ScoreRequest.default(song.graph())
         for start, end, text in chord_labels(song):
             tally = tally_pitches(score, start, end)
             label = chord(text)
-            marks += 1
+            regions += 1
             assert label.check(tally) == Agrees(), (seed, start, text)
             moved = Chord((label.root + 6) % 12, label.quality, (label.bass + 6) % 12)
             transposed += isinstance(moved.check(tally), Contradicts)
             other = Chord(label.root, {"maj": "min", "min": "maj"}[label.quality], label.bass)
             swapped += isinstance(other.check(tally), Contradicts)
 
-    assert marks == 16 * len(SEEDS)
-    assert transposed >= 0.95 * marks
-    assert swapped >= 0.9 * marks
+    assert regions == 16 * len(SEEDS)
+    assert transposed >= 0.95 * regions
+    assert swapped >= 0.9 * regions
 
 
 VOCABULARIES: tuple[Vocabulary, ...] = (KeyVocabulary(), ChordsVocabulary())
 
 
-def test_every_showcase_key_and_chord_mark_agrees_with_its_notes() -> None:
-    authored = interpret_marks(ScoreRequest.default(build_showcase().graph()), VOCABULARIES)
+def test_every_showcase_key_and_chord_region_agrees_with_its_notes() -> None:
+    authored = interpret_regions(ScoreRequest.default(build_showcase().graph()), VOCABULARIES)
 
     assert set(authored.layers) == {"chords", "key"}
     for layer in authored.layers.values():
         assert isinstance(layer, ParsedLayer)
-        assert layer.marks
-        for parsed in layer.marks:
+        assert layer.regions
+        for parsed in layer.regions:
             assert parsed.check == Agrees(), parsed
 
 
-# `interpret_marks` checking claims
+# `interpret_regions` checking claims
 
 TRIAD = Track("keys", "synth", tuple(Note(0, pitch, 4, 100) for pitch in (C, E, G)))
 LATER = Track("later", "synth", (Note(8, C, 4, 100),))
@@ -485,21 +485,26 @@ class Fixed:
 
 def checks(layer: object) -> list[object]:
     assert isinstance(layer, ParsedLayer)
-    return [parsed.check for parsed in layer.marks]
+    return [parsed.check for parsed in layer.regions]
 
 
 def test_interpreting_checks_each_claim_in_its_own_span() -> None:
-    marks = Marks(
+    regions = Regions(
         {
-            "chords": [Mark(0, 2, "C"), Mark(2, 4, "F#"), Mark(4, 8, "C"), Mark(8, 12, "C")],
-            "key": [Mark(0, 4, "C major")],
-            "parts": [Mark(0, 4, "intro")],
-            "plain": [Mark(0, 4, "anything")],
+            "chords": [
+                Region(0, 2, "C"),
+                Region(2, 4, "F#"),
+                Region(4, 8, "C"),
+                Region(8, 12, "C"),
+            ],
+            "key": [Region(0, 4, "C major")],
+            "parts": [Region(0, 4, "intro")],
+            "plain": [Region(0, 4, "anything")],
         }
     )
-    song = Song(120, (TRIAD, LATER), marks=marks)
+    song = Song(120, (TRIAD, LATER), regions=regions)
 
-    authored = interpret_marks(
+    authored = interpret_regions(
         ScoreRequest.default(song.graph()), [*VOCABULARIES, Fixed("plain", Plain("p"))]
     )
 
@@ -512,17 +517,17 @@ def test_interpreting_checks_each_claim_in_its_own_span() -> None:
         Agrees(),
     ]
     assert checks(authored.layers["key"]) == [Agrees()]
-    assert authored.layers["parts"] == TextLayer((Mark(0, 4, "intro"),))
+    assert authored.layers["parts"] == TextLayer((Region(0, 4, "intro"),))
     assert checks(authored.layers["plain"]) == [None]
 
 
 def test_a_claim_is_checked_against_the_selected_tracks() -> None:
     other = Track("other", "synth", tuple(Note(0, p, 4, 100) for p in (FS, AS, CS, DS, GS)))
-    song = Song(120, (TRIAD, other), marks=Marks({"chords": [Mark(0, 4, "C")]}))
+    song = Song(120, (TRIAD, other), regions=Regions({"chords": [Region(0, 4, "C")]}))
     graph = song.graph()
 
-    everything = interpret_marks(ScoreRequest.default(graph), VOCABULARIES)
-    selected = interpret_marks(ScoreRequest(graph, (NodeName("keys"),)), VOCABULARIES)
+    everything = interpret_regions(ScoreRequest.default(graph), VOCABULARIES)
+    selected = interpret_regions(ScoreRequest(graph, (NodeName("keys"),)), VOCABULARIES)
 
     assert isinstance(checks(everything.layers["chords"])[0], Contradicts)
     assert checks(selected.layers["chords"]) == [Agrees()]
@@ -532,14 +537,14 @@ def test_a_silent_span_is_unchecked_without_calling_the_claim() -> None:
     def fail(_: PitchTally) -> object:
         raise AssertionError("called")
 
-    song = Song(120, (TRIAD, LATER), marks=Marks({"probe": [Mark(4, 8, "x")]}))
+    song = Song(120, (TRIAD, LATER), regions=Regions({"probe": [Region(4, 8, "x")]}))
 
-    authored = interpret_marks(ScoreRequest.default(song.graph()), [Fixed("probe", Probe(fail))])
+    authored = interpret_regions(ScoreRequest.default(song.graph()), [Fixed("probe", Probe(fail))])
 
     assert checks(authored.layers["probe"]) == [Unchecked("no selected notes sound")]
 
 
-def test_a_mark_past_the_song_s_end_is_tallied_up_to_the_end() -> None:
+def test_a_region_past_the_song_s_end_is_tallied_up_to_the_end() -> None:
     seen: list[PitchTally] = []
 
     def record(tally: PitchTally) -> object:
@@ -547,14 +552,14 @@ def test_a_mark_past_the_song_s_end_is_tallied_up_to_the_end() -> None:
         return Agrees()
 
     long = Track("keys", "synth", (Note(0, C, 4, 100), Note(2, E, 2, 100)))
-    song = Song(120, (long,), marks=Marks({"probe": [Mark(1, 100, "x")]}))
+    song = Song(120, (long,), regions=Regions({"probe": [Region(1, 100, "x")]}))
     score = ScoreRequest.default(song.graph())
 
-    authored = interpret_marks(score, [Fixed("probe", Probe(record))])
+    authored = interpret_regions(score, [Fixed("probe", Probe(record))])
 
     layer = authored.layers["probe"]
     assert isinstance(layer, ParsedLayer)
-    assert layer.marks[0].mark == Mark(1, 4, "x")
+    assert layer.regions[0].region == Region(1, 4, "x")
     assert seen == [tally_pitches(score, 1, 4)]
     assert seen[0].total == 5
 
@@ -577,10 +582,10 @@ def raising(_: PitchTally) -> object:
 def test_a_faulty_check_fails_only_its_layer(
     answer: Callable[[PitchTally], object], detail: str
 ) -> None:
-    marks = Marks({"probe": [Mark(0, 4, "x")], "chords": [Mark(0, 4, "C")]})
-    song = Song(120, (TRIAD,), marks=marks)
+    regions = Regions({"probe": [Region(0, 4, "x")], "chords": [Region(0, 4, "C")]})
+    song = Song(120, (TRIAD,), regions=regions)
 
-    authored = interpret_marks(
+    authored = interpret_regions(
         ScoreRequest.default(song.graph()), [Fixed("probe", Probe(answer)), *VOCABULARIES]
     )
 

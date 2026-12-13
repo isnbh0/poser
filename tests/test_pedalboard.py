@@ -2940,7 +2940,7 @@ def group_request(tmp_path: Path, frames: int = 1200) -> GroupRenderRequest:
         wires=(
             Wire("loop", "late", "audio"),
             Wire("late", "loop.drive", "audio"),
-            Wire("loop.drive", "loop", "audio", gain_db=-12),
+            Wire("loop.drive", "loop", "audio", gain=-12),
         ),
         outputs=(
             (NodeName("late"), tmp_path / "late.npy"),

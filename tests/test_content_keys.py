@@ -168,7 +168,7 @@ def test_a_gain_and_its_order_are_part_of_a_mix_key() -> None:
     flat = mix_key([0.0, -3.0], keys)
     assert mix_key([0.0, -6.0], keys) != flat
     assert mix_key([-3.0, 0.0], keys) != flat
-    # The caller normalizes, as the analysis does with `float(gain_db)`.
+    # The caller normalizes, as the analysis does with `float(gain)`.
     assert mix_key([0.0, -3.0], keys) == mix_key([float(0), -3.0], keys)
 
 

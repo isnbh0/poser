@@ -49,7 +49,7 @@ class FrameworkListing:
 def _vocabulary_sentence(listing: FrameworkListing) -> str:
     names = ", ".join(f"`{name}`" for name in listing.vocabularies)
     if not names:
-        return "No vocabularies are configured; every mark layer is text."
+        return "No vocabularies are configured; every region layer is text."
     if listing.vocabulary_preset is None:
         return f"Vocabularies: {names} (listed in poser.toml)."
     default = " (the default)" if listing.vocabulary_default else ""

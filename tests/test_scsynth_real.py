@@ -31,7 +31,7 @@ from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, SongId
 from poser.core.performance import Control, NoteOff, NoteOn, Performance
 from poser.core.ports import RenderRequest, ResolvedSound
-from poser.core.rendering import Rendered, TrackResult
+from poser.core.rendering import NodeResult, Rendered
 from poser.core.report import CompleteReport
 from poser.core.song import Note, Song, Track
 
@@ -385,7 +385,7 @@ def two_engine_song(plugin_instrument: str) -> Song:
     )
 
 
-def render(composition: Composition, song: Song, song_id: str, *, force: bool) -> list[TrackResult]:
+def render(composition: Composition, song: Song, song_id: str, *, force: bool) -> list[NodeResult]:
     from poser.core.rendering import render_song
 
     return render_song(
@@ -420,7 +420,7 @@ def test_two_engine_timeline_and_cache(tmp_path: Path) -> None:
     frames = stem_samples_of(song)
 
     first = render(composition, song, "songs/two-engines.py", force=True)
-    by_track = {str(result.track): result for result in first}
+    by_track = {str(result.node): result for result in first}
     assert set(by_track) == {"synth", "strings"}
     for result in first:
         assert isinstance(result, Rendered), result
@@ -439,7 +439,7 @@ def test_two_engine_timeline_and_cache(tmp_path: Path) -> None:
     # Touching only the scsynth sound's meta re-renders only the scsynth node.
     (source / "voice.json").write_text('{"cc": {"1": "amp"}}', encoding="utf-8", newline="\n")
     third = render(composition, song, "songs/two-engines.py", force=False)
-    by_track = {str(result.track): result for result in third}
+    by_track = {str(result.node): result for result in third}
     synth, strings = by_track["synth"], by_track["strings"]
     assert isinstance(synth, Rendered), synth
     assert isinstance(strings, Rendered), strings
@@ -478,7 +478,7 @@ def test_two_engine_mix_sums_the_leaves(tmp_path: Path) -> None:
     mix = composition.audio_files().read(record / report.mix.path, frames)
     assert isinstance(mix, Audio)
     gains = {str(track.name): track.gain for track in song.tracks}
-    by_track = {str(result.track): result for result in results}
+    by_track = {str(result.node): result for result in results}
     stems = {}
     for name, gain in gains.items():
         result = by_track[name]

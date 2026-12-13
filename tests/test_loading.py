@@ -8,7 +8,7 @@ import yaml
 
 from poser.adapters.song_formats import ScriptSongFormat, YamlSongFormat
 from poser.core.loading import LoadedSong, load_song
-from poser.core.marks import Mark, Marks
+from poser.core.regions import Region, Regions
 from poser.core.song import Song, SongError
 
 FORMATS = (YamlSongFormat(), ScriptSongFormat())
@@ -17,16 +17,20 @@ NOTE = {"beat": 0, "pitch": 60, "length": 1, "velocity": 100}
 
 def write_yaml(path: Path, effects: list[str]) -> Path:
     track = {"name": "lead", "sound": "synth", "notes": [NOTE], "effects": effects}
-    data = {"bpm": 120, "tracks": [track], "marks": {"parts": [{"beat": 0, "end": 1, "text": "a"}]}}
+    data = {
+        "bpm": 120,
+        "tracks": [track],
+        "regions": {"parts": [{"start": 0, "end": 1, "text": "a"}]},
+    }
     path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
     return path
 
 
 def write_graph_script(path: Path) -> Path:
     path.write_text(
-        "from poser import EffectNode, Graph, Note, TrackNode, Wire\n\n\n"
+        "from poser import EffectNode, Graph, Note, InstrumentNode, Wire\n\n\n"
         "def build() -> Graph:\n"
-        "    lead = TrackNode('lead', sound='synth', notes=(Note(0, 60, 1, 100),))\n"
+        "    lead = InstrumentNode('lead', sound='synth', notes=(Note(0, 60, 1, 100),))\n"
         "    room = EffectNode('room', effect='reverb')\n"
         "    return Graph(120, (lead, room), (Wire('lead', 'room', 'audio'),))\n",
         encoding="utf-8",
@@ -35,12 +39,12 @@ def write_graph_script(path: Path) -> Path:
     return path
 
 
-def test_a_yaml_song_loads_with_its_lowered_graph_and_marks(tmp_path: Path) -> None:
+def test_a_yaml_song_loads_with_its_lowered_graph_and_regions(tmp_path: Path) -> None:
     loaded = load_song(write_yaml(tmp_path / "song.yaml", ["drive"]), FORMATS)
 
     assert isinstance(loaded.source, Song)
     assert loaded.graph == loaded.source.graph()
-    assert loaded.graph.marks == loaded.source.marks == Marks({"parts": [Mark(0, 1, "a")]})
+    assert loaded.graph.regions == loaded.source.regions == Regions({"parts": [Region(0, 1, "a")]})
 
 
 def test_a_script_graph_is_its_own_graph(tmp_path: Path) -> None:

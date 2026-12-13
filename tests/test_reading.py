@@ -1,5 +1,5 @@
 """The reading types' laws, the score request, `read_song`'s error handling, and
-`interpret_marks`."""
+`interpret_regions`."""
 
 import math
 import re
@@ -13,22 +13,21 @@ from fakes import adapter_context
 from generated_songs import random_song
 
 from poser.adapters.tonal import create_tonal
-from poser.core.graph import EffectNode, Graph, TrackNode, Wire
-from poser.core.interpreting import interpret_marks, read_song
+from poser.core.graph import EffectNode, Graph, InstrumentNode, Wire
+from poser.core.interpreting import interpret_regions, read_song
 from poser.core.jsonvalue import JsonValue
-from poser.core.marks import Mark, Marks
 from poser.core.names import Identifier, NodeName
 from poser.core.ports import Framework, Vocabulary
 from poser.core.reading import (
     Agrees,
     Ambiguous,
-    AuthoredMarks,
+    AuthoredRegions,
     Contradicts,
     FrameworkError,
     Known,
     LayerError,
     ParsedLayer,
-    ParsedMark,
+    ParsedRegion,
     Reading,
     ReadingSpan,
     ReadingValue,
@@ -37,9 +36,10 @@ from poser.core.reading import (
     TextLayer,
     Unchecked,
     Unknowable,
-    marks_to_data,
     readings_to_data,
+    regions_to_data,
 )
+from poser.core.regions import Region, Regions
 from poser.core.rules import ControlChange, Note, SongError
 from poser.core.song import Song, Track
 
@@ -147,8 +147,8 @@ def graph() -> Graph:
     return Graph(
         120,
         (
-            TrackNode("keys", sound="synth", notes=(NOTE,)),
-            TrackNode("drums", sound="kit", notes=(NOTE,), pitched=False),
+            InstrumentNode("keys", sound="synth", notes=(NOTE,)),
+            InstrumentNode("drums", sound="kit", notes=(NOTE,), pitched=False),
             EffectNode("wet", effect="reverb"),
         ),
         (Wire("keys", "wet", "audio"),),
@@ -306,46 +306,46 @@ def test_readings_have_a_json_form() -> None:
     }
 
 
-def test_frameworks_never_see_marks() -> None:
+def test_frameworks_never_see_regions() -> None:
     seen: list[ScoreRequest] = []
 
     def record(request: ScoreRequest) -> Reading[ReadingValue]:
         seen.append(request)
         return good(request)
 
-    marked = Song(120, (KEYS, BASS), marks=Marks({"parts": [Mark(0, 4, "intro")]})).graph()
-    assert marked.marks
+    marked = Song(120, (KEYS, BASS), regions=Regions({"parts": [Region(0, 4, "intro")]})).graph()
+    assert marked.regions
     request = ScoreRequest(marked, (NodeName("bass"),))
 
     read_song(request, [Fake("recording", record)])
 
     (received,) = seen
-    assert received.song.marks == Marks()
+    assert received.song.regions == Regions()
     assert received.tracks == ("bass",)
-    assert received.song == replace(marked, marks=Marks())
+    assert received.song == replace(marked, regions=Regions())
 
 
-MARKS = Marks(
+MARKS = Regions(
     {
-        "chords": [Mark(0, 4, "Am"), Mark(4, 8, "F"), Mark(8, 64, "C")],
-        "parts": [Mark(0.5, 100, "all of it")],
+        "chords": [Region(0, 4, "Am"), Region(4, 8, "F"), Region(8, 64, "C")],
+        "parts": [Region(0.5, 100, "all of it")],
     }
 )
 
 
-def test_marks_never_change_a_reading_of_a_generated_song() -> None:
-    """A smoke test over real songs; `test_frameworks_never_see_marks` is the guard."""
+def test_regions_never_change_a_reading_of_a_generated_song() -> None:
+    """A smoke test over real songs; `test_frameworks_never_see_regions` is the guard."""
     root = Path()
     tonal = cast("Framework", create_tonal({}, adapter_context(root, root, root)))
     for seed in range(300):
         song = random_song(seed)
-        marked = replace(song, marks=MARKS)
+        marked = replace(song, regions=MARKS)
         assert read_song(ScoreRequest.default(marked.graph()), [tonal]) == read_song(
             ScoreRequest.default(song.graph()), [tonal]
         ), seed
 
 
-# Authored marks
+# Authored regions
 
 
 @pytest.mark.parametrize("reason", ["", " a", "a ", "a\nb", "a\rb", 3])
@@ -361,46 +361,49 @@ def test_a_rejection_keeps_its_reason() -> None:
 X, Y = Label("x"), Label("y")
 
 
-def test_authored_marks_hold_every_mark_within_their_end() -> None:
+def test_authored_regions_hold_every_region_within_their_end() -> None:
     layers = {
-        "fake": ParsedLayer(Identifier("fake"), (ParsedMark(Mark(0, 4, "x"), X),)),
-        "parts": TextLayer((Mark(1, 2, "a"),)),
+        "fake": ParsedLayer(Identifier("fake"), (ParsedRegion(Region(0, 4, "x"), X),)),
+        "parts": TextLayer((Region(1, 2, "a"),)),
         "broken": LayerError(Identifier("fake2"), "RuntimeError: boom"),
     }
-    authored = AuthoredMarks(4, layers)
+    authored = AuthoredRegions(4, layers)
 
     assert list(authored.layers) == ["fake", "parts", "broken"]
     with pytest.raises(TypeError):
-        authored.layers["more"] = TextLayer((Mark(0, 1, "a"),))  # ty: ignore[invalid-assignment]
+        authored.layers["more"] = TextLayer((Region(0, 1, "a"),))  # ty: ignore[invalid-assignment]
 
 
 @pytest.mark.parametrize(
     "layer",
     [
-        ParsedLayer(Identifier("fake"), (ParsedMark(Mark(0, 4.5, "x"), X),)),
-        TextLayer((Mark(0, 1, "a"), Mark(3, 5, "b"))),
+        ParsedLayer(Identifier("fake"), (ParsedRegion(Region(0, 4.5, "x"), X),)),
+        TextLayer((Region(0, 1, "a"), Region(3, 5, "b"))),
     ],
     ids=["parsed", "text"],
 )
-def test_authored_marks_reject_a_mark_ending_after_their_end(
+def test_authored_regions_reject_a_region_ending_after_their_end(
     layer: ParsedLayer | TextLayer,
 ) -> None:
     with pytest.raises(ValueError, match="after the end"):
-        AuthoredMarks(4, {"fake": layer})
+        AuthoredRegions(4, {"fake": layer})
 
 
 @pytest.mark.parametrize(
     ("build", "problem"),
     [
-        (lambda: AuthoredMarks(0, {}), "above 0"),
-        (lambda: AuthoredMarks(math.inf, {}), "finite"),
-        (lambda: AuthoredMarks(4, {"Fake": TextLayer((Mark(0, 1, "a"),))}), "layer name"),
-        (lambda: AuthoredMarks(4, {"fake": cast("TextLayer", "a")}), "ParsedLayer"),
+        (lambda: AuthoredRegions(0, {}), "above 0"),
+        (lambda: AuthoredRegions(math.inf, {}), "finite"),
+        (lambda: AuthoredRegions(4, {"Fake": TextLayer((Region(0, 1, "a"),))}), "layer name"),
+        (lambda: AuthoredRegions(4, {"fake": cast("TextLayer", "a")}), "ParsedLayer"),
         (lambda: TextLayer(()), "not be empty"),
-        (lambda: TextLayer((Mark(2, 3, "a"), Mark(0, 1, "b"))), "in order"),
+        (lambda: TextLayer((Region(2, 3, "a"), Region(0, 1, "b"))), "in order"),
         (lambda: ParsedLayer(Identifier("fake"), ()), "not be empty"),
-        (lambda: ParsedLayer(cast("Identifier", "a b"), (ParsedMark(Mark(0, 1, "x"), X),)), "Id"),
-        (lambda: ParsedMark(Mark(0, 1, "x"), NOT_A_VALUE), "ReadingValue"),
+        (
+            lambda: ParsedLayer(cast("Identifier", "a b"), (ParsedRegion(Region(0, 1, "x"), X),)),
+            "Id",
+        ),
+        (lambda: ParsedRegion(Region(0, 1, "x"), NOT_A_VALUE), "ReadingValue"),
         (lambda: LayerError(cast("Identifier", ""), "boom"), "Identifier"),
     ],
     ids=[
@@ -416,7 +419,9 @@ def test_authored_marks_reject_a_mark_ending_after_their_end(
         "bad-error-vocabulary",
     ],
 )
-def test_authored_mark_values_reject_broken_laws(build: Callable[[], object], problem: str) -> None:
+def test_authored_region_values_reject_broken_laws(
+    build: Callable[[], object], problem: str
+) -> None:
     with pytest.raises(ValueError, match=problem):
         build()
 
@@ -450,67 +455,67 @@ def test_the_fake_vocabulary_is_a_vocabulary() -> None:
     assert isinstance(FakeVocabulary(), Vocabulary)
 
 
-def marked(layers: dict[str, list[Mark]]) -> Song:
-    """A song ending at beat 4, with the given marks."""
-    return Song(120, (KEYS,), marks=Marks(layers))
+def marked(layers: dict[str, list[Region]]) -> Song:
+    """A song ending at beat 4, with the given regions."""
+    return Song(120, (KEYS,), regions=Regions(layers))
 
 
-def test_interpreting_clips_marks_to_the_song_s_end() -> None:
-    song = marked({"fake": [Mark(0, 2, "x"), Mark(2, 8, "y"), Mark(9, 10, "x")]})
+def test_interpreting_clips_regions_to_the_song_s_end() -> None:
+    song = marked({"fake": [Region(0, 2, "x"), Region(2, 8, "y"), Region(9, 10, "x")]})
 
-    authored = interpret_marks(ScoreRequest.default(song.graph()), [FakeVocabulary()])
+    authored = interpret_regions(ScoreRequest.default(song.graph()), [FakeVocabulary()])
 
     assert authored.end == 4
     assert authored.layers == {
         "fake": ParsedLayer(
             Identifier("fake"),
-            (ParsedMark(Mark(0, 2, "x"), X), ParsedMark(Mark(2, 4, "y"), Y)),
+            (ParsedRegion(Region(0, 2, "x"), X), ParsedRegion(Region(2, 4, "y"), Y)),
         )
     }
 
 
 def test_a_layer_no_vocabulary_reads_is_text() -> None:
-    song = marked({"parts": [Mark(0, 2, "boom")], "fake": [Mark(0, 1, "x")]})
+    song = marked({"parts": [Region(0, 2, "boom")], "fake": [Region(0, 1, "x")]})
 
-    authored = interpret_marks(ScoreRequest.default(song.graph()), [FakeVocabulary()])
+    authored = interpret_regions(ScoreRequest.default(song.graph()), [FakeVocabulary()])
 
-    assert authored.layers["parts"] == TextLayer((Mark(0, 2, "boom"),))
+    assert authored.layers["parts"] == TextLayer((Region(0, 2, "boom"),))
     assert isinstance(authored.layers["fake"], ParsedLayer)
     assert list(authored.layers) == ["parts", "fake"]
 
 
-def test_interpreting_without_marks_gives_no_layers() -> None:
-    assert interpret_marks(
+def test_interpreting_without_regions_gives_no_layers() -> None:
+    assert interpret_regions(
         ScoreRequest.default(song(KEYS).graph()), [FakeVocabulary()]
-    ) == AuthoredMarks(4, {})
+    ) == AuthoredRegions(4, {})
 
 
 def test_every_rejected_label_is_named_in_one_song_error() -> None:
     song = marked(
-        {"fake": [Mark(0, 1, "x"), Mark(1, 2, "z")], "other": [Mark(0, 1, "w")]},
+        {"fake": [Region(0, 1, "x"), Region(1, 2, "z")], "other": [Region(0, 1, "w")]},
     )
 
     with pytest.raises(SongError) as error:
-        interpret_marks(
+        interpret_regions(
             ScoreRequest.default(song.graph()), [FakeVocabulary(), FakeVocabulary("other")]
         )
 
     assert error.value.problems == [
-        "marks.fake[1]: 'z' is not a fake label: not x or y",
-        "marks.other[0]: 'w' is not a other label: not x or y",
+        "regions.fake[1]: 'z' is not a fake label: not x or y",
+        "regions.other[0]: 'w' is not a other label: not x or y",
     ]
 
 
 def test_a_vocabulary_that_raises_fails_only_its_layer() -> None:
-    song = marked({"fake": [Mark(0, 1, "x"), Mark(1, 2, "boom")], "other": [Mark(0, 1, "y")]})
+    song = marked({"fake": [Region(0, 1, "x"), Region(1, 2, "boom")], "other": [Region(0, 1, "y")]})
 
-    authored = interpret_marks(
+    authored = interpret_regions(
         ScoreRequest.default(song.graph()), [FakeVocabulary(), FakeVocabulary("other")]
     )
 
     assert authored.layers["fake"] == LayerError(Identifier("fake"), "RuntimeError: boom")
     assert authored.layers["other"] == ParsedLayer(
-        Identifier("other"), (ParsedMark(Mark(0, 1, "y"), Y),)
+        Identifier("other"), (ParsedRegion(Region(0, 1, "y"), Y),)
     )
 
 
@@ -518,9 +523,9 @@ def test_a_vocabulary_that_raises_fails_only_its_layer() -> None:
 def test_a_vocabulary_returning_neither_value_nor_rejection_fails_its_layer(
     result: object,
 ) -> None:
-    song = marked({"fake": [Mark(0, 1, "x")]})
+    song = marked({"fake": [Region(0, 1, "x")]})
 
-    authored = interpret_marks(
+    authored = interpret_regions(
         ScoreRequest.default(song.graph()), [FakeVocabulary(parse=lambda _: result)]
     )
 
@@ -530,28 +535,28 @@ def test_a_vocabulary_returning_neither_value_nor_rejection_fails_its_layer(
     assert "neither a ReadingValue nor Rejected" in layer.detail
 
 
-def test_authored_marks_have_a_json_form() -> None:
+def test_authored_regions_have_a_json_form() -> None:
     song = marked(
         {
-            "fake": [Mark(0, 1, "x"), Mark(1.5, 6, "y")],
-            "parts": [Mark(0, 2, "intro")],
-            "other": [Mark(0, 1, "boom")],
+            "fake": [Region(0, 1, "x"), Region(1.5, 6, "y")],
+            "parts": [Region(0, 2, "intro")],
+            "other": [Region(0, 1, "boom")],
         }
     )
 
-    authored = interpret_marks(
+    authored = interpret_regions(
         ScoreRequest.default(song.graph()), [FakeVocabulary(), FakeVocabulary("other")]
     )
 
-    assert marks_to_data(authored) == {
+    assert regions_to_data(authored) == {
         "fake": {
             "vocabulary": "fake",
-            "marks": [
+            "regions": [
                 {"beat": 0, "end": 1, "text": "x", "value": {"label": "x"}},
                 {"beat": 1.5, "end": 4, "text": "y", "value": {"label": "y"}},
             ],
         },
-        "parts": {"vocabulary": None, "marks": [{"beat": 0, "end": 2, "text": "intro"}]},
+        "parts": {"vocabulary": None, "regions": [{"beat": 0, "end": 2, "text": "intro"}]},
         "other": {"vocabulary": "other", "error": "RuntimeError: boom"},
     }
 
@@ -560,15 +565,15 @@ def test_authored_marks_have_a_json_form() -> None:
 
 
 @pytest.mark.parametrize("check", ["contradicts", Rejected("no"), 1, True])
-def test_a_parsed_mark_refuses_a_check_that_is_not_a_result(check: object) -> None:
-    with pytest.raises(ValueError, match=r"ParsedMark\.check"):
-        ParsedMark(Mark(0, 1, "x"), X, check)  # ty: ignore[invalid-argument-type]
+def test_a_parsed_region_refuses_a_check_that_is_not_a_result(check: object) -> None:
+    with pytest.raises(ValueError, match=r"ParsedRegion\.check"):
+        ParsedRegion(Region(0, 1, "x"), X, check)  # ty: ignore[invalid-argument-type]
 
 
-def test_a_parsed_mark_holds_a_result_or_none() -> None:
-    assert ParsedMark(Mark(0, 1, "x"), X).check is None
+def test_a_parsed_region_holds_a_result_or_none() -> None:
+    assert ParsedRegion(Region(0, 1, "x"), X).check is None
     for check in (Agrees(), Contradicts("the notes differ"), Unchecked("nothing sounds")):
-        assert ParsedMark(Mark(0, 1, "x"), X, check).check == check
+        assert ParsedRegion(Region(0, 1, "x"), X, check).check == check
 
 
 @pytest.mark.parametrize("text", ["", " ", "a\nb", " a", 5, None])
@@ -580,9 +585,9 @@ def test_a_contradiction_and_an_unchecked_result_need_one_line_of_text(text: obj
 
 
 def test_checks_and_flags_have_a_json_form() -> None:
-    def parsed(beat: float, check: object, deliberate: bool = False) -> ParsedMark:
-        mark = Mark(beat, beat + 1, "x", deliberate=deliberate)
-        return ParsedMark(mark, X, check)  # ty: ignore[invalid-argument-type]
+    def parsed(beat: float, check: object, deliberate: bool = False) -> ParsedRegion:
+        region = Region(beat, beat + 1, "x", deliberate=deliberate)
+        return ParsedRegion(region, X, check)  # ty: ignore[invalid-argument-type]
 
     layer = ParsedLayer(
         Identifier("fake"),
@@ -596,15 +601,15 @@ def test_checks_and_flags_have_a_json_form() -> None:
             parsed(6, None, deliberate=True),
         ),
     )
-    text = TextLayer((Mark(0, 1, "intro"), Mark(1, 2, "verse", deliberate=True)))
+    text = TextLayer((Region(0, 1, "intro"), Region(1, 2, "verse", deliberate=True)))
 
-    data = marks_to_data(AuthoredMarks(8, {"fake": layer, "parts": text}))
+    data = regions_to_data(AuthoredRegions(8, {"fake": layer, "parts": text}))
 
     value = {"label": "x"}
     assert data == {
         "fake": {
             "vocabulary": "fake",
-            "marks": [
+            "regions": [
                 {"beat": 0, "end": 1, "text": "x", "value": value},
                 {"beat": 1, "end": 2, "text": "x", "value": value, "check": "agrees"},
                 {
@@ -645,7 +650,7 @@ def test_checks_and_flags_have_a_json_form() -> None:
         },
         "parts": {
             "vocabulary": None,
-            "marks": [
+            "regions": [
                 {"beat": 0, "end": 1, "text": "intro"},
                 {"beat": 1, "end": 2, "text": "verse", "deliberate": True},
             ],

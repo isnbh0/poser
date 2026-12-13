@@ -1,0 +1,30 @@
+# Old-format song with several controller changes at one beat.
+# Controller 1 starts with a run of three changes at beat 2, and has a second run at beat 6.
+# Controller 74 ramps into a run whose first and last values agree.
+# Controller 7 has a run of equal values and a run at beat 0.
+bpm: 120
+tracks:
+  - name: pad
+    sound: synth
+    notes:
+      - {beat: 0, pitch: 60, length: 4, velocity: 90}
+      - {beat: 4, pitch: 64, length: 4, velocity: 90}  # second chord
+    cc:
+      - {beat: 0, control: 74, value: 0, shape: linear}
+      - {beat: 0, control: 7, value: 100}
+      - {beat: 0, control: 7, value: 90}
+      - {beat: 2, control: 1, value: 10}
+      - {beat: 2, control: 1, value: 30}
+      - {beat: 2, control: 1, value: 50}
+      - {beat: 2, control: 7, value: 90}
+      - {beat: 2, control: 7, value: 90}
+      - {beat: 4, control: 74, value: 80}
+      - {beat: 4, control: 74, value: 20}
+      - {beat: 4, control: 74, value: 80}
+      - {beat: 6, control: 1, value: 60}
+      - {beat: 6, control: 1, value: 20}
+      - {beat: 6, control: 7, value: 40}
+      - {beat: 6, control: 7, value: 70}
+      - {beat: 6, control: 7, value: 40}
+meter:
+  - {beat: 0, bar: 4}

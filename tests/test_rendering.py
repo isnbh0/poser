@@ -28,10 +28,17 @@ from poser.core import cache, planning, rendering
 from poser.core.analysis import AnalysisTools, _analyze, analyze_song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
 from poser.core.cache import sound_key
-from poser.core.graph import BUFFER_SIZE, DelayNode, EffectNode, Graph, GraphNode, TrackNode, Wire
+from poser.core.graph import (
+    BUFFER_SIZE,
+    DelayNode,
+    EffectNode,
+    Graph,
+    GraphNode,
+    InstrumentNode,
+    Wire,
+)
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
-from poser.core.marks import Mark, Marks
 from poser.core.names import Identifier, NodeName, SongId, TrackName
 from poser.core.performance import (
     Control,
@@ -66,10 +73,11 @@ from poser.core.ports import (
 from poser.core.ports import (
     WorkerPool as WorkerPoolPort,
 )
+from poser.core.regions import Region, Regions
 from poser.core.rendering import (
+    NodeResult,
     NotRendered,
     Rendered,
-    TrackResult,
     _render,
     ignore_progress,
     render_song,
@@ -154,7 +162,7 @@ class Setup:
         force: bool = False,
         workers: WorkerPoolPort | None = None,
         workers_factory: Callable[[], WorkerPoolPort] | None = None,
-    ) -> list[TrackResult]:
+    ) -> list[NodeResult]:
         self.song = song
         return render_song(
             LoadedSong(song),
@@ -229,7 +237,7 @@ class Setup:
         )
 
 
-def statuses(results: list[TrackResult]) -> list[object]:
+def statuses(results: list[NodeResult]) -> list[object]:
     """The results' statuses, which compare by identity, so a status of another family with the
     same value does not pass."""
     return [result.status for result in results]
@@ -239,25 +247,25 @@ def same(seen: list[object], expected: list[object]) -> bool:
     return len(seen) == len(expected) and all(a is b for a, b in zip(seen, expected, strict=True))
 
 
-def by_name(results: list[TrackResult]) -> dict[NodeName, TrackResult]:
+def by_name(results: list[NodeResult]) -> dict[NodeName, NodeResult]:
     """One render's results keyed by the node's name, so tests need no render order."""
-    return {result.track: result for result in results}
+    return {result.node: result for result in results}
 
 
-def ok(result: TrackResult) -> Rendered:
+def ok(result: NodeResult) -> Rendered:
     """The result, which must have a stem."""
     assert isinstance(result, Rendered), result
     return result
 
 
-def failed(result: TrackResult) -> NotRendered:
+def failed(result: NodeResult) -> NotRendered:
     """The result, which must have no stem."""
     assert isinstance(result, NotRendered), result
     return result
 
 
 def test_node_of_an_unconfigured_instrument_is_unknown_sound() -> None:
-    node = TrackNode("lead", sound="other", notes=NOTE)
+    node = InstrumentNode("lead", sound="other", notes=NOTE)
     result = resolve_node(node, {Identifier("fake"): make_instrument()})
     assert result == SoundFailure(
         SoundFailureStatus.UNKNOWN_SOUND, "no instrument 'other' in poser.toml"
@@ -267,13 +275,13 @@ def test_node_of_an_unconfigured_instrument_is_unknown_sound() -> None:
 def test_sound_failure_passes_through_resolve_node() -> None:
     failure = SoundFailure(SoundFailureStatus.LOAD_FAILED, "the preset is corrupt")
     instrument = make_instrument(broken=FakeSound(sound_failure=failure))
-    node = TrackNode("lead", sound="fake:broken", notes=NOTE)
+    node = InstrumentNode("lead", sound="fake:broken", notes=NOTE)
     result = resolve_node(node, {instrument.name: instrument})
     assert result is failure
 
 
 def test_sound_key_changes_with_adapter_id_version_and_identity() -> None:
-    node = TrackNode("lead", sound="fake", notes=NOTE)
+    node = InstrumentNode("lead", sound="fake", notes=NOTE)
 
     def key(adapter_id: str = "fake", version: str = "1", identity: str = "one") -> str:
         instrument = FakeInstrument(
@@ -1042,8 +1050,8 @@ def test_render_order_is_topological_and_report_order_is_song_order(tmp_path: Pa
     )
 
     graph = song.graph()
-    assert [result.track for result in rendered] == [node.name for node in graph.topological()]
-    assert [result.track for result in rendered] == ["bass", "lead"]
+    assert [result.node for result in rendered] == [node.name for node in graph.topological()]
+    assert [result.node for result in rendered] == ["bass", "lead"]
     assert [node.name for node in report.nodes] == [node.name for node in graph.nodes]
     assert [node.name for node in report.nodes] == ["lead", "bass"]
     graph = LoadedSong(song).graph
@@ -1106,9 +1114,9 @@ def test_a_chain_renders_track_then_effect_and_the_mix_sums_the_leaf(tmp_path: P
     nodes = by_node(report)
     assert nodes[DRIVE].upstream == ("lead",)
     assert nodes[DRIVE].kind == "effect"
-    assert nodes[DRIVE].gain_db == -6.0  # The fader compiled onto the chain's leaf.
+    assert nodes[DRIVE].gain == -6.0  # The fader compiled onto the chain's leaf.
     mix = setup.audio_files.read(setup.mix(), lead_frames(song))
-    # The mix sums the leaf, at the leaf's gain_db, and never the track's dry stem.
+    # The mix sums the leaf, at the leaf's gain, and never the track's dry stem.
     assert np.allclose(mix.samples, 0.5 * 2.0 * 10 ** (-6 / 20) + 0.2)
 
 
@@ -1270,17 +1278,17 @@ def test_a_bus_is_a_leaf_whose_sends_scale_and_sum_into_the_mix(tmp_path: Path) 
     setup = Setup(tmp_path, effects=(FakeEffect("sum", identity="sum", amount=1.0),))
     dry = 0.2  # The pad sound's amplitude.
 
-    def bus_graph(hat_send_db: float, hat_gain_db: float = 0.0) -> Graph:
+    def bus_graph(hat_send_db: float, hat_gain: float = 0.0) -> Graph:
         nodes = (
-            TrackNode("kick", sound="fake:pad", notes=NOTE),
-            TrackNode("snare", sound="fake:pad", notes=NOTE),
-            TrackNode("hat", sound="fake:pad", notes=NOTE, gain_db=hat_gain_db),
-            EffectNode("drums", effect="sum", gain_db=-6.0),
+            InstrumentNode("kick", sound="fake:pad", notes=NOTE),
+            InstrumentNode("snare", sound="fake:pad", notes=NOTE),
+            InstrumentNode("hat", sound="fake:pad", notes=NOTE, gain=hat_gain),
+            EffectNode("drums", effect="sum", gain=-6.0),
         )
         wires = (
             Wire("kick", "drums", "audio"),
             Wire("snare", "drums", "audio"),
-            Wire("hat", "drums", "audio", gain_db=hat_send_db),
+            Wire("hat", "drums", "audio", gain=hat_send_db),
         )
         return graph_of(nodes, wires)
 
@@ -1294,11 +1302,11 @@ def test_a_bus_is_a_leaf_whose_sends_scale_and_sum_into_the_mix(tmp_path: Path) 
     assert by_node(report)[NodeName("drums")].upstream == ("kick", "snare", "hat")
     assert isinstance(report, CompleteReport)
     mix = setup.audio_files.read(setup.mix(), FRAMES)
-    # The mix sums the bus, the only leaf, at the bus's gain_db, and nothing dry.
+    # The mix sums the bus, the only leaf, at the bus's gain, and nothing dry.
     assert np.allclose(mix.samples, dry * 3 * 10 ** (-6 / 20))
 
     # A non-leaf node's mix fader neither scales its send nor invalidates downstream stems.
-    faded = bus_graph(0.0, hat_gain_db=-12.0)
+    faded = bus_graph(0.0, hat_gain=-12.0)
     assert all(ok(result).cached for result in setup.render(faded))
     assert isinstance(setup.analyze(faded), CompleteReport)
     faded_mix = setup.audio_files.read(setup.mix(), FRAMES)
@@ -1327,8 +1335,8 @@ def test_a_control_edge_keys_the_duck_on_both_sides(tmp_path: Path) -> None:
 
     def sidechain_graph(kick_notes: tuple[Note, ...], pad_notes: tuple[Note, ...]) -> Graph:
         nodes = (
-            TrackNode("pad", sound="fake", notes=pad_notes),
-            TrackNode("kick", sound="fake:pad", notes=kick_notes),
+            InstrumentNode("pad", sound="fake", notes=pad_notes),
+            InstrumentNode("kick", sound="fake:pad", notes=kick_notes),
             EffectNode("duck", effect="duck"),
         )
         wires = (Wire("pad", "duck", "audio"), Wire("kick", "duck", "control"))
@@ -1365,7 +1373,7 @@ def test_fan_out_splits_into_two_independently_cached_leaves(tmp_path: Path) -> 
     right_effect = FakeEffect("right", identity="right", amount=1.0)
     setup = Setup(tmp_path, effects=(left_effect, right_effect))
     nodes = (
-        TrackNode("lead", sound="fake", notes=NOTE),
+        InstrumentNode("lead", sound="fake", notes=NOTE),
         EffectNode("lead.left", effect="left"),
         EffectNode("lead.right", effect="right"),
     )
@@ -1374,7 +1382,7 @@ def test_fan_out_splits_into_two_independently_cached_leaves(tmp_path: Path) -> 
     setup.render(graph_of(nodes, wires))
     setup.analyze(graph_of(nodes, wires))
     mix = setup.audio_files.read(setup.mix(), FRAMES)
-    # Both branches are leaves, so the mix sums them, each at its leaf's gain_db.
+    # Both branches are leaves, so the mix sums them, each at its leaf's gain.
     assert np.allclose(mix.samples, 0.5 * 2.0 + 0.5)
 
     # Mutating one branch's parameters leaves the sibling cached.
@@ -1395,8 +1403,8 @@ def test_an_effect_that_takes_no_control_wire_reports_load_failed(tmp_path: Path
     """C13's checked rule at the fake level: the refusal names the effect and the capability."""
     setup = Setup(tmp_path, effect=FakeEffect("drive"))
     nodes = (
-        TrackNode("pad", sound="fake", notes=NOTE),
-        TrackNode("kick", sound="fake:pad", notes=NOTE),
+        InstrumentNode("pad", sound="fake", notes=NOTE),
+        InstrumentNode("kick", sound="fake:pad", notes=NOTE),
         EffectNode("wettened", effect="drive"),
     )
     wires = (Wire("pad", "wettened", "audio"), Wire("kick", "wettened", "control"))
@@ -1425,8 +1433,8 @@ def loop_graph(*, delay_samples: int = BUFFER_SIZE, notes: tuple[Note, ...] = NO
     """RC5: a track feeds a sum, the sum runs through a delay and a drive back into itself, and
     the loop also feeds a leaf. A pad stands apart from the loop."""
     nodes = (
-        TrackNode("track", sound="fake", notes=notes),
-        TrackNode("bass", sound="fake:pad", notes=NOTE),
+        InstrumentNode("track", sound="fake", notes=notes),
+        InstrumentNode("bass", sound="fake:pad", notes=NOTE),
         EffectNode("loop", effect="sum"),
         DelayNode("late", delay_samples=delay_samples),
         EffectNode("loop.drive", effect="drive"),
@@ -1436,7 +1444,7 @@ def loop_graph(*, delay_samples: int = BUFFER_SIZE, notes: tuple[Note, ...] = NO
         Wire("track", "loop", "audio"),
         Wire("loop", "late", "audio"),
         Wire("late", "loop.drive", "audio"),
-        Wire("loop.drive", "loop", "audio", gain_db=-12),
+        Wire("loop.drive", "loop", "audio", gain=-12),
         Wire("loop", "out", "audio"),
     )
     return Graph(120, nodes, wires, "feedback")
@@ -1454,11 +1462,11 @@ def stem_of(setup: Setup, name: NodeName, frames: int) -> Audio:
 
 
 def reference_loop(
-    frames: int, amplitude: float, amount: float, delay: int, return_gain_db: float
+    frames: int, amplitude: float, amount: float, delay: int, return_gain: float
 ) -> dict[str, np.ndarray]:
     """The loop as a straightforward per-sample reference: the delay's output is its input read
     `delay` earlier, silence before the first fill, every stored signal rounded once to float32."""
-    send = 10 ** (return_gain_db / 20)
+    send = 10 ** (return_gain / 20)
     track = np.full(frames, amplitude, np.float32)
     summed = np.zeros(frames, np.float32)
     delayed = np.zeros(frames, np.float32)
@@ -1482,7 +1490,7 @@ def test_the_loop_matches_a_per_sample_reference_and_holds_silence_before_fill(
     results = by_name(setup.render(graph))
 
     assert all(result.status is StemStatus.RENDERED for result in results.values())
-    expected = reference_loop(FRAMES, 0.5, 2.0, BUFFER_SIZE, return_gain_db=-12)
+    expected = reference_loop(FRAMES, 0.5, 2.0, BUFFER_SIZE, return_gain=-12)
     for name, reference in (("loop", "sum"), ("late", "delay"), (LOOP_DRIVE, "drive")):
         stem = stem_of(setup, NodeName(name), FRAMES).samples[0]
         assert np.array_equal(stem, expected[reference]), name
@@ -1543,7 +1551,7 @@ def test_a_gain_only_edit_renders_nothing(tmp_path: Path) -> None:
     quiet_nodes = loop_graph().nodes
     quiet = Graph(
         120,
-        tuple(dataclasses.replace(node, gain_db=-6.0) for node in quiet_nodes),
+        tuple(dataclasses.replace(node, gain=-6.0) for node in quiet_nodes),
         loop_graph().wires,
         "feedback",
     )
@@ -1575,7 +1583,7 @@ def test_a_standalone_delay_is_a_sample_exact_shift(tmp_path: Path) -> None:
     before the third sample, and cached like any stem."""
     setup = Setup(tmp_path)
     nodes = (
-        TrackNode("track", sound="fake", notes=NOTE),
+        InstrumentNode("track", sound="fake", notes=NOTE),
         DelayNode("late", delay_samples=3),
     )
     graph = Graph(120, nodes, (Wire("track", "late", "audio"),))
@@ -1599,7 +1607,7 @@ def test_a_group_whose_external_upstream_fails_fails_whole(tmp_path: Path) -> No
         effects=FakeEffect("sum", identity="sum", amount=1.0),
     )
     nodes = (
-        TrackNode("track", sound="fake:dead", notes=NOTE),
+        InstrumentNode("track", sound="fake:dead", notes=NOTE),
         EffectNode("loop", effect="sum"),
         DelayNode("late", delay_samples=BUFFER_SIZE),
     )
@@ -1794,12 +1802,12 @@ def test_a_whole_pitch_song_on_a_semitone_instrument_renders_as_before(tmp_path:
     assert sorted(seen, key=repr) == sorted(expected, key=repr)
 
 
-# Marks: the author's marks reach neither render key.
+# Regions: the author's regions reach neither render key.
 
-KEY_MARKS = Marks(
+KEY_MARKS = Regions(
     {
-        "parts": [Mark(0, 1, "intro"), Mark(1, 100, "coda — fin")],
-        "chords": [Mark(0, 2, "C"), Mark(2, 64, "Gsus4/D")],
+        "parts": [Region(0, 1, "intro"), Region(1, 100, "coda — fin")],
+        "chords": [Region(0, 2, "C"), Region(2, 64, "Gsus4/D")],
     }
 )
 
@@ -1814,19 +1822,19 @@ def plan_keys(setup: Setup, graph: Graph) -> list[tuple[str, str | None]]:
     return keys
 
 
-def test_marks_cannot_change_a_track_key(tmp_path: Path) -> None:
-    """Fails if a change routes marks into a track's render input."""
+def test_regions_cannot_change_a_track_key(tmp_path: Path) -> None:
+    """Fails if a change routes regions into a track's render input."""
     graph = pinned_song().graph()
-    marked = dataclasses.replace(graph, marks=KEY_MARKS)
+    marked = dataclasses.replace(graph, regions=KEY_MARKS)
     setup = Setup(tmp_path)
 
-    assert marked.marks == KEY_MARKS
+    assert marked.regions == KEY_MARKS
     assert plan_keys(setup, marked) == plan_keys(setup, graph)
 
 
-def test_marks_cannot_change_a_cycle_key(tmp_path: Path) -> None:
-    """Fails if a change routes marks into a cycle group's render input."""
-    marked = dataclasses.replace(loop_graph(), marks=KEY_MARKS)
+def test_regions_cannot_change_a_cycle_key(tmp_path: Path) -> None:
+    """Fails if a change routes regions into a cycle group's render input."""
+    marked = dataclasses.replace(loop_graph(), regions=KEY_MARKS)
     setup, _, _ = loop_setup(tmp_path)
 
     keys = plan_keys(setup, marked)
@@ -1887,14 +1895,14 @@ def test_a_cycle_of_delays_alone_fails_load_failed(tmp_path: Path) -> None:
     graph = Graph(
         120,
         (
-            TrackNode("track", sound="fake", notes=NOTE),
+            InstrumentNode("track", sound="fake", notes=NOTE),
             DelayNode("one", delay_samples=BUFFER_SIZE),
             DelayNode("two", delay_samples=BUFFER_SIZE),
         ),
         (
             Wire("track", "one", "audio"),
             Wire("one", "two", "audio"),
-            Wire("two", "one", "audio", gain_db=-6),
+            Wire("two", "one", "audio", gain=-6),
         ),
         "feedback",
     )

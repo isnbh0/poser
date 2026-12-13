@@ -66,20 +66,28 @@ MEASUREMENTS_DATA = {
 
 def analyzed(**changes: object) -> AnalyzedNode:
     clean = AnalyzedNode(
-        "lead", "track", (), -3.0, KEY, SOUND, measurements(), (), "images/node-0.png"
+        "lead", "instrument_track", (), -3.0, KEY, SOUND, measurements(), (), "images/node-0.png"
     )
     return replace(clean, **changes)
 
 
 def measured(**changes: object) -> MeasuredNode:
     return replace(
-        MeasuredNode("lead", "track", (), -3.0, KEY, SOUND, measurements(), ()), **changes
+        MeasuredNode("lead", "instrument_track", (), -3.0, KEY, SOUND, measurements(), ()),
+        **changes,
     )
 
 
 def unrendered(**changes: object) -> UnrenderedNode:
     clean = UnrenderedNode(
-        "pad", "track", (), 0.0, KEY, SOUND, UnrenderedStatus.NOT_RENDERED, "not rendered"
+        "pad",
+        "instrument_track",
+        (),
+        0.0,
+        KEY,
+        SOUND,
+        UnrenderedStatus.NOT_RENDERED,
+        "not rendered",
     )
     return replace(clean, **changes)
 
@@ -143,9 +151,9 @@ def test_a_complete_report_is_json_in_the_documented_shape() -> None:
         "nodes": [
             {
                 "name": "lead",
-                "kind": "track",
+                "kind": "instrument_track",
                 "upstream": [],
-                "gain_db": -3.0,
+                "gain": -3.0,
                 "status": "analyzed",
                 "node_key": KEY,
                 "sound_key": SOUND,
@@ -191,9 +199,9 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
         "nodes": [
             {
                 "name": "lead",
-                "kind": "track",
+                "kind": "instrument_track",
                 "upstream": [],
-                "gain_db": -3.0,
+                "gain": -3.0,
                 "status": "measured",
                 "node_key": KEY,
                 "sound_key": SOUND,
@@ -202,9 +210,9 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
             },
             {
                 "name": "pad",
-                "kind": "track",
+                "kind": "instrument_track",
                 "upstream": [],
-                "gain_db": 0.0,
+                "gain": 0.0,
                 "status": "unreadable_stem",
                 "node_key": KEY,
                 "sound_key": SOUND,
@@ -214,7 +222,7 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
                 "name": "echo",
                 "kind": "effect",
                 "upstream": ["lead"],
-                "gain_db": 0.0,
+                "gain": 0.0,
                 "status": "unknown_sound",
                 "sound_key": None,
                 "detail": "no recipe",
@@ -223,7 +231,7 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
                 "name": "tail",
                 "kind": "effect",
                 "upstream": ["echo"],
-                "gain_db": 0.0,
+                "gain": 0.0,
                 "status": "upstream_failed",
                 "sound_key": SOUND,
                 "detail": "upstream 'echo' did not render",

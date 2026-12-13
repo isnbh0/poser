@@ -25,10 +25,10 @@ from poser.adapters.song_formats import (
     _UniqueKeyLoader,
     write_yaml_song,
 )
-from poser.core.graph import DelayNode, EffectNode, Graph, TrackNode, Wire
+from poser.core.graph import DelayNode, EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import load_song
-from poser.core.marks import Mark, Marks
 from poser.core.meter import NO_METER, Meter, MeterSpan
+from poser.core.regions import Region, Regions
 from poser.core.song import Note, Song, SongError, Track
 
 
@@ -270,11 +270,11 @@ def build():
 
 def test_script_song_may_return_a_graph_the_author_wired(tmp_path: Path) -> None:
     """C14: the direct frontend. The author names every node; a track node stays input-less."""
-    header = "from poser import DelayNode, EffectNode, Graph, Note, TrackNode, Wire\n"
+    header = "from poser import DelayNode, EffectNode, Graph, Note, InstrumentNode, Wire\n"
     path = tmp_path / "tune.py"
     path.write_text(
         header + "def build():\n"
-        '    lead = TrackNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))\n'
+        '    lead = InstrumentNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))\n'
         '    drive = EffectNode("lead.drive", effect="crush")\n'
         '    return Graph(120, (lead, drive), (Wire("lead", "lead.drive", "audio"),))\n',
         encoding="utf-8",
@@ -296,12 +296,12 @@ def test_script_song_may_return_a_feedback_graph(tmp_path: Path) -> None:
     path = write_script(
         tmp_path,
         """
-from poser import DelayNode, EffectNode, Graph, Note, TrackNode, Wire
+from poser import DelayNode, EffectNode, Graph, Note, InstrumentNode, Wire
 
 
 def build():
     note = (Note(0, 60, 1, 100),)
-    lead = TrackNode("lead", sound="serum", notes=note)
+    lead = InstrumentNode("lead", sound="serum", notes=note)
     loop = EffectNode("lead.loop", effect="crush")
     late = DelayNode("lead.late", delay_samples=512)
     return Graph(
@@ -318,7 +318,7 @@ def build():
 
     assert isinstance(graph, Graph)
     assert graph.mode == "feedback"
-    assert [node.kind for node in graph.nodes] == ["track", "effect", "delay"]
+    assert [node.kind for node in graph.nodes] == ["instrument_track", "effect", "delay"]
 
 
 def test_a_feedback_graph_whose_instantaneous_graph_is_cyclic_is_a_song_error(
@@ -347,7 +347,7 @@ def test_the_record_writes_and_keeps_a_graphs_mode(tmp_path: Path) -> None:
     """C17: the record's `mode` round-trips, so the two regimes never share a record text."""
     fmt = YamlSongFormat()
     note = (Note(0, 60, 1, 100),)
-    lead = TrackNode("lead", sound="serum", notes=note)
+    lead = InstrumentNode("lead", sound="serum", notes=note)
     loop = EffectNode("lead.loop", effect="crush")
     late = DelayNode("lead.late", delay_samples=512)
     wires = (
@@ -367,11 +367,11 @@ def test_the_record_writes_and_keeps_a_graphs_mode(tmp_path: Path) -> None:
 
 def test_a_misshapen_graph_from_a_script_reports_the_path(tmp_path: Path) -> None:
     """The same constructor laws hold, with the script's path before each problem."""
-    header = "from poser import DelayNode, EffectNode, Graph, Note, TrackNode, Wire\n"
+    header = "from poser import DelayNode, EffectNode, Graph, Note, InstrumentNode, Wire\n"
     path = tmp_path / "tune.py"
     path.write_text(
         header + "def build():\n"
-        '    lead = TrackNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))\n'
+        '    lead = InstrumentNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))\n'
         '    return Graph(120, (lead,), (Wire("lead", "ghost", "audio"),))\n',
         encoding="utf-8",
         newline="\n",
@@ -520,7 +520,7 @@ def test_yaml_format_meets_the_record_writer_contract() -> None:
 def test_the_yaml_record_writer_accepts_a_graph() -> None:
     """C17: a graph song's record text is the graph's own data, wiring and mode included."""
     fmt = YamlSongFormat()
-    lead = TrackNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))
+    lead = InstrumentNode("lead", sound="serum", notes=(Note(0, 60, 1, 100),))
     drive = EffectNode("lead.drive", effect="crush")
     graph = Graph(120, (lead, drive), (Wire("lead", "lead.drive", "audio"),))
 
@@ -531,7 +531,7 @@ def test_the_yaml_record_writer_accepts_a_graph() -> None:
     assert data["bpm"] == 120
     assert data["mode"] == "acyclic"
     assert data["wires"] == [
-        {"from_name": "lead", "to_name": "lead.drive", "kind": "audio", "gain_db": 0}
+        {"from_name": "lead", "to_name": "lead.drive", "kind": "audio", "gain": 0}
     ]
 
 
@@ -587,32 +587,34 @@ def test_yaml_data_with_engine_is_refused(tmp_path: Path) -> None:
     assert error.value.problems == ["tracks[0]: unknown key 'engine'"]
 
 
-# Marks: records keep their text without marks, carry marks when present, and keys never repeat.
+# Regions: records keep their text without regions, carry regions when present, and keys never
+# repeat.
 
-# The dump of `helper_song()` before marks existed, pinned so records of songs without marks keep
+# The dump of `helper_song()` before regions existed, pinned so records of songs without regions
+# keep
 # their bytes and their `song_sha256`.
 HELPER_SONG_SHA256 = "9c522a73c99dbbfb9b40dbf4226849606cb293d61776495ddfc0e0c323ec32ed"
 
 
-def test_a_dump_without_marks_is_unchanged() -> None:
+def test_a_dump_without_regions_is_unchanged() -> None:
     text = YamlSongFormat().dump(helper_song())
-    assert "marks" not in text
+    assert "regions" not in text
     assert hashlib.sha256(text.encode()).hexdigest() == HELPER_SONG_SHA256
 
 
-def test_a_dump_with_marks_loads_back_equal(tmp_path: Path) -> None:
+def test_a_dump_with_regions_loads_back_equal(tmp_path: Path) -> None:
     song = two_layer_song()
     text = YamlSongFormat().dump(song)
     assert text.startswith(YamlSongFormat().dump(helper_song()))
-    assert "marks:\n  chords:\n" in text
+    assert "regions:\n  chords:\n" in text
     path = tmp_path / "song.yaml"
     path.write_text(text, encoding="utf-8", newline="\n")
     assert loaded(path) == song
 
 
-def test_a_deliberate_mark_round_trips_through_yaml(tmp_path: Path) -> None:
-    marks = Marks({"chords": [Mark(0, 4, "Am"), Mark(4, 8, "C", deliberate=True)]})
-    song = Song(helper_song().bpm, helper_song().tracks, marks=marks)
+def test_a_deliberate_region_round_trips_through_yaml(tmp_path: Path) -> None:
+    regions = Regions({"chords": [Region(0, 4, "Am"), Region(4, 8, "C", deliberate=True)]})
+    song = Song(helper_song().bpm, helper_song().tracks, regions=regions)
 
     text = YamlSongFormat().dump(song)
 
@@ -623,14 +625,14 @@ def test_a_deliberate_mark_round_trips_through_yaml(tmp_path: Path) -> None:
     assert YamlSongFormat().dump(song.graph()).count("deliberate: true") == 1
 
 
-def test_a_yaml_mark_states_its_flag_as_true_or_false(tmp_path: Path) -> None:
+def test_a_yaml_region_states_its_flag_as_true_or_false(tmp_path: Path) -> None:
     path = tmp_path / "song.yaml"
     path.write_text(
         MARKED_SONG.replace("text: intro}", "text: intro, deliberate: true}"),
         encoding="utf-8",
         newline="\n",
     )
-    assert loaded(path).marks == Marks({"parts": [Mark(0, 4, "intro", deliberate=True)]})
+    assert loaded(path).regions == Regions({"parts": [Region(0, 4, "intro", deliberate=True)]})
 
     path.write_text(
         MARKED_SONG.replace("text: intro}", "text: intro, deliberate: 'yes'}"),
@@ -639,26 +641,26 @@ def test_a_yaml_mark_states_its_flag_as_true_or_false(tmp_path: Path) -> None:
     )
     with pytest.raises(SongError) as error:
         loaded(path)
-    assert error.value.problems == ["marks.parts[0].deliberate: must be true or false, got 'yes'"]
+    assert error.value.problems == ["regions.parts[0].deliberate: must be true or false, got 'yes'"]
 
 
-def test_a_script_song_keeps_its_deliberate_marks(tmp_path: Path) -> None:
+def test_a_script_song_keeps_its_deliberate_regions(tmp_path: Path) -> None:
     path = write_script(
         tmp_path,
         """
-from poser import Mark, Marks, Note, Song, Track
+from poser import Region, Regions, Note, Song, Track
 
 
 def build():
     lead = Track("lead", "serum", (Note(0, 60, 4, 90),))
-    return Song(120, (lead,), marks=Marks({"chords": [Mark(0, 4, "C", deliberate=True)]}))
+    return Song(120, (lead,), regions=Regions({"chords": [Region(0, 4, "C", deliberate=True)]}))
 """,
     )
 
     song = load_song(path, SONG_FORMATS).source
 
     assert isinstance(song, Song)
-    assert song.marks == Marks({"chords": [Mark(0, 4, "C", deliberate=True)]})
+    assert song.regions == Regions({"chords": [Region(0, 4, "C", deliberate=True)]})
 
 
 MARKED_SONG = """bpm: 120
@@ -667,16 +669,16 @@ tracks:
     sound: serum
     notes:
       - {beat: 0, pitch: 60, length: 4, velocity: 90}
-marks:
+regions:
   parts:
-    - {beat: 0, end: 4, text: intro}
+    - {start: 0, end: 4, text: intro}
 """
 
 
 @pytest.mark.parametrize(
     ("text", "key", "line"),
     [
-        (MARKED_SONG + "  parts:\n    - {beat: 4, end: 8, text: verse}\n", "parts", 10),
+        (MARKED_SONG + "  parts:\n    - {start: 4, end: 8, text: verse}\n", "parts", 10),
         ("bpm: 90\n" + MARKED_SONG, "bpm", 2),
         (MARKED_SONG.replace("velocity: 90}", "velocity: 90, beat: 1}"), "beat", 6),
     ],
@@ -728,23 +730,23 @@ def test_a_mapping_merged_elsewhere_still_refuses_its_own_duplicates(tmp_path: P
         loaded(path)
 
 
-def test_a_script_song_keeps_its_marks(tmp_path: Path) -> None:
+def test_a_script_song_keeps_its_regions(tmp_path: Path) -> None:
     path = write_script(
         tmp_path,
         """
-from poser import Mark, Marks, Note, Song, Track
+from poser import Region, Regions, Note, Song, Track
 
 
 def build():
     lead = Track("lead", "serum", (Note(0, 60, 4, 90),))
-    return Song(120, (lead,), marks=Marks({"parts": [Mark(0, 8, "intro")]}))
+    return Song(120, (lead,), regions=Regions({"parts": [Region(0, 8, "intro")]}))
 """,
     )
 
     song = load_song(path, SONG_FORMATS).source
 
     assert isinstance(song, Song)
-    assert song.marks == Marks({"parts": [Mark(0, 8, "intro")]})
+    assert song.regions == Regions({"parts": [Region(0, 8, "intro")]})
 
 
 def test_only_a_failed_import_from_poser_points_to_the_upgrade_guide(tmp_path: Path) -> None:
@@ -826,7 +828,7 @@ def test_a_yaml_song_reads_as_utf_8(tmp_path: Path) -> None:
     path = tmp_path / "song.yaml"
     path.write_bytes(MARKED_SONG.replace("text: intro}", "text: café 한글}").encode("utf-8"))
 
-    assert loaded(path).marks == Marks({"parts": [Mark(0, 4, "café 한글")]})
+    assert loaded(path).regions == Regions({"parts": [Region(0, 4, "café 한글")]})
 
 
 def test_a_written_song_ends_its_lines_with_lf(tmp_path: Path) -> None:

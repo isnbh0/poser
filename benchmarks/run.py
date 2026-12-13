@@ -173,7 +173,7 @@ def edited_song(song: Song) -> Song:
         effects=first.effects,
         pitched=first.pitched,
     )
-    return Song(song.bpm, tuple(tracks), marks=song.marks, meter=song.meter)
+    return Song(song.bpm, tuple(tracks), regions=song.regions, meter=song.meter)
 
 
 def scenario_script_text(song: Song) -> str:

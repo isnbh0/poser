@@ -939,7 +939,7 @@ class Framework(Protocol):
 
 @runtime_checkable
 class Vocabulary(Protocol):
-    """Translates the labels of the marks layer named `name` into values the vocabulary owns."""
+    """Translates the labels of the regions layer named `name` into values the vocabulary owns."""
 
     @property
     def name(self) -> Identifier:
@@ -967,7 +967,7 @@ class Claim(Protocol):
     """
 
     def check(self, tally: PitchTally) -> Agrees | Contradicts | Unchecked:
-        """Compare the label with `tally`, what sounds in its mark's span, where something does.
+        """Compare the label with `tally`, what sounds in its region's span, where something does.
 
         Reads only its argument, writes nothing, and starts nothing.
         """

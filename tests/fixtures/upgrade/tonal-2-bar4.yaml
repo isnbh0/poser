@@ -1,0 +1,456 @@
+bpm: 120
+tracks:
+- name: chords
+  sound: synth
+  notes:
+  - beat: 0
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 0
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 0
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 4
+    pitch: 53
+    length: 4
+    velocity: 90
+  - beat: 4
+    pitch: 57
+    length: 4
+    velocity: 90
+  - beat: 4
+    pitch: 60
+    length: 4
+    velocity: 90
+  - beat: 8
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 8
+    pitch: 59
+    length: 4
+    velocity: 90
+  - beat: 8
+    pitch: 62
+    length: 4
+    velocity: 90
+  - beat: 12
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 12
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 12
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 16
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 16
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 16
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 20
+    pitch: 53
+    length: 4
+    velocity: 90
+  - beat: 20
+    pitch: 57
+    length: 4
+    velocity: 90
+  - beat: 20
+    pitch: 60
+    length: 4
+    velocity: 90
+  - beat: 24
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 24
+    pitch: 59
+    length: 4
+    velocity: 90
+  - beat: 24
+    pitch: 62
+    length: 4
+    velocity: 90
+  - beat: 28
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 28
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 28
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 32
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 32
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 32
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 36
+    pitch: 53
+    length: 4
+    velocity: 90
+  - beat: 36
+    pitch: 57
+    length: 4
+    velocity: 90
+  - beat: 36
+    pitch: 60
+    length: 4
+    velocity: 90
+  - beat: 40
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 40
+    pitch: 59
+    length: 4
+    velocity: 90
+  - beat: 40
+    pitch: 62
+    length: 4
+    velocity: 90
+  - beat: 44
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 44
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 44
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 48
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 48
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 48
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 52
+    pitch: 53
+    length: 4
+    velocity: 90
+  - beat: 52
+    pitch: 57
+    length: 4
+    velocity: 90
+  - beat: 52
+    pitch: 60
+    length: 4
+    velocity: 90
+  - beat: 56
+    pitch: 55
+    length: 4
+    velocity: 90
+  - beat: 56
+    pitch: 59
+    length: 4
+    velocity: 90
+  - beat: 56
+    pitch: 62
+    length: 4
+    velocity: 90
+  - beat: 60
+    pitch: 48
+    length: 4
+    velocity: 90
+  - beat: 60
+    pitch: 52
+    length: 4
+    velocity: 90
+  - beat: 60
+    pitch: 55
+    length: 4
+    velocity: 90
+- name: melody
+  sound: synth
+  notes:
+  - beat: 0
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 1
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 2
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 3
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 4
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 5
+    pitch: 77
+    length: 1
+    velocity: 100
+  - beat: 6
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 7
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 8
+    pitch: 83
+    length: 1
+    velocity: 100
+  - beat: 9
+    pitch: 86
+    length: 1
+    velocity: 100
+  - beat: 10
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 11
+    pitch: 86
+    length: 1
+    velocity: 100
+  - beat: 12
+    pitch: 72
+    length: 1
+    velocity: 100
+  - beat: 13
+    pitch: 72
+    length: 1
+    velocity: 100
+  - beat: 14
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 15
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 16
+    pitch: 77
+    length: 1
+    velocity: 100
+  - beat: 17
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 18
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 19
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 20
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 21
+    pitch: 77
+    length: 1
+    velocity: 100
+  - beat: 22
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 23
+    pitch: 84
+    length: 1
+    velocity: 100
+  - beat: 24
+    pitch: 83
+    length: 1
+    velocity: 100
+  - beat: 25
+    pitch: 83
+    length: 1
+    velocity: 100
+  - beat: 26
+    pitch: 86
+    length: 1
+    velocity: 100
+  - beat: 27
+    pitch: 83
+    length: 1
+    velocity: 100
+  - beat: 28
+    pitch: 83
+    length: 1
+    velocity: 100
+  - beat: 29
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 30
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 31
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 32
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 33
+    pitch: 74
+    length: 1
+    velocity: 100
+  - beat: 34
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 35
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 36
+    pitch: 81
+    length: 1
+    velocity: 100
+  - beat: 37
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 38
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 39
+    pitch: 84
+    length: 1
+    velocity: 100
+  - beat: 40
+    pitch: 77
+    length: 1
+    velocity: 100
+  - beat: 41
+    pitch: 86
+    length: 1
+    velocity: 100
+  - beat: 42
+    pitch: 77
+    length: 1
+    velocity: 100
+  - beat: 43
+    pitch: 83
+    length: 1
+    velocity: 100
+  - beat: 44
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 45
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 46
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 47
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 48
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 49
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 50
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 51
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 52
+    pitch: 84
+    length: 1
+    velocity: 100
+  - beat: 53
+    pitch: 77
+    length: 1
+    velocity: 100
+  - beat: 54
+    pitch: 84
+    length: 1
+    velocity: 100
+  - beat: 55
+    pitch: 77
+    length: 1
+    velocity: 100
+  - beat: 56
+    pitch: 83
+    length: 1
+    velocity: 100
+  - beat: 57
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 58
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 59
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 60
+    pitch: 79
+    length: 1
+    velocity: 100
+  - beat: 61
+    pitch: 76
+    length: 1
+    velocity: 100
+  - beat: 62
+    pitch: 72
+    length: 1
+    velocity: 100
+  - beat: 63
+    pitch: 76
+    length: 1
+    velocity: 100

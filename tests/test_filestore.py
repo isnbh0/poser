@@ -41,7 +41,7 @@ from poser.core.names import Identifier, SongId, Suffix
 from poser.core.paths import PathLimit, PathUnit, is_link
 from poser.core.planning import Unplanned, plan, resolve_all
 from poser.core.ports import Instrument, SongBusyError, StemMeta
-from poser.core.rendering import Rendered, TrackResult, render_song
+from poser.core.rendering import NodeResult, Rendered, render_song
 from poser.core.report import CompleteReport, Report
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
@@ -539,7 +539,7 @@ class SongRunner:
     def instruments(self) -> dict[Identifier, Instrument]:
         return {self.instrument.name: self.instrument}
 
-    def render(self, song: Song, *, force: bool = False) -> list[TrackResult]:
+    def render(self, song: Song, *, force: bool = False) -> list[NodeResult]:
         return render_song(
             LoadedSong(song),
             self.renders,
@@ -1387,7 +1387,7 @@ def test_latest_key_reads_the_link_the_store_made(tmp_path: Path) -> None:
 
 def test_records_and_unit_metadata_are_utf_8_with_lf(tmp_path: Path) -> None:
     song = renders(tmp_path).song(SongId("songs/a.yaml"))
-    text = "bpm: 120\nmarks:\n  parts:\n    - {beat: 0, end: 4, text: café 한글}\n"
+    text = "bpm: 120\nregions:\n  parts:\n    - {start: 0, end: 4, text: café 한글}\n"
     with song.write_record(text, YAML, record_key=RECORD_A, latest=True):
         pass
     publish(song, KEY_A, b"stem")
