@@ -100,7 +100,7 @@ SCENARIOS = (
     Scenario("upgrade-songs", UPGRADE, ("Upgrade a studio",), ordinal=2),
     Scenario("search-devices", UPGRADE, ("Upgrade a studio", "Names Windows cannot hold")),
     Scenario("search-levels", UPGRADE, ("Upgrade a studio", "Song meter")),
-    Scenario("search-modes", UPGRADE, ("Upgrade a studio", "Mark checks and key modes")),
+    Scenario("search-modes", UPGRADE, ("Upgrade a studio", "Region checks and key modes")),
     Scenario("upgrade-format", UPGRADE, ("Upgrade a studio", FORMAT_SECTION)),
     Scenario("upgrade-format-all", UPGRADE, ("Upgrade a studio", FORMAT_SECTION), ordinal=2),
     Scenario(

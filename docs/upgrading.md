@@ -272,18 +272,18 @@ search error; the PowerShell pipeline instead succeeds with no output.
   before it, so a song without a meter reads as before unless its length leaves such a
   remainder.
 
-## Mark checks and key modes
+## Region checks and key modes
 
-- **New:** `read-song` compares each `key` and `chords` mark with the notes inside its span, and
-  prints `warning: <detail>` under a mark the notes contradict and `unchecked: <reason>` under
-  one it could not judge. `--json` carries the result as `check` on each mark. Neither line
-  changes the exit code, and `POSER.md` states each rule. A mark may set `deliberate: true`, in
-  Python `Mark(0, 4, "C", deliberate=True)`, to say its label is intended; its warning then
+- **New:** `read-song` compares each `key` and `chords` region with the notes inside it, and
+  prints `warning: <detail>` under a region the notes contradict and `unchecked: <reason>` under
+  one it could not judge. `--json` carries the result as `check` on each region. Neither line
+  changes the exit code, and `POSER.md` states each rule. A region may set `deliberate: true`, in
+  Python `Region(0, 4, "C", deliberate=True)`, to say its label is intended; its warning then
   prints as `deliberate: <detail>`. A script that passes a graph to
-  `poser.core.interpreting.interpret_marks` passes a `ScoreRequest` instead, such as
+  `poser.core.interpreting.interpret_regions` passes a `ScoreRequest` instead, such as
   `ScoreRequest.default(graph)`.
 
-- **New:** a key names any of the seven modes, as in `D dorian`, so search the songs for marks
+- **New:** a key names any of the seven modes, as in `D dorian`, so search the songs for regions
   and comments where `minor` or `major` stood in for a mode:
 
   ```bash
@@ -362,7 +362,7 @@ search error; the PowerShell pipeline instead succeeds with no output.
 - **Symptom:** a script song fails with `cannot import name 'Node' from 'poser'`.
   **Cause:** each kind of graph node is now its own type, so a node cannot carry another kind's
   payload.
-  **Fix:** replace `Node("x", "track", ...)` with `TrackNode("x", ...)`, and likewise
+  **Fix:** replace `Node("x", "track", ...)` with `InstrumentNode("x", ...)`, and likewise
   `Node("x", "effect", ...)` with `EffectNode` and `Node("x", "delay", ...)` with `DelayNode`,
   dropping the kind argument. For annotations, use `GraphNode`.
 
@@ -377,10 +377,10 @@ search error; the PowerShell pipeline instead succeeds with no output.
 - **Symptom:** a custom framework fails with `AttributeError: 'Graph' object has no attribute
   'tracks'`, or its `Song` branch never runs.
   **Cause:** a framework's `ScoreRequest.song` is now always a `Graph`, whether the song is a
-  YAML file or a script. A YAML song's tracks are its graph's track nodes.
-  **Fix:** read track nodes from `song.track_nodes`, and stop branching on `Song`.
+  YAML file or a script. A YAML song's tracks are its graph's instrument nodes.
+  **Fix:** read instrument nodes from `song.instrument_nodes`, and stop branching on `Song`.
 
-## Song marks
+## Song regions
 
 - **Symptom:** a YAML song fails to load with `cannot read <song>: duplicate key '<key>' at line
   <n>`.
@@ -388,16 +388,16 @@ search error; the PowerShell pipeline instead succeeds with no output.
   other silently; it now refuses any repeated key.
   **Fix:** remove or rename the duplicate key at that line.
 
-- **New:** a song may carry an optional `marks` key: layers of the author's labels over spans of
-  beats, such as `chords` or `parts`. Marks never change audio or readings.
+- **New:** a song may carry an optional `regions` key: layers of the author's labels over spans of
+  the song, such as `chords` or `parts`. Regions never change audio or readings.
 
-- **New:** a song may carry a `chords` layer, such as `{beat: 0, end: 4, text: Am7}`, and
+- **New:** a song may carry a `chords` layer, such as `{start: 0, end: 4, text: Am7}`, and
   `read-song` shows the parsed chords above the framework readings; other layers show as text.
   `[adapters] vocabularies` selects what reads layers, by preset or list, as `[adapters]
   frameworks` does; the default `western` preset reads `chords`. A studio that sets
   `frameworks = "neutral"` may also want `vocabularies = "neutral"`.
 
-- **New:** a `key` layer, such as `{beat: 0, end: 64, text: A minor}`, states the song's key, and
+- **New:** a `key` layer, such as `{start: 0, end: 64, text: A minor}`, states the song's key, and
   `read-song` shows it above `tonal`'s inferred key. Studios on the `western` preset read it
   automatically; a studio with a pinned `vocabularies` list adds `"key"` to it.
 
