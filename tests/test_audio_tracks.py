@@ -5,11 +5,22 @@ from typing import override
 
 import numpy as np
 import pytest
-from fakes import FakeEffect, FakeRenderStore, NpyAudioFiles, TempScratch
+from fakes import (
+    FakeEffect,
+    FakeMeasurer,
+    FakeMixer,
+    FakeRecordWriter,
+    FakeRenderStore,
+    FakeVisualizer,
+    NpyAudioFiles,
+    TempScratch,
+)
 from pedalboard.io import WriteableAudioFile
 
 from poser.adapters.wav import WavDecoder
+from poser.core.analysis import AnalysisTools, analyze_song
 from poser.core.audio import SAMPLE_RATE
+from poser.core.automation import Lane, Point
 from poser.core.graph import AudioNode, Clip, EffectNode, Graph, Wire
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, NodeName, SongId
@@ -23,6 +34,7 @@ from poser.core.planning import (
 )
 from poser.core.ports import AudioDecoder, AudioInfo, DecodedAudio
 from poser.core.rendering import NodeResult, NotRendered, Rendered, render_song
+from poser.core.report import CompleteReport, gain_record
 from poser.core.song import AudioTrack, Note, Song, Track
 from poser.core.statuses import RenderFailureStatus, SkipStatus, StemStatus
 from poser.core.timeline import Seconds, Window
@@ -363,6 +375,44 @@ def test_an_audio_node_feeds_an_effect_the_clip_audio(tmp_path: Path) -> None:
     assert np.allclose(request.audio.samples[:, :4800], 0.25)
     assert not request.audio.samples[:, 4800:].any()
     assert np.allclose(studio.stem(graph, "loud")[:, :4800], 0.5)
+
+
+def test_an_audio_tracks_fader_lane_scales_the_mix_and_keeps_the_stem(tmp_path: Path) -> None:
+    studio = Studio(tmp_path)
+    name = studio.wav("a.wav", np.full((2, SAMPLE_RATE), 0.25, dtype=np.float32))
+    lane = Lane((Point(0, 0.0), Point(1, -6.0)))
+
+    def song(gain: Lane | float) -> Song:
+        track = AudioTrack("loops", [Clip(name, 0, "1s")], gain=gain)
+        return Song(bpm=120, tracks=(track,), window=Window(0, 2))
+
+    studio.render(song(0.0))
+    assert all(
+        isinstance(result, Rendered) and result.cached
+        for result in studio.render(song(lane)).values()
+    )
+    report = analyze_song(
+        LoadedSong(song(lane)),
+        "demo",
+        studio.renders,
+        SONG_ID,
+        {},
+        studio.audio_files,
+        FakeRecordWriter(),
+        AnalysisTools(FakeMixer(), FakeMeasurer(), FakeVisualizer()),
+        effects=studio.effects,
+        decoders=studio.decoders,
+        song_dir=studio.dir,
+    )
+
+    assert isinstance(report, CompleteReport)
+    assert report.nodes[0].gain == gain_record(lane)
+    latest = studio.store.latest()
+    assert latest is not None
+    mix = studio.audio_files.read(latest / f"audio/mix{studio.renders.stem_suffix}", SAMPLE_RATE)
+    n = np.arange(SAMPLE_RATE)
+    expected = 0.25 * np.where(n < 24000, 1.0, 10 ** (-6 / 20))
+    assert np.allclose(mix.samples, expected, atol=1e-6)
 
 
 # Keys

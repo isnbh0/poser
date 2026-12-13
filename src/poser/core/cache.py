@@ -16,7 +16,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, STEM_BIT_DEPTH
-from poser.core.graph import Wire, WireKind
+from poser.core.automation import ResolvedLane
+from poser.core.graph import MemberWire, WireKind
 from poser.core.jsonvalue import JsonValue, digest
 from poser.core.names import NodeName
 from poser.core.performance import Performance, performance_to_data
@@ -28,7 +29,7 @@ RENDER_FORMAT = 3
 # Raise whenever analysis code changes what a record holds for the same inputs, so every existing
 # record key stops matching. The declared code input for records, as `adapter_version` is for
 # stems. poser's package version stays out of every key.
-RECORD_SCHEMA_VERSION = 2
+RECORD_SCHEMA_VERSION = 3
 
 _KEY = re.compile(r"[0-9a-f]{64}")
 
@@ -68,23 +69,27 @@ def sound_key(adapter_id: str, adapter_version: str, identity: str) -> str:
 @dataclass(frozen=True)
 class StemRef:
     """One upstream stem a unit reads: the upstream unit's key, the stem's position among that
-    unit's nodes, and the gain of the wire carrying it. A control wire carries no gain."""
+    unit's nodes, and the gain of the wire carrying it: decibels, or a lane resolved to sample
+    breakpoints relative to the render start. A control wire carries no gain."""
 
     unit_key: str
     index: int
-    gain_db: float = 0.0
+    gain: float | ResolvedLane = 0.0
 
     def __post_init__(self) -> None:
         _check_key("StemRef.unit_key", self.unit_key)
         _count("StemRef.index", self.index, 0)
-        gain = self.gain_db
+        gain = self.gain
+        if isinstance(gain, ResolvedLane):
+            return
         if isinstance(gain, bool) or not isinstance(gain, int | float) or not math.isfinite(gain):
-            raise ValueError(f"StemRef.gain_db must be a finite number, got {gain!r}")
+            raise ValueError(f"StemRef.gain must be a finite number or a lane, got {gain!r}")
         # Normalized, so `1` and `1.0` give one key.
-        object.__setattr__(self, "gain_db", float(gain))
+        object.__setattr__(self, "gain", float(gain))
 
     def to_data(self) -> JsonValue:
-        return [self.unit_key, self.index, self.gain_db]
+        gain = self.gain.to_data() if isinstance(self.gain, ResolvedLane) else self.gain
+        return [self.unit_key, self.index, gain]
 
 
 @dataclass(frozen=True)
@@ -280,7 +285,7 @@ class GroupInput:
 
     frames: int
     members: tuple[EffectMemberInput | DelayMemberInput, ...]
-    wires: tuple[Wire, ...]
+    wires: tuple[MemberWire, ...]
     inputs: tuple[GroupFeed, ...]
 
     def __post_init__(self) -> None:
@@ -296,7 +301,7 @@ class GroupInput:
         wires = tuple(self.wires)
         inputs = tuple(self.inputs)
         for wire in wires:
-            if not isinstance(wire, Wire) or {wire.from_name, wire.to_name} - set(names):
+            if not isinstance(wire, MemberWire) or {wire.from_name, wire.to_name} - set(names):
                 raise ValueError(f"GroupInput.wires must join members, got {wire!r}")
         for feed in inputs:
             if not isinstance(feed, GroupFeed) or feed.member not in names:
@@ -310,9 +315,7 @@ class GroupInput:
             "group",
             frames=self.frames,
             members=[member.to_data() for member in self.members],
-            wires=[
-                [wire.from_name, wire.to_name, wire.kind, float(wire.gain)] for wire in self.wires
-            ],
+            wires=[[wire.from_name, wire.to_name, wire.kind, wire.gain_db] for wire in self.wires],
             inputs=[feed.to_data() for feed in self.inputs],
         )
 

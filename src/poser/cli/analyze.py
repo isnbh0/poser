@@ -23,12 +23,14 @@ from poser.cli.common import (
 )
 from poser.cli.workspace import WorkspaceError, fill_path_options, song_id
 from poser.core.analysis import analyze_song, report_json
+from poser.core.automation import OFF
 from poser.core.loading import load_song
 from poser.core.ports import ConfigError, SongBusyError
 from poser.core.report import (
     AnalyzedNode,
     CompleteReport,
     Defect,
+    GainLane,
     IncompleteReport,
     MeasuredNode,
     Measurements,
@@ -63,10 +65,15 @@ def format_table(report: Report, record: str) -> str:
             ", ".join(defects) or "-",
         )
 
+    def lane_range(lane: GainLane) -> str:
+        levels = [point.value for point in lane.points if point.value != OFF]
+        low = OFF if len(levels) < len(lane.points) else f"{min(levels):g}"
+        return f"lane {low}..{max(levels):g}" if levels else f"lane {OFF}..{OFF}"
+
     rows = [("NAME", "STATUS", "GAIN DB", "PEAK DBFS", "LUFS", "CLIPPED", "DEFECTS")]
     details: list[str] = []
     for node in report.nodes:
-        gain = number(node.gain)
+        gain = lane_range(node.gain) if isinstance(node.gain, GainLane) else number(node.gain)
         match node:
             case AnalyzedNode() | MeasuredNode():
                 rows.append(measured(node.name, node.status, gain, node.measurements, node.defects))

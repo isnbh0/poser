@@ -7,18 +7,19 @@ from dataclasses import dataclass
 from enum import StrEnum
 from itertools import islice
 from types import MappingProxyType
-from typing import ClassVar, cast
+from typing import ClassVar, Literal, cast
 
 import numpy as np
 
 from poser.core.audio import SILENCE_DBFS
+from poser.core.automation import OFF, Gain, Lane, Shape, is_shape
 from poser.core.graph import NODE_KINDS, Graph, NodeKind
 from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.meter import Stretch
 from poser.core.rules import plain_number, span_problems
 from poser.core.song import is_int, is_number
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
-from poser.core.timeline import Beats
+from poser.core.timeline import Beats, position_to_data
 
 MIX_NAME = "mix"
 
@@ -183,13 +184,86 @@ def _detail(owner: str, value: object) -> None:
 
 
 @dataclass(frozen=True)
+class GainPoint:
+    """One point of a node's gain lane as authored: its position, its decibels or `"off"`, and its
+    shape."""
+
+    at: float | str
+    value: float | Literal["off"]
+    shape: Shape
+
+    def __post_init__(self) -> None:
+        if not (is_number(self.at) or (isinstance(self.at, str) and self.at)):
+            raise ValueError(f"GainPoint.at must be a number or text, got {self.at!r}")
+        if self.value != OFF:
+            _finite("GainPoint", "value", self.value)
+        if not is_shape(self.shape):
+            raise ValueError(f"GainPoint.shape must be step or linear, got {self.shape!r}")
+
+
+@dataclass(frozen=True)
+class GainLane:
+    """A node's gain when it changes over time, as a lane's points."""
+
+    points: tuple[GainPoint, ...]
+
+    def __post_init__(self) -> None:
+        points = _members("GainLane", "points", self.points, GainPoint)
+        if not points:
+            raise ValueError("GainLane.points must hold at least one point")
+        object.__setattr__(self, "points", points)
+
+
+def gain_record(gain: Gain) -> float | GainLane:
+    """Return a node's gain as the report holds it: the number, or its lane's points."""
+    if not isinstance(gain, Lane):
+        return gain
+    return GainLane(
+        tuple(
+            GainPoint(position_to_data(point.at), point.value, point.shape) for point in gain.points
+        )
+    )
+
+
+def _gain_to_data(gain: float | GainLane) -> JsonValue:
+    if isinstance(gain, GainLane):
+        return {
+            "lane": [
+                {"at": point.at, "value": point.value, "shape": point.shape}
+                for point in gain.points
+            ]
+        }
+    return gain
+
+
+def _gain_from_data(data: JsonValue) -> float | GainLane:
+    if isinstance(data, dict):
+        fields = _exact_fields("gain", data, {"lane"})
+        lane = fields["lane"]
+        if not isinstance(lane, list):
+            raise ValueError(f"a gain lane must be a list of points, got {lane!r}")
+        points: list[GainPoint] = []
+        for item in lane:
+            point = _exact_fields("gain point", item, {"at", "value", "shape"})
+            points.append(
+                GainPoint(
+                    cast("float | str", point["at"]),
+                    cast("float | Literal['off']", point["value"]),
+                    cast("Shape", point["shape"]),
+                )
+            )
+        return GainLane(tuple(points))
+    return cast("float", data)
+
+
+@dataclass(frozen=True)
 class _Node:
     """What every node record holds: the node as the graph has it."""
 
     name: str
     kind: NodeKind
     upstream: tuple[str, ...]
-    gain: float
+    gain: float | GainLane
 
     def __post_init__(self) -> None:
         owner = type(self).__name__
@@ -197,7 +271,8 @@ class _Node:
             raise ValueError(f"{owner}.name must be a str, got {self.name!r}")
         if self.kind not in NODE_KINDS:
             raise ValueError(f"{owner}.kind must be one of {NODE_KINDS}, got {self.kind!r}")
-        _finite(owner, "gain", self.gain)
+        if not isinstance(self.gain, GainLane):
+            _finite(owner, "gain", self.gain)
         object.__setattr__(self, "upstream", _members(owner, "upstream", self.upstream, str))
 
 
@@ -415,7 +490,7 @@ def _node_to_data(node: NodeRecord) -> JsonValue:
         "name": node.name,
         "kind": node.kind,
         "upstream": list(node.upstream),
-        "gain": node.gain,
+        "gain": _gain_to_data(node.gain),
         "status": str(node.status),
     }
     match node:
@@ -537,7 +612,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
     name = cast("str", data.get("name"))
     kind = cast("NodeKind", data.get("kind"))
     upstream = tuple(cast("list[str]", data.get("upstream", [])))
-    gain = cast("float", data.get("gain"))
+    gain = _gain_from_data(data.get("gain"))
     if status == "analyzed":
         fields = _exact_fields("node", data, _ANALYZED_KEYS)
         return AnalyzedNode(

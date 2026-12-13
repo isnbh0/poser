@@ -80,7 +80,6 @@ from poser.adapters.pedalboard.worker import (
     render_spans,
 )
 from poser.core.audio import SAMPLE_RATE, Audio, read_raw_audio, write_raw_audio
-from poser.core.graph import Wire
 from poser.core.jsonvalue import Json, JsonValue
 from poser.core.names import Identifier, NodeName, Suffix
 from poser.core.performance import (
@@ -100,6 +99,7 @@ from poser.core.ports import (
     EffectMember,
     EffectRenderRequest,
     GroupRenderRequest,
+    MemberWire,
     RenderFailure,
     RenderRequest,
     ResolvedEffect,
@@ -2939,9 +2939,9 @@ def group_request(tmp_path: Path, frames: int = 1200) -> GroupRenderRequest:
             EffectMember(NodeName("loop.drive"), resolved_recipe(make_effect(tmp_path)), silent),
         ),
         wires=(
-            Wire("loop", "late", "audio"),
-            Wire("late", "loop.drive", "audio"),
-            Wire("loop.drive", "loop", "audio", gain=-12),
+            MemberWire("loop", "late", "audio", 0.0),
+            MemberWire("late", "loop.drive", "audio", 0.0),
+            MemberWire("loop.drive", "loop", "audio", -12.0),
         ),
         outputs=(
             (NodeName("late"), tmp_path / "late.npy"),

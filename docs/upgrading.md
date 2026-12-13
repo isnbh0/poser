@@ -48,6 +48,16 @@ case-sensitive and search `.` and `songs`, respectively. PowerShell's `-Force` i
 files and folders in these searches. When there are no matches, `grep` exits with status 1, not a
 search error; the PowerShell pipeline instead succeeds with no output.
 
+## Gain lanes in reports and records
+
+- **Symptom:** a script reading `report.json` fails on a node's `gain`, or the first
+  `analyze-song` after upgrading measures a song again.
+  **Cause:** a node's `gain` is a number of decibels, or an object `{"lane": [...]}` holding a gain
+  lane's points. Records carry schema version 3, which is part of every record key, so a record
+  written under an earlier version is never reused.
+  **Fix:** handle both a number and an object when reading `gain`. The re-measure happens once per
+  song, and older records stay in `history/` unread.
+
 ## Song format: positions, markers, regions, automation
 
 - **Symptom:** a song fails to load with `This song uses the format before markers and

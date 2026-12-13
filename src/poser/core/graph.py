@@ -11,9 +11,15 @@ from poser.core.automation import (
     NO_AUTOMATION,
     Automation,
     AutomationLike,
+    Gain,
+    Lane,
     PointData,
     automation_problems,
     automation_to_data,
+    gain_problems,
+    gain_steps,
+    gain_to_data,
+    gain_value,
     timed_extents,
     timed_steps,
 )
@@ -29,11 +35,10 @@ from poser.core.regions import (
     regions_field_problems,
 )
 from poser.core.rules import (
-    GAIN_MAX_DB,
-    GAIN_MIN_DB,
     Note,
     NoteData,
     duplicate_name_problems,
+    gain_db_problems,
     is_int,
     is_number,
     note_to_data,
@@ -49,6 +54,7 @@ from poser.core.timeline import (
     Markers,
     Position,
     PositionLike,
+    Step,
     Timeline,
     Window,
     duration_problem,
@@ -110,7 +116,7 @@ def _node_problems(name: object, gain: object) -> list[str]:
     problems: list[str] = []
     if (problem := NodeName.problem(name)) is not None:
         problems.append(f"Node.name: {problem}")
-    return problems + _gain_problems(gain, "Node.gain")
+    return problems + gain_problems(gain, "Node.gain")
 
 
 @dataclass(frozen=True, init=False)
@@ -121,7 +127,7 @@ class InstrumentNode:
     name: str
     sound: str
     notes: tuple[Note, ...]
-    gain: float
+    gain: Gain
     automation: Automation
     # Compiled from its track: False when the pitches select keys of the sound, such as drums.
     pitched: bool
@@ -131,7 +137,7 @@ class InstrumentNode:
         name: str,
         sound: str,
         notes: Sequence[Note],
-        gain: float = 0.0,
+        gain: Gain = 0.0,
         automation: AutomationLike = NO_AUTOMATION,
         pitched: bool = True,  # noqa: FBT001, FBT002
     ) -> None:
@@ -147,7 +153,7 @@ class InstrumentNode:
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "sound", sound)
         object.__setattr__(self, "notes", tuple(notes))
-        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "gain", gain_value(gain))
         object.__setattr__(self, "automation", Automation(automation))
         object.__setattr__(self, "pitched", pitched)
 
@@ -196,7 +202,7 @@ def clip_field_problems(values: Mapping[str, object], where: str) -> list[str]:
         if name in values and (problem := duration_problem(values[name], f"{where}.{name}"))
     ]
     if "gain" in values:
-        problems += _gain_problems(values["gain"], f"{where}.gain")
+        problems += gain_db_problems(values["gain"], f"{where}.gain")
     return problems
 
 
@@ -333,15 +339,15 @@ class AudioNode:
     kind: ClassVar[NodeKind] = "audio_track"
     name: str
     clips: tuple[Clip, ...]
-    gain: float
+    gain: Gain
 
-    def __init__(self, name: str, clips: Sequence[Clip], gain: float = 0.0) -> None:
+    def __init__(self, name: str, clips: Sequence[Clip], gain: Gain = 0.0) -> None:
         problems = _node_problems(name, gain) + clips_problems(clips, "Node")
         if problems:
             raise GraphError(problems)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "clips", tuple(clips))
-        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "gain", gain_value(gain))
 
 
 @dataclass(frozen=True)
@@ -351,7 +357,7 @@ class EffectNode:
     kind: ClassVar[NodeKind] = "effect"
     name: str
     effect: str
-    gain: float = 0.0
+    gain: Gain = 0.0
 
     def __post_init__(self) -> None:
         problems = _node_problems(self.name, self.gain)
@@ -360,7 +366,7 @@ class EffectNode:
             problems.append(f"Node.effect: must name a recipe, got {self.effect!r}")
         if problems:
             raise GraphError(problems)
-        object.__setattr__(self, "gain", float(self.gain))
+        object.__setattr__(self, "gain", gain_value(self.gain))
 
 
 @dataclass(frozen=True)
@@ -370,7 +376,7 @@ class DelayNode:
     kind: ClassVar[NodeKind] = "delay"
     name: str
     delay_samples: int
-    gain: float = 0.0
+    gain: Gain = 0.0
 
     def __post_init__(self) -> None:
         problems = _node_problems(self.name, self.gain)
@@ -381,7 +387,7 @@ class DelayNode:
             )
         if problems:
             raise GraphError(problems)
-        object.__setattr__(self, "gain", float(self.gain))
+        object.__setattr__(self, "gain", gain_value(self.gain))
 
 
 type GraphNode = InstrumentNode | AudioNode | EffectNode | DelayNode
@@ -395,7 +401,7 @@ class Wire:
     from_name: str
     to_name: str
     kind: WireKind
-    gain: float = 0.0
+    gain: Gain = 0.0
 
     def __post_init__(self) -> None:
         problems: list[str] = []
@@ -405,13 +411,39 @@ class Wire:
                 problems.append(f"Wire.{field}: {problem}")
         if self.kind not in WIRE_KINDS:
             problems.append(f"Wire.kind: must be audio or control, got {self.kind!r}")
-        problems += _gain_problems(self.gain, "Wire.gain")
-        # A control wire steers; the loudness law travels on audio wires alone.
-        if self.kind == "control" and self.gain != 0:
+        problems += gain_problems(self.gain, "Wire.gain")
+        # A control wire steers; the loudness law travels on audio wires alone. A graph rejects
+        # a lane on one, naming the wire.
+        if self.kind == "control" and not isinstance(self.gain, Lane) and self.gain != 0:
             problems.append(f"Wire.gain: a control wire takes no gain, got {self.gain!r}")
         if problems:
             raise GraphError(problems)
-        object.__setattr__(self, "gain", float(self.gain))
+        object.__setattr__(self, "gain", gain_value(self.gain))
+
+
+@dataclass(frozen=True)
+class MemberWire:
+    """A wire between two members of a cycle group, with its send gain in decibels.
+
+    A wire inside a feedback cycle carries a number: the graph rejects a gain lane there.
+    """
+
+    from_name: str
+    to_name: str
+    kind: WireKind
+    gain_db: float  # Finite.
+
+    def __post_init__(self) -> None:
+        for attribute in ("from_name", "to_name"):
+            if not isinstance(getattr(self, attribute), str):
+                raise ValueError(
+                    f"MemberWire.{attribute} must be a name, got {getattr(self, attribute)!r}"
+                )
+        if self.kind not in WIRE_KINDS:
+            raise ValueError(f"MemberWire.kind must be audio or control, got {self.kind!r}")
+        if not is_number(self.gain_db):
+            raise ValueError(f"MemberWire.gain_db must be a finite number, got {self.gain_db!r}")
+        object.__setattr__(self, "gain_db", float(self.gain_db))
 
 
 @dataclass(frozen=True)
@@ -472,7 +504,7 @@ class Graph:
                     "from_name": wire.from_name,
                     "to_name": wire.to_name,
                     "kind": wire.kind,
-                    "gain": plain_number(wire.gain),
+                    "gain": gain_to_data(wire.gain),
                 }
                 for wire in self.wires
             ],
@@ -554,15 +586,6 @@ class Graph:
         return tuple(ordered)
 
 
-def _gain_problems(gain: object, where: str) -> list[str]:
-    """Check a fader against the same decibel range as a track's gain."""
-    if is_number(gain) and GAIN_MIN_DB <= gain <= GAIN_MAX_DB:
-        return []
-    return [
-        (f"{where}: must be a number of decibels from {GAIN_MIN_DB} to {GAIN_MAX_DB}, got {gain!r}")
-    ]
-
-
 def _listed(value: object) -> list[object]:
     """Return a list or tuple's items, or none of them when it is neither."""
     return list(value) if isinstance(value, list | tuple) else []
@@ -586,6 +609,13 @@ def _graph_problems(graph: Graph) -> list[str]:
     ]
     nodes = [node for node in node_items if isinstance(node, NODE_CLASSES)]
     problems += duplicate_name_problems(nodes, "Graph", group="nodes", noun="node")
+    wire_items = _listed(graph.wires)
+    wire_type_problems = [
+        f"Graph.wires[{index}]: must be a Wire, got {wire!r}"
+        for index, wire in enumerate(wire_items)
+        if not isinstance(wire, Wire)
+    ]
+    wires = [wire for wire in wire_items if isinstance(wire, Wire)]
     # The timeline rule needs a valid bpm and valid nodes, so other problems are reported first.
     if not problems and is_number(graph.bpm):
         problems += timing_problems(
@@ -597,20 +627,17 @@ def _graph_problems(graph: Graph) -> list[str]:
             region_layers(graph.regions, "Graph"),
             "Graph",
             timed_steps(_graph_members(nodes)),
+            _gain_series(nodes, wire_items),
         )
         if not problems:
             timeline = Timeline(
                 graph.bpm, graph.markers, graph.window, graph.preroll, tuple(_graph_extents(nodes))
             )
             problems += clip_timing_problems(timeline, _clip_members(nodes))
-    wire_items = _listed(graph.wires)
-    problems += [
-        f"Graph.wires[{index}]: must be a Wire, got {wire!r}"
-        for index, wire in enumerate(wire_items)
-        if not isinstance(wire, Wire)
-    ]
-    wires = [wire for wire in wire_items if isinstance(wire, Wire)]
-    problems += _endpoint_problems(wires, nodes)
+    problems += wire_type_problems
+    endpoint_problems = _endpoint_problems(wires, nodes)
+    problems += endpoint_problems
+    problems += _lane_wire_problems(nodes, wires, endpoint_problems)
     problems += _acceptance_problems(nodes, wires)
     if graph.mode == "acyclic":
         problems += _cycle_problems(nodes, wires, "wires")
@@ -619,6 +646,45 @@ def _graph_problems(graph: Graph) -> list[str]:
         instantaneous = [wire for wire in wires if wire.from_name not in delays]
         problems += _cycle_problems(nodes, instantaneous, "instantaneous wires")
         problems += _delay_bound_problems(nodes, wires)
+    return problems
+
+
+def _gain_series(nodes: Sequence[GraphNode], wire_items: Sequence[object]) -> list[list[Step]]:
+    """Return the points of every gain lane, nodes' then wires', for the timeline's laws."""
+    series = [
+        gain_steps(f"Graph.nodes[{index}].gain", node.gain) for index, node in enumerate(nodes)
+    ]
+    series += [
+        gain_steps(f"Graph.wires[{index}].gain", wire.gain)
+        for index, wire in enumerate(wire_items)
+        if isinstance(wire, Wire)
+    ]
+    return [steps for steps in series if steps]
+
+
+def _lane_wire_problems(
+    nodes: Sequence[GraphNode], wires: Sequence[Wire], endpoint_problems: Sequence[str]
+) -> list[str]:
+    """Return one problem per gain lane on a control wire, or on a wire inside a feedback cycle,
+    whose render runs a scalar gain."""
+    lanes = [(index, wire) for index, wire in enumerate(wires) if isinstance(wire.gain, Lane)]
+    problems = [
+        f"Graph.wires[{index}]: the control wire {wire.from_name!r} to {wire.to_name!r} takes "
+        "no gain lane; put the lane on an audio wire or on the node's `gain`"
+        for index, wire in lanes
+        if wire.kind == "control"
+    ]
+    if lanes and not endpoint_problems:
+        by_name = {node.name: node for node in nodes}
+        component_of = {
+            name: position for position, names in enumerate(_sccs(by_name, wires)) for name in names
+        }
+        problems += [
+            f"Graph.wires[{index}]: the wire {wire.from_name!r} to {wire.to_name!r} lies in a "
+            "feedback cycle, so its gain must be a number"
+            for index, wire in lanes
+            if wire.kind == "audio" and component_of[wire.from_name] == component_of[wire.to_name]
+        ]
     return problems
 
 
@@ -702,7 +768,7 @@ def _acceptance_problems(nodes: Sequence[GraphNode], wires: Sequence[Wire]) -> l
 
 def _node_to_data(node: GraphNode) -> "NodeData":
     """Return a node as plain data: its name, fader, and the payload its kind carries."""
-    data: NodeData = {"name": node.name, "kind": node.kind, "gain": plain_number(node.gain)}
+    data: NodeData = {"name": node.name, "kind": node.kind, "gain": gain_to_data(node.gain)}
     match node:
         case InstrumentNode():
             data["sound"] = node.sound
@@ -725,7 +791,7 @@ class NodeData(TypedDict):
 
     name: str
     kind: str
-    gain: float
+    gain: float | list[PointData]
     sound: NotRequired[str]
     notes: NotRequired[list[NoteData]]
     automation: NotRequired[dict[str, list[PointData]]]
@@ -741,7 +807,7 @@ class WireData(TypedDict):
     from_name: str
     to_name: str
     kind: str
-    gain: float
+    gain: float | list[PointData]
 
 
 class WindowData(TypedDict):

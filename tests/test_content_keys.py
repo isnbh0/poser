@@ -13,6 +13,7 @@ from typing import cast, override
 
 import pytest
 from fakes import (
+    FakeEffect,
     FakeInstrument,
     FakeMeasurer,
     FakeMixer,
@@ -25,17 +26,26 @@ from fakes import (
 )
 
 from poser.adapters import measuring
-from poser.core.analysis import AnalysisTools, _mix_key_of, analysis_definition, analyze_song
-from poser.core.cache import TrackInput, mix_key, record_key, unit_key
+from poser.core.analysis import (
+    AnalysisTools,
+    _mix_definition,
+    _mix_key_of,
+    analysis_definition,
+    analyze_song,
+)
+from poser.core.automation import Lane, Point
+from poser.core.cache import StemRef, TrackInput, mix_key, record_key, unit_key
+from poser.core.graph import EffectNode, InstrumentNode, Wire
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, NodeName, SongId
 from poser.core.performance import perform
+from poser.core.planning import Unplanned, plan, resolve_all
 from poser.core.ports import SongStore
 from poser.core.rendering import Rendered, render_song
 from poser.core.report import BANDS, CompleteReport, IncompleteReport
 from poser.core.song import Graph, Note, Song, Track
-from poser.core.timeline import Window
+from poser.core.timeline import Markers, Window
 
 SONG_ID = SongId("songs/demo.yaml")
 BAR = (Note(at=0, pitch=60, length=4, velocity=100),)
@@ -403,3 +413,66 @@ def test_moving_the_window_start_keeps_unit_keys_and_changes_the_mix_key() -> No
     assert unit_keys_of(first) == unit_keys_of(second)
     keys = {NodeName("a"): KEY_A, NodeName("b"): "b" * 64}
     assert _mix_key_of(first.graph(), keys) != _mix_key_of(second.graph(), keys)
+
+
+# Gain lanes: a wire's lane keys the effect it feeds, by the samples the lane resolves to.
+
+
+def bus_keys(send: Lane | float, markers: Markers) -> dict[str, str]:
+    """The unit keys of a lead, a kick, and the bus they feed, the kick through `send`."""
+    nodes = (
+        InstrumentNode("lead", sound="fake", notes=BAR),
+        InstrumentNode("kick", sound="fake", notes=BAR),
+        EffectNode("bus", effect="sum"),
+    )
+    wires = (Wire("lead", "bus", "audio"), Wire("kick", "bus", "audio", gain=send))
+    graph = Graph(120, nodes, wires, markers=markers)
+    instrument = FakeInstrument("fake", {None: FakeSound(amplitude=0.5)})
+    resolutions = resolve_all(
+        graph,
+        {instrument.name: instrument},
+        {Identifier("sum"): FakeEffect("sum", identity="sum")},
+        decoders=(),
+        song_dir=Path(),
+    )
+    keys: dict[str, str] = {}
+    for name in ("lead", "kick", "bus"):
+        unit, _ = plan(graph, resolutions).place(name)
+        assert not isinstance(unit, Unplanned)
+        keys[name] = unit.key
+    return keys
+
+
+def duck(start: str) -> Lane:
+    return Lane((Point(start, 0.0, "linear"), Point("catch + 1", -12.0)))
+
+
+def test_moving_a_marker_a_wire_lane_hangs_on_changes_the_downstream_key_only() -> None:
+    before = bus_keys(duck("catch"), Markers({"catch": 1}))
+    after = bus_keys(duck("catch"), Markers({"catch": 2}))
+
+    assert before["lead"] == after["lead"]
+    assert before["kick"] == after["kick"]
+    assert before["bus"] != after["bus"]
+
+
+def test_a_lane_in_marker_terms_and_in_absolute_time_key_alike() -> None:
+    markers = Markers({"catch": 1})
+    relative = Lane((Point("catch - 69ms", 0.0, "linear"), Point("catch + 1", -12.0)))
+    absolute = Lane((Point("0.431s", 0.0, "linear"), Point("1.0s", -12.0)))
+
+    assert bus_keys(relative, markers) == bus_keys(absolute, markers)
+
+
+def test_a_static_wire_gain_keeps_one_key_and_a_lane_does_not_share_it() -> None:
+    markers = Markers({"catch": 1})
+    # The shapes a static gain hashed to before lanes existed.
+    assert StemRef(KEY_A, 0, -3.0).to_data() == [KEY_A, 0, -3.0]
+    song = Song(120, (Track("lead", "fake", BAR, gain=-3.0), Track("bass", "fake", BAR)))
+    timeline = song.graph().timeline
+    assert _mix_definition(song.graph()) == {
+        "faders": [-3.0, 0.0],
+        "window_offset": timeline.window_offset,
+        "window_frames": timeline.window_frames,
+    }
+    assert bus_keys(-3.0, markers)["bus"] != bus_keys(duck("catch"), markers)["bus"]

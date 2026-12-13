@@ -183,20 +183,25 @@ def line_problems(text: object, where: str) -> list[str]:
     return []
 
 
+def gain_db_problems(gain: object, where: str) -> list[str]:
+    """Check a level in decibels, such as a clip's gain: a finite number within the gain range."""
+    if is_number(gain) and GAIN_MIN_DB <= gain <= GAIN_MAX_DB:
+        return []
+    return [
+        f"{where}: must be a number of decibels from {GAIN_MIN_DB} to {GAIN_MAX_DB}, got {gain!r}"
+    ]
+
+
 def track_field_problems(values: Mapping[str, object], where: str) -> list[str]:
-    """Check a track's name, sound, gain, and `pitched`. `track_problems` checks the rest."""
-    name, sound, gain = values.get("name"), values.get("sound"), values.get("gain")
+    """Check a track's name, sound, and `pitched`. `track_problems` checks the rest. A track's
+    `gain` is a number or a lane, which `automation.gain_problems` checks."""
+    name, sound = values.get("name"), values.get("sound")
     pitched = values.get("pitched")
     problems: list[str] = []
     if "name" in values and (problem := TrackName.problem(name)) is not None:
         problems.append(f"{where}.name: {problem}")
     if "sound" in values and (problem := _sound_ref_problem(sound)) is not None:
         problems.append(f"{where}.sound: must be <instrument> or <instrument>:<name>; {problem}")
-    if "gain" in values and not (is_number(gain) and GAIN_MIN_DB <= gain <= GAIN_MAX_DB):
-        problems.append(
-            f"{where}.gain: must be a number of decibels from {GAIN_MIN_DB} to {GAIN_MAX_DB}, "
-            f"got {gain!r}"
-        )
     if "pitched" in values and not isinstance(pitched, bool):
         problems.append(f"{where}.pitched: must be true or false, got {pitched!r}")
     return problems

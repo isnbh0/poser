@@ -16,7 +16,6 @@ from helpers import (
     real_analyze,
     real_composition,
     real_render,
-    tracks_of,
 )
 
 import poser
@@ -24,13 +23,14 @@ from poser.adapters.song_formats import SONG_FORMATS
 from poser.compose import DEFAULT_PRESET, PRESETS, read_config
 from poser.core import analysis, checks, music, report, song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE
+from poser.core.automation import Lane
 from poser.core.graph import CLIP_KEYS, OPTIONAL_CLIP_KEYS, Graph
 from poser.core.guide import FIRST_INSTRUMENT_PLACEHOLDER
 from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
 from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
-from poser.core.song import Song, SongError, parse_song
+from poser.core.song import Song, SongError, Track, parse_song
 from poser.core.song import Song as SongValue
 from poser.core.sounds import parse_sound_ref
 from poser.core.statuses import RENDER_STATUSES
@@ -165,6 +165,14 @@ def test_graph_example_branches_into_several_mix_leaves(tmp_path: Path) -> None:
     assert any(
         sum(wire.from_name == node.name for wire in graph.wires) >= 2 for node in graph.nodes
     )
+
+
+def test_routing_example_loads_a_marker_tied_gain_lane(tmp_path: Path) -> None:
+    (graph,) = [example for example in python_examples(tmp_path) if isinstance(example, Graph)]
+    (lane,) = [wire.gain for wire in graph.wires if isinstance(wire.gain, Lane)]
+    assert [point.value for point in lane.points] == [0.0, -9.0, -9.0, 0.0]
+    assert [point.shape for point in lane.points] == ["linear", "step", "linear", "step"]
+    assert "catch" in graph.markers
 
 
 def yaml_examples(first: str = "surge") -> list[Song]:
@@ -622,7 +630,11 @@ def test_automation_row_states_the_target_and_value_ranges() -> None:
     assert (
         rows["`automation`"][2] == "a target is `cc:<n>`, n from 0 to 119, on an instrument track"
     )
-    assert rows["`value`"] == ["point", "integer", "0 to 127 for a `cc:<n>` target"]
+    assert rows["`value`"] == [
+        "point",
+        "integer; decibels or `off` in a `gain` lane",
+        "0 to 127 for a `cc:<n>` target; -60 to 12 or `off` for a `gain` lane",
+    ]
     for accepted in ("cc:0", "cc:119"):
         parse_song(automation_with(accepted, 0))
     for rejected in ("cc:120", "cc:-1", "cc:01x", "pan"):
@@ -696,7 +708,9 @@ def test_sound_names_resolve(tmp_path: Path) -> None:
     first = read_config(SURGE_DIR / "poser.toml").instruments[0].name
     songs = python_songs(tmp_path) + yaml_examples(first)
     songs.append(cast("SongValue", load_song(SURGE_DIR / "demo.yaml", SONG_FORMATS).source))
-    sounds = {track.sound for example in songs for track in tracks_of(example)}
+    sounds = {
+        track.sound for example in songs for track in example.tracks if isinstance(track, Track)
+    }
     assert spans
     assert sounds
     for name in sorted(spans | sounds):

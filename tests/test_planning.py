@@ -34,7 +34,7 @@ from poser.core.meter import Meter, MeterSpan
 from poser.core.names import Identifier, NodeName
 from poser.core.performance import NoteOff, NoteOn, Performance, PitchSupport
 from poser.core.planning import GroupUnit, Plan, TrackUnit, Unit, Unplanned, plan, resolve_all
-from poser.core.ports import Effect, Instrument, SoundFailure
+from poser.core.ports import Effect, Instrument, MemberWire, SoundFailure
 from poser.core.song import Note
 from poser.core.statuses import SkipStatus, SoundFailureStatus
 
@@ -52,7 +52,7 @@ def group_input() -> GroupInput:
     return GroupInput(
         frames=48000,
         members=(EffectMemberInput(NodeName("a"), KEY_A), DelayMemberInput(NodeName("b"), 64)),
-        wires=(Wire("a", "b", "audio"), Wire("b", "a", "audio", gain=-6)),
+        wires=(MemberWire("a", "b", "audio", 0.0), MemberWire("b", "a", "audio", -6.0)),
         inputs=(GroupFeed(NodeName("a"), REF, "audio"),),
     )
 
@@ -82,7 +82,7 @@ VARIANTS: Mapping[type, Mapping[str, object]] = {
             EffectMemberInput(NodeName("a"), KEY_B),
             DelayMemberInput(NodeName("b"), 64),
         ),
-        "wires": (Wire("a", "b", "audio"), Wire("b", "a", "audio", gain=-7)),
+        "wires": (MemberWire("a", "b", "audio", 0.0), MemberWire("b", "a", "audio", -7.0)),
         "inputs": (GroupFeed(NodeName("a"), REF, "control"),),
     },
 }
@@ -91,7 +91,7 @@ VARIANTS: Mapping[type, Mapping[str, object]] = {
 type Part = StemRef | EffectMemberInput | DelayMemberInput | GroupFeed
 
 PARTS: tuple[tuple[Part, Mapping[str, object]], ...] = (
-    (REF, {"unit_key": KEY_B, "index": 1, "gain_db": -4.0}),
+    (REF, {"unit_key": KEY_B, "index": 1, "gain": -4.0}),
     (EffectMemberInput(NodeName("a"), KEY_A), {"name": NodeName("c"), "recipe": KEY_B}),
     (DelayMemberInput(NodeName("b"), 64), {"name": NodeName("c"), "delay_samples": 65}),
     (

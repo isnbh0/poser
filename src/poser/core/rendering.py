@@ -39,6 +39,7 @@ from poser.core.audio import (
     measure_peak_dbfs,
     read_raw_audio,
 )
+from poser.core.automation import ResolvedLane, resolved_envelope
 from poser.core.cache import DelayMemberInput, EffectMemberInput, StemRef
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, NodeName, SongId
@@ -740,6 +741,8 @@ def _read_stem(run: _RenderRun, ref: StemRef, frames: int) -> Audio:
 def _sum_audio(run: _RenderRun, refs: Sequence[StemRef], frames: int, name: str) -> Audio:
     """Return the upstream stems scaled by their wires' gains and summed.
 
+    A wire's gain lane scales its stem by the lane's envelope, frame by frame.
+
     The sum accumulates in float64 and rounds to stem format once, as the mixer's does, and a sum
     that overflows to a non-finite value raises ValueError instead of clipping, as the mixer's
     law has it.
@@ -749,7 +752,11 @@ def _sum_audio(run: _RenderRun, refs: Sequence[StemRef], frames: int, name: str)
     # reports as warnings; the check below reports it instead.
     with np.errstate(over="ignore", invalid="ignore"):
         for ref in refs:
-            total += _read_stem(run, ref, frames).samples * 10 ** (ref.gain_db / 20)
+            samples = _read_stem(run, ref, frames).samples
+            if isinstance(ref.gain, ResolvedLane):
+                total += samples * resolved_envelope(ref.gain, frames)
+            else:
+                total += samples * 10 ** (ref.gain / 20)
         summed = total.astype(np.float32)
     if not np.isfinite(summed).all():
         raise ValueError(

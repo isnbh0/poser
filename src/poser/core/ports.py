@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from poser.core.evidence import PitchTally
-from poser.core.graph import Graph, Wire
+from poser.core.graph import Graph, MemberWire
 from poser.core.jsonvalue import Json, JsonValue
 from poser.core.names import Identifier, NodeName, SongId, Suffix
 from poser.core.piano_roll import PianoRoll
@@ -741,11 +741,14 @@ class GroupRenderRequest:
     The adapter runs the block pass (C22) inside one worker job: it loads every recipe once,
     steps `frames` through fixed `BUFFER_SIZE` blocks in the instantaneous graph's order, keeps
     the feedback buffers in the job, and writes each member's whole output.
+
+    Wires inside a cycle carry a scalar gain. A gain lane on such a wire would need the block
+    pass to read an envelope per block; the graph rejects one until a later phase adds that.
     """
 
     frames: int  # Every member's input, control, and output hold exactly this many frames.
     members: tuple[EffectMember | DelayMember, ...]
-    wires: tuple[Wire, ...]  # Wires whose ends are both members; nothing else.
+    wires: tuple[MemberWire, ...]  # Wires whose ends are both members; nothing else.
     outputs: tuple[tuple[NodeName, Path], ...]  # One output path per member.
     # The run's pooled workers, passed per render call; None renders through the fresh path.
     workers: WorkerPool | None = None
@@ -776,7 +779,7 @@ class GroupRenderRequest:
                     f"group member {member.name!r}'s audio must hold the request's "
                     f"{self.frames} frames"
                 )
-        wires = _tuple_of("GroupRenderRequest", "wires", self.wires, Wire)
+        wires = _tuple_of("GroupRenderRequest", "wires", self.wires, MemberWire)
         for wire in wires:
             for end in (wire.from_name, wire.to_name):
                 if end not in names:

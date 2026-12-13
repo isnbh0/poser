@@ -2,6 +2,7 @@
 
 from typing import cast
 
+import numpy as np
 import pytest
 from lanes import Change, lanes
 
@@ -12,6 +13,7 @@ from poser.core.automation import (
     Point,
     Target,
     automation_to_data,
+    envelope,
 )
 from poser.core.errors import SongError
 from poser.core.performance import Control, perform
@@ -203,3 +205,139 @@ def test_a_point_past_the_last_note_extends_the_default_window() -> None:
     song = Song(120, (lead(**{"cc:1": [Point(0, 1), Point(8, 2)]}),))
 
     assert song.timeline.window_end == 8 * 24000 + 2 * 48000
+
+
+# Gain lanes: the one envelope evaluator
+
+BEAT = 24000  # Samples in a beat at 120 bpm.
+
+
+def faded(*points: Point, window: Window | None = None, **song: object) -> Song:
+    track = Track("lead", "serum", (Note(0, 60, 1, 100),), gain=Lane(points))
+    return Song(120, (track,), window=window or Window(0, 4), **song)  # ty: ignore[invalid-argument-type]
+
+
+def envelope_of(*points: Point, window: Window | None = None, **song: object) -> np.ndarray:
+    built = faded(*points, window=window, **song)
+    lane = built.tracks[0].gain
+    assert isinstance(lane, Lane)
+    return envelope(lane, built.timeline)
+
+
+def amplitude(db: np.ndarray | float) -> np.ndarray | float:
+    return 10.0 ** (db / 20.0)
+
+
+def test_a_step_gain_holds_its_value_until_the_next_point() -> None:
+    env = envelope_of(Point(0, 0.0), Point(1, -6.0), Point(3, -20.0))
+
+    n = np.arange(env.size)
+    expected = np.where(n < BEAT, 1.0, np.where(n < 3 * BEAT, amplitude(-6.0), amplitude(-20.0)))
+    assert env.dtype == np.float64
+    assert env.size == 4 * BEAT
+    assert np.array_equal(env, expected)
+
+
+def test_a_linear_gain_ramps_in_decibels_and_lands_exactly_on_its_end_value() -> None:
+    env = envelope_of(Point(0, 0.0, "linear"), Point(2, -12.0))
+
+    n = np.arange(env.size)
+    expected = np.where(n < 2 * BEAT, amplitude(-12.0 * n / (2 * BEAT)), amplitude(-12.0))
+    assert np.allclose(env, expected, rtol=0, atol=1e-12)
+    assert env[2 * BEAT] == amplitude(-12.0)
+    assert env[2 * BEAT - 1] > env[2 * BEAT]
+
+
+def test_a_single_point_gain_is_constant() -> None:
+    env = envelope_of(Point(1, -6.0))
+
+    assert np.array_equal(env, np.full(4 * BEAT, amplitude(-6.0)))
+
+
+def test_a_gain_lane_shaped_by_a_point_before_the_render_start() -> None:
+    env = envelope_of(Point(-2, -12.0, "linear"), Point(2, 0.0), preroll=Beats(1))
+
+    # The render starts at beat -1, a quarter of the way up the ramp, which runs to beat 2.
+    n = np.arange(env.size)
+    expected = amplitude(np.minimum(-12.0 + 12.0 * (n + BEAT) / (4 * BEAT), 0.0))
+    assert np.allclose(env, expected, rtol=0, atol=1e-12)
+    assert env[0] == pytest.approx(amplitude(-9.0))
+
+
+def test_a_gain_lane_shaped_by_a_point_past_the_render_end() -> None:
+    env = envelope_of(Point(0, 0.0, "linear"), Point(8, -12.0), window=Window(0, 2))
+
+    n = np.arange(env.size)
+    assert env.size == 2 * BEAT
+    assert np.allclose(env, amplitude(-12.0 * n / (8 * BEAT)), rtol=0, atol=1e-12)
+
+
+def test_a_ramp_from_off_to_zero_decibels_is_a_straight_amplitude_line() -> None:
+    env = envelope_of(Point(0, "off", "linear"), Point(2, 0.0))
+
+    n = np.arange(env.size)
+    expected = np.where(n < 2 * BEAT, n / (2 * BEAT), 1.0)
+    assert np.allclose(env, expected, rtol=0, atol=1e-12)
+    assert env[0] == 0.0
+
+
+def test_a_ramp_to_off_falls_in_amplitude() -> None:
+    env = envelope_of(Point(0, 0.0, "linear"), Point(2, "off"))
+
+    n = np.arange(env.size)
+    expected = np.where(n < 2 * BEAT, 1.0 - n / (2 * BEAT), 0.0)
+    assert np.allclose(env, expected, rtol=0, atol=1e-12)
+
+
+def test_a_step_to_off_is_silence() -> None:
+    env = envelope_of(Point(0, 0.0), Point(1, "off"))
+
+    assert np.all(env[:BEAT] == 1.0)
+    assert np.all(env[BEAT:] == 0.0)
+
+
+def test_gain_points_must_run_forward() -> None:
+    with pytest.raises(SongError, match=r"gain\[1\]\.at: must be after"):
+        faded(Point(2, 0.0), Point(1, -3.0))
+
+
+def test_a_gain_lane_may_not_end_on_a_linear_point() -> None:
+    with pytest.raises(SongError, match=r"gain\[1\]\.shape: linear needs a later point"):
+        faded(Point(0, 0.0), Point(1, -3.0, "linear"))
+
+
+@pytest.mark.parametrize("value", [-61.0, 12.5, "mute", True])
+def test_a_gain_point_is_a_decibel_value_or_off(value: object) -> None:
+    with pytest.raises(SongError, match=r"gain\[0\]|Point\.value"):
+        faded(Point(0, value))  # ty: ignore[invalid-argument-type]
+
+
+def test_off_is_a_gain_value_and_a_controller_lane_refuses_it() -> None:
+    song = faded(Point(0, 0.0), Point(1, "off"))
+    assert song.tracks[0].gain == Lane([Point(0, 0.0), Point(1, "off")])
+    with pytest.raises(SongError, match=r"cc:1"):
+        Song(
+            120,
+            (
+                Track(
+                    "lead",
+                    "serum",
+                    (Note(0, 60, 4, 100),),
+                    automation={"cc:1": [Point(0, "off")]},
+                ),
+            ),
+        )
+
+
+def test_gain_points_do_not_move_the_render_span() -> None:
+    with_lane = Song(
+        120,
+        (
+            Track(
+                "lead", "serum", (Note(0, 60, 1, 100),), gain=Lane([Point(0, 0.0), Point(40, -3.0)])
+            ),
+        ),
+    )
+    without = Song(120, (Track("lead", "serum", (Note(0, 60, 1, 100),)),))
+
+    assert with_lane.timeline.frames == without.timeline.frames

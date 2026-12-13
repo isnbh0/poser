@@ -815,18 +815,21 @@ def timing_problems(
     layers: Sequence[tuple[str, Sequence[Span]]],
     where: str,
     series: Sequence[Sequence[Step]] = (),
+    gain_series: Sequence[Sequence[Step]] = (),
 ) -> list[str]:
     """Check a song's or graph's timing laws: `timeline_problems` first, and `placement_problems`
     once a timeline can be built. `layers` pairs each region layer's location with its spans, and
-    `series` holds the automation lanes' points."""
+    `series` holds the automation lanes' points. `gain_series` holds gain lanes' points, which
+    are ordered and need their markers declared but do not set the render span."""
     positions = [
         (f"{span.where}.{name}", position)
         for _, spans in layers
         for span in spans
         for name, position in (("start", span.start), ("end", span.end))
     ]
+    positions += [(f"{step.where}.at", step.at) for steps in gain_series for step in steps]
     problems = timeline_problems(bpm, markers, window, preroll, extents, where, positions)
     if problems:
         return problems
     timeline = Timeline(bpm, markers, window, preroll, tuple(extents))
-    return placement_problems(timeline, extents, layers, series)
+    return placement_problems(timeline, extents, layers, [*series, *gain_series])

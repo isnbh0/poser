@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
@@ -481,7 +482,7 @@ def test_two_engine_mix_sums_the_leaves(tmp_path: Path) -> None:
     assert isinstance(report, CompleteReport), report
     mix = composition.audio_files().read(record / report.mix.path, frames)
     assert isinstance(mix, Audio)
-    gains = {str(track.name): track.gain for track in song.tracks}
+    gains = {str(track.name): float(cast("float", track.gain)) for track in song.tracks}
     by_track = {str(result.node): result for result in results}
     stems = {}
     for name, gain in gains.items():

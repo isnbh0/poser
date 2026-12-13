@@ -1,35 +1,53 @@
-"""Automation lanes: values that change over time on a node's controllers.
+"""Automation lanes: values that change over time on a node's controllers, and on gains.
 
-A `Point` is a value at a position, and a `Lane` is a track's points for one `Target`. A `step`
-point holds its value until the next point, and a `linear` point ramps to the next point. Before
-its first point a lane holds that point's value. `Automation` maps each target to its lane, so a
-repeated target cannot be written. A lane may have points anywhere on the timeline, including
-before the render start or after the window's end: the lane's value at the render start is what
-plays first, and changes past the end are dropped. The timeline's laws (strictly increasing
-points, no trailing `linear` point) are checked with the other timing laws, because ordering
-points that sit at markers needs the timeline.
+A `Point` is a value at a position, and a `Lane` is a list of points. A `step` point holds its
+value until the next point, and a `linear` point ramps to the next point. Before its first point a
+lane holds that point's value. `Automation` maps each target to its lane, so a repeated target
+cannot be written. A lane may have points anywhere on the timeline, including before the render
+start or after the window's end: the lane's value at the render start is what plays first, and
+changes past the end are dropped. The timeline's laws (strictly increasing points, no trailing
+`linear` point) are checked with the other timing laws, because ordering points that sit at markers
+needs the timeline.
 
-The only target is `cc:<n>`, a MIDI controller from 0 to 119, whose values are integers from 0 to
-127. Pan, effect parameters, and named instrument parameters are the next targets. Each needs its
-port (Mixer, Effect, Instrument) to accept a lane.
+The automation targets are `cc:<n>`, a MIDI controller from 0 to 119, whose values are integers
+from 0 to 127. Pan, effect parameters, and named instrument parameters are the next targets. Each
+needs its port (Mixer, Effect, Instrument) to accept a lane.
+
+A gain is a number of decibels or a gain lane, whose point values are decibels or `"off"`, silence.
+It is written in a `gain` field, never in `automation`. `breakpoints` resolves a lane's points to
+integer samples for controllers and gains alike, and `envelope` turns a gain lane into the linear
+amplitude of every frame of the render span. Nothing else evaluates a gain lane.
 """
 
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, NotRequired, Protocol, TypedDict, cast, override
+from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, override
 
 from poser.core.errors import SongError
-from poser.core.rules import Note, is_int, is_number
+from poser.core.jsonvalue import JsonValue
+from poser.core.rules import (
+    GAIN_MAX_DB,
+    GAIN_MIN_DB,
+    Note,
+    gain_db_problems,
+    is_int,
+    is_number,
+    plain_number,
+)
 from poser.core.timeline import (
     Extent,
     Position,
     PositionLike,
     Step,
+    Timeline,
     parse_position,
     position_problem,
     position_to_data,
 )
+
+if TYPE_CHECKING:
+    import numpy as np
 
 # MIDI controllers 120 to 127 are channel mode messages, such as All Notes Off, not controls.
 CONTROL_MAX = 119
@@ -37,6 +55,9 @@ CONTROL_VALUE_MAX = 127
 # `step` holds a value until the next point; `linear` ramps to that point.
 type Shape = Literal["step", "linear"]
 SHAPES: tuple[Shape, ...] = ("step", "linear")
+# A gain point's value is a number of decibels, or silence.
+type PointValue = float | Literal["off"]
+OFF: Literal["off"] = "off"
 
 _TARGET = re.compile(r"cc:(0|[1-9][0-9]*)")
 
@@ -66,6 +87,8 @@ def target_problem(value: object, where: str) -> str | None:
     """Return why `value` is not a target, or None when it is one."""
     if isinstance(value, Target):
         return None
+    if value == "gain":
+        return f"{where}: gain is not an automation target; give a number or points in `gain`"
     found = _TARGET.fullmatch(value) if isinstance(value, str) else None
     if found is None or int(found.group(1)) > CONTROL_MAX:
         return f"{where}: must be a target, cc:<n> with n from 0 to {CONTROL_MAX}, got {value!r}"
@@ -86,20 +109,21 @@ class PointData(TypedDict):
     """A point's plain-data form; `shape` is present only when it is not `step`."""
 
     at: float | str
-    value: float
+    value: PointValue
     shape: NotRequired[Shape]
 
 
 @dataclass(frozen=True, init=False)
 class Point:
     """A value at a position. The constructor reads `at` as a position: a number of beats, text
-    such as `"250ms"`, or a `Beats`, `Seconds`, or `FromMarker`."""
+    such as `"250ms"`, or a `Beats`, `Seconds`, or `FromMarker`. A controller lane's values are
+    integers; a gain lane's are decibels or `"off"`."""
 
     at: Position
-    value: float
+    value: PointValue
     shape: Shape = "step"
 
-    def __init__(self, at: PositionLike, value: float, shape: Shape = "step") -> None:
+    def __init__(self, at: PositionLike, value: PointValue, shape: Shape = "step") -> None:
         if problems := point_problems({"at": at, "value": value, "shape": shape}, "Point"):
             raise SongError(problems)
         object.__setattr__(self, "at", parse_position(at, "Point.at"))
@@ -113,8 +137,8 @@ def point_problems(values: Mapping[str, object], where: str) -> list[str]:
     problems: list[str] = []
     if "at" in values and (problem := position_problem(values["at"], f"{where}.at")):
         problems.append(problem)
-    if "value" in values and not is_number(values["value"]):
-        problems.append(f"{where}.value: must be a number, got {values['value']!r}")
+    if "value" in values and not (is_number(values["value"]) or values["value"] == OFF):
+        problems.append(f"{where}.value: must be a number or {OFF!r}, got {values['value']!r}")
     if "shape" in values and not is_shape(values["shape"]):
         problems.append(f"{where}.shape: must be step or linear, got {values['shape']!r}")
     return problems
@@ -139,6 +163,7 @@ class Lane:
         object.__setattr__(self, "points", items)
 
 
+type Gain = float | Lane
 type AutomationLike = Mapping[str, Sequence[Point] | Lane] | Mapping[Target, Sequence[Point] | Lane]
 
 
@@ -234,6 +259,21 @@ def automation_to_data(automation: Automation) -> dict[str, list[PointData]]:
     }
 
 
+def lane_to_data(lane: Lane) -> list[PointData]:
+    """Return a lane's points as plain data."""
+    return [_point_to_data(point) for point in lane.points]
+
+
+def gain_value(gain: Gain) -> Gain:
+    """Return a lane as it is and a number as a float."""
+    return gain if isinstance(gain, Lane) else float(gain)
+
+
+def gain_to_data(gain: Gain) -> float | list[PointData]:
+    """Return a gain as plain data: a number written in the one spelling, or its points."""
+    return lane_to_data(gain) if isinstance(gain, Lane) else plain_number(gain)
+
+
 def _point_to_data(point: Point) -> PointData:
     data: PointData = {"at": position_to_data(point.at), "value": point.value, "shape": point.shape}
     if point.shape == "step":
@@ -279,3 +319,115 @@ def timed_steps(members: Sequence[tuple[str, Timed]]) -> list[list[Step]]:
         for prefix, member in members
         for target, lane in member.automation.pairs
     ]
+
+
+# A level: decibels, or a lane of decibels and `"off"` over time.
+
+
+def gain_problems(gain: object, where: str) -> list[str]:
+    """Check a gain: a number of decibels within the gain range, or a lane whose values are such
+    numbers or `"off"`."""
+    if isinstance(gain, Lane):
+        return [
+            f"{where}[{index}].value: must be a number of decibels from {GAIN_MIN_DB} to "
+            f"{GAIN_MAX_DB}, or {OFF!r}, got {point.value!r}"
+            for index, point in enumerate(gain.points)
+            if point.value != OFF and gain_db_problems(point.value, "")
+        ]
+    return gain_db_problems(gain, where)
+
+
+def gain_steps(where: str, gain: object) -> list[Step]:
+    """Return a gain lane's points as the steps the timeline's ordering law checks, each located
+    at its point, or none for a number."""
+    if not isinstance(gain, Lane):
+        return []
+    return [
+        Step(f"{where}[{index}]", point.at, point.shape == "linear")
+        for index, point in enumerate(gain.points)
+    ]
+
+
+def breakpoints(lane: Lane, timeline: Timeline) -> tuple[int, ...]:
+    """Return the samples of a lane's points, relative to the render start. A sample may lie
+    before the render start or at or after its end. Controller and gain lanes resolve their
+    points through this one function."""
+    return tuple(timeline.sample(point.at) for point in lane.points)
+
+
+@dataclass(frozen=True)
+class ResolvedLane:
+    """A gain lane on the timeline's sample grid: the breakpoints' samples (not decreasing),
+    values, and shapes."""
+
+    samples: tuple[int, ...]
+    values: tuple[PointValue, ...]
+    shapes: tuple[Shape, ...]
+
+    def to_data(self) -> JsonValue:
+        return [
+            # Adding 0.0 turns -0.0 into 0.0, so equal lanes digest equally.
+            [sample, value if value == OFF else float(value) + 0.0, shape]
+            for sample, value, shape in zip(self.samples, self.values, self.shapes, strict=True)
+        ]
+
+    def shifted(self, samples: int) -> "ResolvedLane":
+        """Return the lane with every breakpoint `samples` earlier."""
+        return ResolvedLane(tuple(s - samples for s in self.samples), self.values, self.shapes)
+
+
+def resolve(lane: Lane, timeline: Timeline) -> ResolvedLane:
+    """Return the lane's breakpoints on the timeline."""
+    return ResolvedLane(
+        breakpoints(lane, timeline),
+        tuple(point.value for point in lane.points),
+        tuple(point.shape for point in lane.points),
+    )
+
+
+def _amplitude(db: PointValue) -> float:
+    return 0.0 if db == OFF else 10.0 ** (float(db) / 20.0)
+
+
+def resolved_envelope(resolved: ResolvedLane, frames: int) -> "np.ndarray":
+    """Return the linear amplitude of each of `frames` frames, as float64.
+
+    The lane holds its first value before its first breakpoint and its last value after its last.
+    A `step` holds its value until the next breakpoint. A `linear` ramp interpolates decibels
+    between two decibel values and amplitude when either end is `"off"`, which is amplitude 0; the
+    frame at a segment's end takes the next segment's value, so a ramp reaches its end value
+    exactly there.
+    """
+    import numpy as np
+
+    samples, values, shapes = resolved.samples, resolved.values, resolved.shapes
+    out = np.empty(frames, dtype=np.float64)
+
+    def clip(sample: int) -> int:
+        return min(max(sample, 0), frames)
+
+    out[: clip(samples[0])] = _amplitude(values[0])
+    out[clip(samples[-1]) :] = _amplitude(values[-1])
+    for index in range(len(samples) - 1):
+        start, end = samples[index], samples[index + 1]
+        low, high = clip(start), clip(end)
+        if high <= low:
+            continue
+        first, second = values[index], values[index + 1]
+        if shapes[index] == "step":
+            out[low:high] = _amplitude(first)
+            continue
+        frame = np.arange(low, high, dtype=np.float64)
+        if OFF in (first, second):
+            one, two = _amplitude(first), _amplitude(second)
+            out[low:high] = one + (two - one) * (frame - start) / (end - start)
+        else:
+            one, two = float(first), float(second)
+            db = one + (two - one) * (frame - start) / (end - start)
+            out[low:high] = 10.0 ** (db / 20.0)
+    return out
+
+
+def envelope(lane: Lane, timeline: Timeline) -> "np.ndarray":
+    """Return a gain lane's linear amplitude for every frame of the timeline's render span."""
+    return resolved_envelope(resolve(lane, timeline), timeline.frames)

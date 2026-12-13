@@ -10,7 +10,6 @@ from fakes import TempScratch
 from poser.core.audio import Audio
 from poser.core.capturing import SaveRequest
 from poser.core.checks import CheckAnalysis, MeasuredStatus
-from poser.core.graph import Wire
 from poser.core.jsonvalue import Json
 from poser.core.names import Identifier, NodeName, TrackName
 from poser.core.ports import (
@@ -20,6 +19,7 @@ from poser.core.ports import (
     EffectMember,
     EffectRenderRequest,
     GroupRenderRequest,
+    MemberWire,
     MixInput,
     RenderFailure,
     ResolvedEffect,
@@ -212,7 +212,7 @@ def test_a_group_request_holds_only_cycle_members(tmp_path: Path) -> None:
         DelayMember(NodeName("late"), 512, AUDIO),
     )
     outputs = tuple((member.name, tmp_path / f"{member.name}.npy") for member in members)
-    wires = (Wire("loop", "late", "audio"), Wire("late", "loop", "audio"))
+    wires = (MemberWire("loop", "late", "audio", 0.0), MemberWire("late", "loop", "audio", 0.0))
     request = GroupRenderRequest(AUDIO.frames, members, wires, outputs)
     assert request.members == members
     with pytest.raises(ValueError, match="EffectMember or DelayMember"):

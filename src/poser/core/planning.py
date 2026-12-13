@@ -14,6 +14,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 
+from poser.core.automation import Gain, Lane, resolve
 from poser.core.cache import (
     ClipEntry,
     ClipInput,
@@ -35,6 +36,7 @@ from poser.core.graph import (
     Graph,
     GraphNode,
     InstrumentNode,
+    MemberWire,
     Wire,
 )
 from poser.core.names import Identifier, NodeName
@@ -478,12 +480,14 @@ def _holds_cycle(graph: Graph, group: tuple[GraphNode, ...]) -> bool:
             return True
 
 
-def _ref(places: Mapping[str, tuple[Unit, int]], wire: Wire) -> StemRef:
-    """Return the stem a wire carries, from an upstream unit already planned."""
+def _ref(places: Mapping[str, tuple[Unit, int]], wire: Wire, timeline: Timeline) -> StemRef:
+    """Return the stem a wire carries, from an upstream unit already planned. A gain lane
+    resolves to sample breakpoints on the timeline, so a marker's move changes the key."""
     unit, index = places[wire.from_name]
     if isinstance(unit, Unplanned):
         raise AssertionError(f"wire from unplanned {wire.from_name!r} reached a planned unit")
-    return StemRef(unit.key, index, wire.gain)
+    gain = resolve(wire.gain, timeline) if isinstance(wire.gain, Lane) else wire.gain
+    return StemRef(unit.key, index, gain)
 
 
 def _plan_node(
@@ -503,7 +507,8 @@ def _plan_node(
         return Unplanned((name,), resolution.status, resolution.detail, name)
     if isinstance(resolution, UnusableClip):
         return Unplanned((name,), SkipStatus.UNUSABLE_CLIP, resolution.detail, name)
-    audio = tuple(_ref(places, wire) for wire in wires if wire.kind == "audio")
+    timeline = graph.timeline
+    audio = tuple(_ref(places, wire, timeline) for wire in wires if wire.kind == "audio")
     match node, resolution:
         case InstrumentNode(), ResolvedInstrument():
             performance = perform_for(graph, node, resolution.adapter.pitches)
@@ -517,13 +522,20 @@ def _plan_node(
             return ClipUnit(name, ClipInput(entries, frames), resolution)
         case EffectNode(), ResolvedEffectNode():
             # The graph keeps a node to at most one control wire.
-            control = next((_ref(places, w) for w in wires if w.kind == "control"), None)
+            control = next((_ref(places, w, timeline) for w in wires if w.kind == "control"), None)
             render_input = EffectInput(resolution.sound_key, frames, audio, control)
             return EffectUnit(name, render_input, resolution)
         case DelayNode(), ResolvedDelay():
             return DelayUnit(name, DelayInput(resolution.delay_samples, frames, audio))
         case _:
             raise AssertionError(f"node {node.name!r} resolved to another kind's resolution")
+
+
+def _scalar_gain(gain: Gain) -> float:
+    """Return a number gain; the graph rejects a lane on a wire inside a cycle."""
+    if isinstance(gain, Lane):
+        raise AssertionError("a gain lane reached a wire inside a cycle group")
+    return gain
 
 
 def _plan_group(
@@ -558,7 +570,14 @@ def _plan_group(
     render_input = GroupInput(
         frames,
         tuple(members),
-        tuple(w for w in graph.wires if w.from_name in inside and w.to_name in inside),
-        tuple(GroupFeed(NodeName(w.to_name), _ref(places, w), w.kind) for w in external),
+        tuple(
+            MemberWire(w.from_name, w.to_name, w.kind, _scalar_gain(w.gain))
+            for w in graph.wires
+            if w.from_name in inside and w.to_name in inside
+        ),
+        tuple(
+            GroupFeed(NodeName(w.to_name), _ref(places, w, graph.timeline), w.kind)
+            for w in external
+        ),
     )
     return GroupUnit(names, render_input, resolved)

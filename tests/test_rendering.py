@@ -29,6 +29,7 @@ from lanes import Change, lanes
 from poser.core import cache, planning, rendering
 from poser.core.analysis import AnalysisTools, _analyze, analyze_song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
+from poser.core.automation import Lane, Point
 from poser.core.cache import sound_key
 from poser.core.graph import (
     BUFFER_SIZE,
@@ -2077,3 +2078,78 @@ def test_a_run_without_a_factory_or_a_pool_renders_fresh(tmp_path: Path) -> None
 
     assert same(statuses(results), [StemStatus.RENDERED, StemStatus.RENDERED])
     assert all(request.workers is None for request in setup.instrument.renders)
+
+
+# Gain lanes on wires and faders
+
+DROP = Lane((Point(0, 0.0), Point(1, -6.0)))  # Beat 1 is sample 24000 at 120 bpm.
+STEP_ENVELOPE = np.where(np.arange(FRAMES) < 24000, 1.0, 10 ** (-6 / 20))
+
+
+def test_a_wire_lane_scales_the_effects_input_and_keys_only_downstream(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, effects=(FakeEffect("sum", identity="sum", amount=1.0),))
+    nodes = (
+        InstrumentNode("kick", sound="fake:pad", notes=NOTE),
+        InstrumentNode("snare", sound="fake:pad", notes=NOTE),
+        EffectNode("drums", effect="sum"),
+    )
+
+    def graph(send: Lane | float) -> Graph:
+        wires = (Wire("kick", "drums", "audio", gain=send), Wire("snare", "drums", "audio"))
+        return graph_of(nodes, wires)
+
+    setup.render(graph(DROP))
+
+    bus = setup.audio_files.read(setup.stem(NodeName("drums")), FRAMES)
+    assert np.allclose(bus.samples, 0.2 * (STEP_ENVELOPE + 1.0), atol=1e-6)
+
+    again = by_name(setup.render(graph(Lane((Point(0, 0.0), Point(1, -12.0))))))
+    assert [ok(again[NodeName(name)]).cached for name in ("kick", "snare", "drums")] == [
+        True,
+        True,
+        False,
+    ]
+    assert all(
+        ok(result).cached for result in setup.render(graph(Lane((Point(0, 0.0), Point(1, -12.0)))))
+    )
+    assert not all(ok(result).cached for result in setup.render(graph(0.0)))
+
+
+def test_a_fader_lane_scales_the_mix_and_renders_nothing(tmp_path: Path) -> None:
+    setup = Setup(tmp_path)
+
+    def song(gain: Lane | float) -> Song:
+        return Song(120, (Track("lead", "fake", NOTE, gain=gain), Track("bass", "fake:pad", NOTE)))
+
+    setup.render(song(0.0))
+    renders = len(setup.instrument.renders)
+
+    results = setup.render(song(DROP))
+
+    assert all(ok(result).cached for result in results)
+    assert len(setup.instrument.renders) == renders
+    report = setup.analyze(song(DROP))
+    assert isinstance(report, CompleteReport)
+    mix = setup.audio_files.read(setup.mix(), FRAMES)
+    assert np.allclose(mix.samples, 0.5 * STEP_ENVELOPE + 0.2, atol=1e-6)
+    assert len(setup.instrument.renders) == renders
+
+
+def test_a_wire_lane_into_a_cycle_group_scales_its_feed_and_keys_the_group(tmp_path: Path) -> None:
+    setup, _, _ = loop_setup(tmp_path)
+
+    def graph(send: Lane | float) -> Graph:
+        plain = loop_graph()
+        wires = (Wire("track", "loop", "audio", gain=send), *plain.wires[1:])
+        return Graph(120, plain.nodes, wires, "feedback")
+
+    setup.render(graph(0.0))
+    results = by_name(setup.render(graph(Lane((Point(0, -6.0),)))))
+
+    assert [
+        ok(results[NodeName(name)]).cached
+        for name in ("track", "bass", "loop", "late", LOOP_DRIVE, "out")
+    ] == [True, True, False, False, False, False]
+    expected = reference_loop(FRAMES, 0.5 * 10 ** (-6 / 20), 2.0, BUFFER_SIZE, return_gain=-12)
+    stem = stem_of(setup, LOOP_SUM, FRAMES).samples[0]
+    assert np.allclose(stem, expected["sum"], atol=1e-6)

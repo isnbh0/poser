@@ -7,15 +7,22 @@ from typing import NotRequired, TypedDict, cast
 
 from poser.core.automation import (
     NO_AUTOMATION,
+    OFF,
     Automation,
     AutomationLike,
+    Gain,
     Lane,
     Point,
     PointData,
+    PointValue,
     Shape,
     Target,
     automation_problems,
     automation_to_data,
+    gain_problems,
+    gain_steps,
+    gain_to_data,
+    gain_value,
     is_shape,
     lane_value_problems,
     parse_target,
@@ -92,6 +99,7 @@ from poser.core.timeline import (
     Markers,
     Position,
     PositionLike,
+    Step,
     Timeline,
     Window,
     duration_to_data,
@@ -136,7 +144,8 @@ class Track:
     name: str
     sound: str
     notes: tuple[Note, ...]
-    gain: float
+    # Decibels, or a lane of decibels and "off" over time.
+    gain: Gain
     # The track's automation lanes; the constructor reads a mapping such as
     # `{"cc:74": [Point(0, 20), Point(4, 100)]}` into one.
     automation: Automation
@@ -150,7 +159,7 @@ class Track:
         name: str,
         sound: str,
         notes: Sequence[Note],
-        gain: float = 0.0,
+        gain: Gain = 0.0,
         automation: AutomationLike = NO_AUTOMATION,
         effects: Sequence[str] = (),
         pitched: bool = True,  # noqa: FBT001, FBT002
@@ -164,6 +173,7 @@ class Track:
             "pitched": pitched,
         }
         problems = track_problems(values, "Track")
+        problems += gain_problems(gain, "Track.gain")
         problems += automation_problems(automation, "Track.automation")
         if problems:
             raise SongError(problems)
@@ -171,7 +181,7 @@ class Track:
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "sound", sound)
         object.__setattr__(self, "notes", tuple(notes))
-        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "gain", gain_value(gain))
         object.__setattr__(self, "automation", Automation(automation))
         object.__setattr__(self, "effects", tuple(effects))
         object.__setattr__(self, "pitched", pitched)
@@ -193,24 +203,25 @@ class AudioTrack:
 
     name: str
     clips: tuple[Clip, ...]
-    gain: float
+    gain: Gain
     effects: tuple[str, ...]
 
     def __init__(
         self,
         name: str,
         clips: Sequence[Clip],
-        gain: float = 0.0,
+        gain: Gain = 0.0,
         effects: Sequence[str] = (),
     ) -> None:
-        problems = track_field_problems({"name": name, "gain": gain}, "AudioTrack")
+        problems = track_field_problems({"name": name}, "AudioTrack")
+        problems += gain_problems(gain, "AudioTrack.gain")
         problems += clips_problems(clips, "AudioTrack")
         problems += effects_problems(effects, "AudioTrack")
         if problems:
             raise SongError(problems)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "clips", tuple(clips))
-        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "gain", gain_value(gain))
         object.__setattr__(self, "effects", tuple(effects))
 
     @property
@@ -268,7 +279,7 @@ class Song:
         nodes: list[GraphNode] = []
         wires: list[Wire] = []
         for track in self.tracks:
-            gain = 0.0 if track.effects else track.gain
+            gain: Gain = 0.0 if track.effects else track.gain
             if isinstance(track, AudioTrack):
                 nodes.append(AudioNode(name=track.name, clips=track.clips, gain=gain))
             else:
@@ -329,6 +340,15 @@ def _members(tracks: Sequence[Track | AudioTrack], where: str) -> list[tuple[str
     ]
 
 
+def _gain_series(tracks: Sequence[Track | AudioTrack], where: str) -> list[list[Step]]:
+    """Return the points of every track's gain lane, for the timeline's laws."""
+    series = [
+        gain_steps(field_path(where, f"tracks[{index}].gain"), track.gain)
+        for index, track in enumerate(tracks)
+    ]
+    return [steps for steps in series if steps]
+
+
 def _clip_members(
     tracks: Sequence[Track | AudioTrack], where: str
 ) -> list[tuple[str, tuple[Clip, ...]]]:
@@ -375,7 +395,7 @@ class TrackData(TypedDict):
     name: str
     sound: str
     effects: NotRequired[list[str]]
-    gain: NotRequired[float]
+    gain: NotRequired[float | list[PointData]]
     notes: list[NoteData]
     automation: NotRequired[dict[str, list[PointData]]]
     pitched: NotRequired[bool]
@@ -385,7 +405,7 @@ class AudioTrackData(TypedDict):
     name: str
     clips: list[ClipData]
     effects: NotRequired[list[str]]
-    gain: NotRequired[float]
+    gain: NotRequired[float | list[PointData]]
 
 
 class WindowData(TypedDict):
@@ -437,6 +457,7 @@ def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
                 region_layers(regions, where),
                 where,
                 timed_steps(_members(all_tracks, where)),
+                _gain_series(all_tracks, where),
             )
             if not problems:
                 problems += _clip_problems(
@@ -506,12 +527,28 @@ def _parse_point(value: object, where: str, problems: list[str]) -> Point | None
     problems += field_problems
     at, point_value, shape = data.get("at"), data.get("value"), data.get("shape", "step")
     # These fail only when a problem was reported. A missing key reads as None.
-    if field_problems or at is None or not is_number(point_value) or not is_shape(shape):
+    if (
+        field_problems
+        or at is None
+        or not (is_number(point_value) or point_value == OFF)
+        or not is_shape(shape)
+    ):
         return None
-    return Point(at=cast("PositionLike", at), value=point_value, shape=cast("Shape", shape))
+    return Point(
+        at=cast("PositionLike", at),
+        value=cast("PointValue", point_value),
+        shape=cast("Shape", shape),
+    )
 
 
-def _parse_lane(value: object, where: str, problems: list[str]) -> Lane | None:
+def _parse_lane(
+    value: object,
+    where: str,
+    problems: list[str],
+    *,
+    gain: bool = False,
+) -> Lane | None:
+    """Parse a list of points, whose values suit a controller, or a gain when `gain` is set."""
     if not isinstance(value, list) or not value:
         problems.append(f"{where}: must list at least one point, got {value!r}")
         return None
@@ -520,9 +557,22 @@ def _parse_lane(value: object, where: str, problems: list[str]) -> Lane | None:
     if any(point is None for point in points):
         return None
     lane = Lane([point for point in points if point is not None])
-    value_problems = lane_value_problems(lane, where)
+    value_problems = gain_problems(lane, where) if gain else lane_value_problems(lane, where)
     problems += value_problems
     return None if value_problems else lane
+
+
+def _parse_gain(data: Mapping[object, object], where: str, problems: list[str]) -> Gain | None:
+    """Parse a track's `gain`, a number of decibels or a list of points, reporting problems at
+    `<where>.gain`. A missing gain is 0."""
+    if "gain" not in data:
+        return 0.0
+    raw = data["gain"]
+    if isinstance(raw, list):
+        return _parse_lane(raw, f"{where}.gain", problems, gain=True)
+    found = gain_problems(raw, f"{where}.gain")
+    problems += found
+    return None if found else cast("float", raw)
 
 
 def _parse_automation(value: object, where: str, problems: list[str]) -> Automation:
@@ -596,10 +646,11 @@ def _parse_audio_track(
                 _parse_clip(clip, f"{where}.clips[{index}]", problems)
                 for index, clip in enumerate(cast("list[object]", raw_clips))
             ]
-    name, gain = data.get("name"), data.get("gain", 0.0)
+    gain = _parse_gain(data, where, problems)
+    name = data.get("name")
     raw_effects = data.get("effects", [])
     effects = tuple(raw_effects) if isinstance(raw_effects, list) else ()
-    if len(problems) > before or not is_number(gain) or not isinstance(name, str):
+    if len(problems) > before or gain is None or not isinstance(name, str):
         return None
     return AudioTrack(
         name=name,
@@ -657,11 +708,11 @@ def _parse_track(value: object, where: str, problems: list[str]) -> Track | Audi
         problems += unpitched_problems(valid, where)
 
     name, sound = data.get("name"), data.get("sound")
-    gain = data.get("gain", 0.0)
+    gain = _parse_gain(data, where, problems)
     raw_effects = data.get("effects", [])
     effects = tuple(raw_effects) if isinstance(raw_effects, list) else ()
     # Each of these fails only when a problem was reported. A missing key reads as None.
-    if len(problems) > before or not is_number(gain) or "notes" not in data:
+    if len(problems) > before or gain is None or "notes" not in data:
         return None
     if not (isinstance(name, str) and isinstance(sound, str) and isinstance(pitched, bool)):
         return None
@@ -885,6 +936,7 @@ def parse_song(value: object) -> Song:
         region_layers(regions, ""),
         "",
         timed_steps(_members(tracks, "")),
+        _gain_series(tracks, ""),
     ):
         raise SongError(problems)
     if problems := _clip_problems(bpm, markers, window, preroll, tracks, ""):
@@ -908,7 +960,7 @@ def _audio_track_to_data(track: AudioTrack) -> AudioTrackData:
     if track.effects:
         data["effects"] = list(track.effects)
     if track.gain != 0:
-        data["gain"] = track.gain
+        data["gain"] = gain_to_data(track.gain)
     return data
 
 
@@ -919,7 +971,7 @@ def _track_to_data(track: Track | AudioTrack) -> TrackData | AudioTrackData:
         "name": track.name,
         "sound": track.sound,
         "effects": list(track.effects),
-        "gain": track.gain,
+        "gain": gain_to_data(track.gain),
         "notes": [note_to_data(note) for note in track.notes],
         "automation": automation_to_data(track.automation),
         "pitched": track.pitched,

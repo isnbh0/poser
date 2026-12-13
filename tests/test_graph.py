@@ -13,7 +13,7 @@ from helpers import SURGE_DIR, tracks_of
 from lanes import Change, lanes
 
 import poser
-from poser.core.automation import Point
+from poser.core.automation import Lane, Point
 from poser.core.graph import (
     ACCEPTS_WIRES,
     BUFFER_SIZE,
@@ -29,7 +29,7 @@ from poser.core.graph import (
 from poser.core.meter import NO_METER, Meter, MeterSpan
 from poser.core.regions import Region, Regions
 from poser.core.song import Note, Song, Track, parse_song
-from poser.core.timeline import Beats
+from poser.core.timeline import Beats, Markers
 
 
 def construct[T](cls: type[T], **values: object) -> T:
@@ -278,6 +278,55 @@ def test_control_wire_takes_no_gain() -> None:
         Wire("a", "b", "control", gain=-3)
     assert raised.value.problems == ["Wire.gain: a control wire takes no gain, got -3"]
     assert Wire("a", "b", "audio", gain=-3).gain == -3.0
+
+
+DUCK = Lane((Point("catch", 0.0, "linear"), Point("catch + 1", -12.0)))
+CATCH = Markers({"catch": 1})
+
+
+def test_a_gain_lane_on_a_control_wire_is_refused_naming_the_wire() -> None:
+    nodes = (make_node(name="lead"), make_node(name="kick"), *effect_nodes("bus"))
+    wires = (Wire("lead", "bus", "audio"), Wire("kick", "bus", "control", gain=DUCK))
+    with pytest.raises(GraphError) as raised:
+        Graph(120, nodes, wires, markers=CATCH)
+    assert any(
+        problem.startswith("Graph.wires[1]: the control wire 'kick' to 'bus' takes no gain lane;")
+        for problem in raised.value.problems
+    )
+
+
+def test_a_gain_lane_on_a_wire_in_a_feedback_cycle_is_refused_naming_the_wire() -> None:
+    nodes = (
+        make_node(name="track"),
+        EffectNode("loop", effect="sum"),
+        delay_node("late", BUFFER_SIZE),
+        EffectNode("loop.drive", effect="drive"),
+    )
+
+    def build(feed: Wire) -> Graph:
+        wires = (
+            Wire("track", "loop", "audio", gain=DUCK),
+            Wire("loop", "late", "audio"),
+            Wire("late", "loop.drive", "audio"),
+            feed,
+        )
+        return Graph(120, nodes, wires, "feedback", markers=CATCH)
+
+    assert build(Wire("loop.drive", "loop", "audio")).wires[0].gain == DUCK
+    with pytest.raises(GraphError) as raised:
+        build(Wire("loop.drive", "loop", "audio", gain=DUCK))
+    problem = (
+        "Graph.wires[3]: the wire 'loop.drive' to 'loop' lies in a feedback cycle, "
+        "so its gain must be a number"
+    )
+    assert raised.value.problems == [problem]
+
+
+def test_off_is_a_wire_gain_point() -> None:
+    nodes = (make_node(name="lead"), *effect_nodes("bus"))
+    lane = Lane((Point(0, "off"),))
+    graph = Graph(120, nodes, (Wire("lead", "bus", "audio", gain=lane),))
+    assert graph.wires[0].gain == lane
 
 
 # The record (C17): to_data writes the graph as plain data, equal graphs alike.

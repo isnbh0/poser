@@ -29,8 +29,8 @@ guide. Mark a track `pitched: false` when its pitches pick drums or other mapped
 notes; its pitches must then be whole, and it is left out of readings but sounds the same.
 The song renders from its render start to the end of its window, which must take at most 3600
 seconds. Without `window`, the window runs from 0 seconds to two seconds after the last note end or
-automation point. Without `preroll`, the render starts at the earlier of the window's start and the
-earliest event, an automation point included. With `preroll`, the render starts that long before
+`cc:` automation point. Without `preroll`, the render starts at the earlier of the window's start
+and the earliest event, a `cc:` automation point included. With `preroll`, the render starts that long before
 the window. A note must start at or after the render start and before the window's end. Every
 delivered file holds the window only. Without `preroll`, moving the earliest event before the
 window moves the render start and changes every track's render inputs, so declare a `preroll` (and
@@ -58,7 +58,7 @@ def build() -> Song:
 | `effects` | track, optional | list of recipe names | names from `poser.toml` `[effects]` |
 | `notes` | instrument track | list of notes | |
 | `clips` | audio track | list of clips | at least one; a track has `clips`, or `sound` and `notes`, never both |
-| `gain` | track; clip, optional | decibels | -60 to 12 |
+| `gain` | track; clip, optional | decibels; a track's may be a list of points | -60 to 12 |
 | `automation` | track, optional | target names to lists of points | a target is `cc:<n>`, n from 0 to 119, on an instrument track |
 | `pitched` | track, optional | true or false | false for drums and other key-mapped sounds |
 | `markers` | song, optional | marker names to positions | names are lowercase letters, digits, `_`, `-`, starting with a letter; a value is an absolute position, not another marker |
@@ -74,7 +74,7 @@ def build() -> Song:
 | `pitch` | note | number | 0 to 127 |
 | `length` | note; clip | beats or duration | above 0 |
 | `velocity` | note | integer | 1 to 127 |
-| `value` | point | integer | 0 to 127 for a `cc:<n>` target |
+| `value` | point | integer; decibels or `off` in a `gain` lane | 0 to 127 for a `cc:<n>` target; -60 to 12 or `off` for a `gain` lane |
 | `shape` | point, optional | `step` or `linear` | |
 | `regions` | song, optional | layer names to lists of regions | lowercase letters, digits, `_`, `-`, starting with a letter or digit |
 | `end` | region; window; meter span, optional | position; number for a meter span | after `start` or `beat` |
@@ -88,7 +88,16 @@ until the lane's next point; a `linear` point ramps to the next point and needs 
 its first value from the render start. In Python, write
 `automation={"cc:74": [Point(0, 20, "linear"), Point(8, 100)]}`.
 
-A marker, a `window`, a `preroll`, and an automation lane in YAML:
+A track's `gain` may be a lane too, with the same points, written in the `gain` field and never as
+an `automation` target. Its values are decibels from -60 to 12, or `off` for silence; `off` is not
+a `cc:<n>` value. A lane holds its first value before its first point and its last after its last;
+a `linear` ramp between decibel values runs in decibels, and a ramp that touches `off` runs in
+amplitude, with `off` as 0. Unlike `cc:` points, gain points never move the render span; a lane
+holds its first and last values beyond its points. In Python, a `Track`'s or `Wire`'s `gain` takes
+`Lane((Point(...), ...))`, while `automation=` takes a mapping of plain point lists (a `Lane` is
+accepted there too).
+
+A marker, a `window`, a `preroll`, an automation lane, and a gain lane in YAML:
 
 ```yaml
 bpm: 120
@@ -98,6 +107,11 @@ preroll: 250ms
 tracks:
   - name: lead
     sound: "{first_instrument}"
+    gain:
+      - {at: "drop - 69ms", value: 0, shape: linear}
+      - {at: drop, value: -9}
+      - {at: "drop + 400ms", value: -9, shape: linear}
+      - {at: "drop + 1.2s", value: 0}
     notes:
       - {at: drop, pitch: 60, length: 1, velocity: 100}
     automation:
@@ -213,7 +227,7 @@ declared `window` ends exactly where it says.
 changed nodes render. Inputs include tempo and the render span, so with no `window` lengthening
 the song re-renders every node, while a declared `window` (with a `preroll`) keeps unchanged
 tracks cached when another track's last note moves; changing a track re-renders its chain;
-gain-only edits render nothing. A run that
+node fader edits, number or lane, render nothing. A run that
 renders nothing also cleans nothing: it leaves the store as it finds it, so `latest` keeps
 naming the newest record. `--force` re-renders all nodes, and `--json` prints a
 machine-readable report.
@@ -242,6 +256,9 @@ Exit codes, for both `render-song` and `analyze-song`:
 - 3: another run holds this song's lock; wait and rerun.
 
 ## Reading the analysis
+
+`analyze-song`'s `GAIN DB` column shows a lane as `lane <min>..<max>` over its decibel points,
+with `off` spelled `off` when a point is silent.
 
 `uv run analyze-song <song> --json` mixes leaf stems with each leaf node's `gain` and prints
 the report, which names the files it wrote: the mix, and a spectrogram per node and for the mix.
@@ -316,7 +333,7 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | `node_key` | Digest of the node's render input: for an instrument track, its sound and the samples and events it plays; for an audio track, each clip's decoder, file hash, and placement resolved to samples; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
 | `sound_key` | Digest of the sound or recipe itself; it changes when a preset, saved sound file, or effect parameters change. Null for a delay or a sound that does not resolve |
 | `kind` | `instrument_track`, `audio_track`, `effect`, or `delay` |
-| `gain` | The node's terminal mix fader, in decibels |
+| `gain` | The node's terminal mix fader: a number of decibels, or an object `{"lane": [{"at", "value", "shape"}, ...]}` holding a lane's points as authored |
 | `peak_dbfs` | Highest sample level, in dB relative to full scale |
 | `integrated_lufs` | Loudness over the whole song; null when the audio is too short to measure |
 | `bands_db` | Level in each frequency band, relative and uncalibrated |
@@ -387,20 +404,35 @@ control wire, and only if its recipe documents a control input (a sidechain duck
 The mix sums only leaf nodes (nodes without outgoing wires), applying each leaf's `gain`.
 A node's `gain` is a terminal mix fader: it does not scale outgoing audio. A bus feeding
 another node therefore needs wire `gain` to change that send's level, or an upstream gain
-processing effect to change the signal itself. Wire gain changes render inputs; node fader
-changes reuse stems. The mix itself is not a wire target.
+processing effect to change the signal itself. A wire's `gain`, a number or a `Lane` of decibels
+and `off` over time, changes render inputs, so editing it renders the next node again. A node's
+fader, number or lane, only re-mixes and renders no stem. A lane on a wire inside a feedback cycle,
+or on a `control` wire, is refused. The mix itself is not a wire target.
 
 Routing a track into an effect removes its dry sound from the mix unless a dry branch is
 authored. This example assumes recipes named `reverb` and `sum` in `poser.toml`, with `sum` a
 passthrough:
 
 ```python
-from poser import DelayNode, EffectNode, Graph, InstrumentNode, Meter, MeterSpan, Wire, notes
+from poser import (
+    DelayNode,
+    EffectNode,
+    Graph,
+    InstrumentNode,
+    Lane,
+    Markers,
+    Meter,
+    MeterSpan,
+    Point,
+    Wire,
+    notes,
+)
 
 
 def build() -> Graph:
     return Graph(
         bpm=100,
+        markers=Markers({"catch": 2}),
         nodes=(
             InstrumentNode("lead", sound="{first_instrument}", notes=notes([60], 0, 1, 100)),
             DelayNode("pre", delay_samples=2400),
@@ -410,15 +442,27 @@ def build() -> Graph:
         wires=(
             Wire("lead", "pre", "audio", gain=-12),
             Wire("pre", "wet", "audio"),
-            Wire("lead", "dry", "audio"),
+            Wire(
+                "lead",
+                "dry",
+                "audio",
+                gain=Lane(
+                    (
+                        Point("catch - 69ms", 0.0, shape="linear"),
+                        Point("catch", -9.0),
+                        Point("catch + 400ms", -9.0, shape="linear"),
+                        Point("catch + 1.2s", 0.0),
+                    )
+                ),
+            ),
         ),
         meter=Meter([MeterSpan(0, 4)]),
     )
 ```
 
 Only `wet` and `dry` enter the mix. The wet recipe receives the lead at -12 dB and 2400 samples
-(50 ms) late; its output enters the mix at -6 dB. The dry branch receives the unscaled lead and
-enters at -3 dB.
+(50 ms) late; its output enters the mix at -6 dB. The dry branch receives the lead ducked by 9 dB
+around the `catch` marker, so moving the marker moves the duck, and enters at -3 dB.
 
 ## Feedback
 
@@ -426,7 +470,8 @@ Opt into loops with `build()` returning `Graph(mode="feedback")`. Every loop mus
 `delay` node: removing the wires leaving `delay` nodes must make the graph acyclic. A delay inside
 a loop needs `delay_samples` of at least one render block (512 samples); delays outside loops may
 be any length. Rendering uses previous-block feedback; timing is the declared delay, without
-latency compensation.
+latency compensation. A wire inside a loop takes a number for its `gain`, not a lane; a lane on a
+wire feeding the loop from outside is fine.
 
 ## Piano roll
 

@@ -38,6 +38,7 @@ from poser.core.audio import (
     measure_peak_dbfs,
     write_raw_audio,
 )
+from poser.core.automation import Lane, Point
 from poser.core.graph import DelayNode, EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import LoadedSong
 from poser.core.meter import Meter, MeterSpan
@@ -61,6 +62,7 @@ from poser.core.report import (
     AnalyzedNode,
     CompleteReport,
     Defect,
+    GainLane,
     IncompleteReport,
     Levels,
     LevelSpan,
@@ -68,8 +70,10 @@ from poser.core.report import (
     Report,
     UnplannedNode,
     UnrenderedNode,
+    gain_record,
     level_spans,
     report_failed,
+    report_from_data,
     report_to_data,
     span_dbfs,
 )
@@ -1123,3 +1127,67 @@ def test_a_window_of_a_tenth_of_a_second_analyzes_without_loudness(tmp_path: Pat
 
     assert report.mix.measurements.integrated_lufs is None
     assert report.nodes[0].measurements.integrated_lufs is None
+
+
+# Gain lanes on faders
+
+FADE = Lane((Point(0, 0.0, "linear"), Point(2, -9.0)))
+
+
+def faded_song(gain: Lane | float) -> Song:
+    return Song(
+        bpm=120,
+        tracks=(Track("lead", "fake", BAR, gain=gain), Track("bass", "fake:pad", BAR)),
+    )
+
+
+def test_a_fader_only_edit_changes_the_mix_key_and_no_unit_key(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, song=faded_song(0.0))
+    keys = {NodeName("lead"): "a" * 64, NodeName("bass"): "b" * 64}
+
+    static = faded_song(0.0)
+    lane = faded_song(FADE)
+    other = faded_song(Lane((Point(0, 0.0, "linear"), Point(2, -6.0))))
+
+    assert [node_key_of(lane, index, setup) for index in (0, 1)] == [
+        node_key_of(static, index, setup) for index in (0, 1)
+    ]
+    mix_keys = {_mix_key_of(song.graph(), keys) for song in (static, lane, other)}
+    assert len(mix_keys) == 3
+
+
+def test_a_report_keeps_a_fader_lane_and_reads_it_back(tmp_path: Path) -> None:
+    song = faded_song(Lane((Point(0, 0.0, "linear"), Point("1s", "off"))))
+    setup = Setup(tmp_path, song=song)
+
+    report = setup.analyze_complete(song)
+
+    (lead, _bass) = report.nodes
+    assert lead.gain == gain_record(song.tracks[0].gain)
+    assert isinstance(lead.gain, GainLane)
+    data = json.loads(report_json(report))
+    assert data["nodes"][0]["gain"] == {
+        "lane": [
+            {"at": 0, "value": 0.0, "shape": "linear"},
+            {"at": "1.0s", "value": "off", "shape": "step"},
+        ]
+    }
+    assert report_to_data(report_from_data(data)) == data
+
+
+def test_a_fader_lane_scales_the_mix_over_the_window(tmp_path: Path) -> None:
+    song = Song(
+        bpm=120,
+        tracks=(Track("lead", "fake", BAR, gain=Lane((Point(1, 0.0), Point(2, -6.0)))),),
+        window=Window(1, 3),
+    )
+    line = song.graph().timeline
+    setup = Setup(tmp_path, song=song)
+
+    setup.analyze_complete(song)
+
+    mix = setup.audio_files.read(setup.mix_path(), line.window_frames).samples
+    # The window starts at beat 1 and the lane drops at beat 2, half a window in.
+    half = line.window_frames // 2
+    assert np.allclose(mix[:, :half], 0.5, atol=1e-6)
+    assert np.allclose(mix[:, half:], 0.5 * 10 ** (-6 / 20), atol=1e-6)

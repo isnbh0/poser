@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from poser.core.audio import Audio, to_dbfs
+from poser.core.automation import Lane, ResolvedLane, resolve, resolved_envelope
 from poser.core.cache import RECORD_SCHEMA_VERSION, mix_key, record_key
 from poser.core.graph import Graph, GraphNode
 from poser.core.jsonvalue import JsonValue
@@ -62,6 +63,7 @@ from poser.core.report import (
     Report,
     UnplannedNode,
     UnrenderedNode,
+    gain_record,
     level_spans,
     mix_defects,
     report_from_data,
@@ -236,7 +238,7 @@ def _analyze(
         if isinstance(unit, Unplanned):
             status, detail = unit.failure_of(name)
             unplanned[name] = UnplannedNode(
-                node.name, node.kind, upstream, node.gain, sound, status, detail
+                node.name, node.kind, upstream, gain_record(node.gain), sound, status, detail
             )
             continue
         keys[name] = unit.key
@@ -285,7 +287,7 @@ def _analyze(
             node.name,
             node.kind,
             upstream,
-            node.gain,
+            gain_record(node.gain),
             keys[name],
             sound_keys[name],
             status,
@@ -320,7 +322,7 @@ def _analyze(
                             node.name,
                             node.kind,
                             upstream,
-                            node.gain,
+                            gain_record(node.gain),
                             keys[name],
                             sound_keys[name],
                             measurements,
@@ -334,7 +336,7 @@ def _analyze(
                             node.name,
                             node.kind,
                             upstream,
-                            node.gain,
+                            gain_record(node.gain),
                             keys[name],
                             sound_keys[name],
                             measurements,
@@ -376,16 +378,30 @@ def _analyze(
 def _mix_key_of(graph: Graph, keys: Mapping[NodeName, str]) -> str:
     """Return the key of the mix the graph's leaves make: their stems, in graph order, each at
     its `gain`. Every leaf must be planned, as a complete analysis's are."""
-    leaves = _leaves(graph)
+    return mix_key(_mix_definition(graph), [keys[NodeName(leaf.name)] for leaf in _leaves(graph)])
+
+
+def _mix_definition(graph: Graph) -> JsonValue:
+    """Return what the mix applies to the leaf stems beyond their bytes: each leaf's fader and
+    the window cut."""
     timeline = graph.timeline
-    return mix_key(
-        {
-            "faders": [float(leaf.gain) for leaf in leaves],
-            "window_offset": timeline.window_offset,
-            "window_frames": timeline.window_frames,
-        },
-        [keys[NodeName(leaf.name)] for leaf in leaves],
-    )
+    faders: list[JsonValue] = []
+    for leaf in _leaves(graph):
+        fader = _fader(leaf, timeline)
+        faders.append(fader.to_data() if isinstance(fader, ResolvedLane) else fader)
+    return {
+        "faders": faders,
+        "window_offset": timeline.window_offset,
+        "window_frames": timeline.window_frames,
+    }
+
+
+def _fader(leaf: GraphNode, timeline: Timeline) -> float | ResolvedLane:
+    """Return a leaf's fader as decibels, or as a lane whose breakpoints are samples of the
+    window: the window's first sample is 0, as in the windowed stems the mix sums."""
+    if isinstance(leaf.gain, Lane):
+        return resolve(leaf.gain, timeline).shifted(timeline.window_offset)
+    return float(leaf.gain)
 
 
 def _stored_report(store: SongStore, analysis_key: str, song_sha256: str) -> CompleteReport | None:
@@ -415,11 +431,17 @@ def _mix(
     record: RecordDraft,
 ) -> MixReport:
     """Mix the leaf stems into the record, draw the mix, and measure it."""
-    inputs = tuple(
-        MixInput(NodeName(node.name), stems[NodeName(node.name)], node.gain)
-        for node in _leaves(graph)
-    )
     frames = graph.timeline.window_frames
+    inputs: list[MixInput] = []
+    for node in _leaves(graph):
+        name = NodeName(node.name)
+        fader = _fader(node, graph.timeline)
+        if isinstance(fader, ResolvedLane):
+            # A fader lane scales the stem here, so the mixer applies no gain of its own.
+            scaled = stems[name].samples * resolved_envelope(fader, frames)
+            inputs.append(MixInput(name, Audio(scaled.astype(np.float32)), 0.0))
+        else:
+            inputs.append(MixInput(name, stems[name], fader))
     mixed = tools.mixer.mix(inputs, frames)
     if mixed.frames != frames:
         raise ValueError(f"the mixer returned {mixed.frames} frames, expected {frames}")

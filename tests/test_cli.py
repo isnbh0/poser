@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from fakes import FakeInstrument, FakeSound
 from helpers import assert_mode, fxp_bytes, set_instrument_guide
 from workspaces import CommandWorkspace, make_workspace, write_script_song, write_song
@@ -335,6 +336,27 @@ def test_analyze_table_has_a_mix_row(
     (record,) = (workspace.renders / SONG / "records").iterdir()
     assert lines[3] == f"record: {record}"
     assert len(lines) == 4
+
+
+def test_analyze_table_shows_a_fader_lane_by_its_range(
+    workspace: CommandWorkspace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    song = write_song(workspace.root / SONG, ("lead", "synth:lead"), ("pad", "synth:lead"))
+    data = yaml.safe_load(song.read_text(encoding="utf-8"))
+    data["tracks"][0]["gain"] = [
+        {"at": 0, "value": -9, "shape": "linear"},
+        {"at": 1, "value": 0},
+    ]
+    data["tracks"][1]["gain"] = [{"at": 0, "value": "off"}]
+    song.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+    render.main([SONG])
+    capsys.readouterr()
+
+    assert analyze.main([SONG]) == EXIT_ALL_PASS
+
+    rows = {line.split()[0]: line.split() for line in out(capsys).splitlines()[1:3]}
+    assert rows["lead"][2:4] == ["lane", "-9..0"]
+    assert rows["pad"][2:4] == ["lane", "off..off"]
 
 
 def test_an_unchanged_song_prints_the_stored_report_unchanged(
