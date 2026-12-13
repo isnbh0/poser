@@ -201,6 +201,7 @@ def _resolve_audio(
             if path not in hashes:
                 hashes[path] = file_sha256(path)
             info = decoder.probe(path)
+            definition = decoder.definition
         except FileNotFoundError:
             return UnusableClip(
                 f"{subject}: the file does not exist at {path.resolve()} "
@@ -225,7 +226,7 @@ def _resolve_audio(
                 f"which holds {info.frames}"
             )
         entry = ClipEntry(
-            decoder.definition,
+            definition,
             hashes[path],
             timeline.sample(clip.at),
             offset,

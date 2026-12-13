@@ -812,7 +812,18 @@ def timing_field_problems(
         problems.append(
             f"{_path(where, 'preroll')}: must be Beats, Seconds, or None, got {preroll!r}"
         )
+    elif isinstance(preroll, Beats | Seconds) and preroll.value < 0:
+        problems.append(f"{_path(where, 'preroll')}: must not be negative, got {preroll!r}")
     return problems
+
+
+def read_preroll(preroll: object, where: str) -> object:
+    """Return a Python-built song's or graph's `preroll` as a duration, reading a number of beats
+    or text such as `"250ms"` as a `Note`'s length is read. Anything else comes back unchanged,
+    for `timing_field_problems` to refuse. Raises SongError naming `where` for bad text."""
+    if isinstance(preroll, str | int | float) and not isinstance(preroll, bool):
+        return parse_duration(preroll, _path(where, "preroll"))
+    return preroll
 
 
 def timing_problems(

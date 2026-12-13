@@ -724,6 +724,7 @@ class FakeSongStore:
         return self.state.latest
 
     def point_latest(self, record_key: str) -> None:
+        os.utime(self.record_path(record_key))  # The pointed-at record is the newest.
         self.state.latest = record_key
 
     def latest(self) -> Path | None:

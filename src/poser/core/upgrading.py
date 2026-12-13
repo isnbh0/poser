@@ -45,7 +45,8 @@ def _upgrade_track(track: SongMapping, index: int) -> bool:
         if isinstance(changes, MutableSequence):
             name = track.get("name")
             label = f"tracks[{index}] {name!r}" if isinstance(name, str) else f"tracks[{index}]"
-            _replace_key(track, "cc", "automation", _lanes(cast("list[object]", changes), label))
+            lanes = _lanes(cast("list[object]", changes), label, track)
+            _replace_key(track, "cc", "automation", lanes)
             changed = True
     return changed
 
@@ -61,8 +62,10 @@ def _upgrade_marks(data: SongMapping) -> None:
     _rename(data, "marks", "regions")
 
 
-def _lanes(changes: list[object], label: str) -> dict[str, list[object]]:
+def _lanes(changes: list[object], label: str, like: SongMapping) -> SongMapping:
     """Group a track's `cc` changes into lanes by controller, in order of first appearance.
+
+    A comment on a change's `control:` line moves to its lane's key, the first one winning.
 
     Per controller, a run of changes at one beat collapses to its last, which is the one the old
     playback kept. A run that opens a controller above beat 0 and ends on another value also
@@ -75,7 +78,8 @@ def _lanes(changes: list[object], label: str) -> dict[str, list[object]]:
         entry = cast("SongMapping", change)
         entries.setdefault(entry.get("control"), []).append((position, entry))
 
-    lanes: dict[str, list[object]] = {}
+    lanes: SongMapping = {}
+    notes: dict[str, object] = {}
     for control, items in entries.items():
         points: list[object] = []
         kept: SongMapping | None = None
@@ -100,12 +104,31 @@ def _lanes(changes: list[object], label: str) -> dict[str, list[object]]:
                 if run_start == 0 and _above_zero(entry.get("beat")):
                     points.append({"at": 0, "value": first_value})
             _rename(entry, "beat", "at")
+            entry_comments = _comments(entry)
+            if entry_comments is not None and "control" in entry_comments:
+                notes.setdefault(f"cc:{control}", entry_comments["control"])
             entry.pop("control", None)
+            if entry_comments is not None:
+                entry_comments.pop("control", None)
             points.append(entry)
             kept = entry
             run_start = slot + 1
         lanes[f"cc:{control}"] = points
-    return lanes
+    return _with_comments(lanes, notes, like)
+
+
+def _with_comments(lanes: SongMapping, notes: dict[str, object], like: SongMapping) -> SongMapping:
+    """The lanes as a mapping of the same kind as `like`, each lane key carrying the comment its
+    `control:` line held. A plain mapping keeps no comments, so the lanes stay as they are."""
+    if not notes:
+        return lanes
+    made = type(like)()
+    comments = _comments(made)
+    if comments is None:
+        return lanes
+    made.update(lanes)
+    comments.update(notes)
+    return made
 
 
 def _above_zero(beat: object) -> bool:
@@ -119,14 +142,25 @@ def _rename(mapping: SongMapping, old: str, new: str) -> None:
     _replace_key(mapping, old, new, mapping[old])
 
 
+def _comments(mapping: object) -> dict[object, object] | None:
+    """A comment-keeping mapping's comments by key (ruamel's `ca.items`), or None for a plain
+    one."""
+    items = getattr(getattr(mapping, "ca", None), "items", None)
+    return cast("dict[object, object]", items) if isinstance(items, dict) else None
+
+
 def _replace_key(mapping: SongMapping, old: str, new: str, value: object) -> None:
     keys = list(mapping)
     position = keys.index(old)
     insert = getattr(mapping, "insert", None)
     if callable(insert):
-        # A comment-keeping mapping (ruamel's) places a key at a position, keeping the rest.
+        # A comment-keeping mapping (ruamel's) places a key at a position, keeping the rest. The
+        # key's comments hang on the key, so they move to the new one.
         cast("Callable[[int, str, object], None]", insert)(position, new, value)
         del mapping[old]
+        comments = _comments(mapping)
+        if comments is not None and old in comments:
+            comments[new] = comments.pop(old)
         return
     items = [(key, mapping[key]) for key in keys]
     mapping.clear()

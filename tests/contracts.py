@@ -495,6 +495,12 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     assert (records.record_path(RECORD_A).parent / f".tmp-records-{prune_keys[1]}").is_dir(), (
         "prune deleted a draft"
     )
+    # Pointing `latest` at a record makes it the newest, so the order never leaves the record
+    # `latest` names behind a record the prune would then keep instead.
+    os.utime(records.record_path(RECORD_A), (1_000_000_000, 1_000_000_000))
+    assert records.newest_record_key() == RECORD_A
+    records.point_latest(prune_keys[0])
+    assert records.newest_record_key() == prune_keys[0], "point_latest left the record behind"
     records.clear_latest()
     records.sweep()
 

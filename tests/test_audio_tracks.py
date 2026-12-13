@@ -22,6 +22,7 @@ from poser.core.analysis import AnalysisTools, analyze_song
 from poser.core.audio import SAMPLE_RATE
 from poser.core.automation import Lane, Point
 from poser.core.graph import AudioNode, Clip, EffectNode, Graph, Wire
+from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, NodeName, SongId
 from poser.core.planning import (
@@ -32,7 +33,7 @@ from poser.core.planning import (
     plan,
     resolve_all,
 )
-from poser.core.ports import AudioDecoder, AudioInfo, DecodedAudio
+from poser.core.ports import AudioDecoder, AudioFileError, AudioInfo, DecodedAudio
 from poser.core.rendering import NotRendered, Rendered, SongResult, render_song
 from poser.core.report import CompleteReport, gain_record
 from poser.core.song import AudioTrack, Note, Song, Track
@@ -161,6 +162,28 @@ def test_three_channels_are_an_unusable_clip(tmp_path: Path) -> None:
     name = studio.wav("a.wav", ramp(SAMPLE_RATE, channels=3))
     unit = skipped(studio, one_clip_song(Clip(name, 0, "100ms")))
     assert "3 channels" in unit.detail
+
+
+def test_a_decoder_whose_definition_fails_makes_an_unusable_clip(tmp_path: Path) -> None:
+    class Undefined(WavDecoder):
+        @property
+        @override
+        def definition(self) -> JsonValue:
+            raise AudioFileError("the decoder library is missing")
+
+    studio = Studio(tmp_path, decoders=(Undefined(),))
+    unit = skipped(studio, one_clip_song(Clip(studio.wav("a.wav", ramp()), 0, "100ms")))
+    assert "the decoder library is missing" in unit.detail
+    assert "clip 0" in unit.detail
+
+
+def test_a_truncated_file_is_an_unusable_clip(tmp_path: Path) -> None:
+    studio = Studio(tmp_path)
+    path = studio.dir / studio.wav("a.wav", ramp())
+    path.write_bytes(path.read_bytes()[: int(path.stat().st_size * 0.6)])
+    unit = skipped(studio, one_clip_song(Clip("a.wav", 0, "100ms")))
+    assert "a.wav" in unit.detail
+    assert "shorter than its audio data" in unit.detail
 
 
 def test_a_clip_past_the_end_of_its_file_is_unusable(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import math
+import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -2353,6 +2354,53 @@ def test_two_renders_after_one_analysis_compare_with_that_analysis(tmp_path: Pat
 
     assert changes_of(first) == changes_of(second)
     assert changes_of(second)["feed"] == causes(Cause.PERFORMANCE)
+
+
+def record_key_of(report: Report) -> str:
+    assert isinstance(report, CompleteReport)
+    return report.record_key
+
+
+WIRE_GAIN_ON_BUS = {
+    "feed": Unchanged(),
+    "other": Unchanged(),
+    "bus": causes(Cause.WIRE_GAIN),
+}
+
+
+def test_reusing_a_record_makes_it_the_baseline_of_every_later_render(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    first = record_key_of(settle(setup, revision_graph()))
+    second = record_key_of(settle(setup, revision_graph(notes=LATER_NOTE)))
+    assert first != second
+    for age, key in enumerate((first, second)):
+        os.utime(setup.store.record_path(key), (1_000_000_000 + age, 1_000_000_000 + age))
+
+    assert record_key_of(settle(setup, revision_graph())) == first
+    assert setup.store.latest_key() == first
+    one = setup.render(revision_graph(wire_gain=-6.0))
+    two = setup.render(revision_graph(wire_gain=-6.0))
+
+    assert changes_of(one) == WIRE_GAIN_ON_BUS
+    assert changes_of(two) == WIRE_GAIN_ON_BUS
+    assert setup.store.newest_record_key() == first
+    assert setup.store.prune_records(1) == [second]
+    assert setup.store.record_keys() == (first,)
+
+
+def test_a_latest_naming_a_missing_record_falls_back_to_the_newest_existing_one(
+    tmp_path: Path,
+) -> None:
+    setup = revision_setup(tmp_path)
+    first = record_key_of(settle(setup, revision_graph()))
+    second = record_key_of(settle(setup, revision_graph(notes=LATER_NOTE)))
+    os.utime(setup.store.record_path(first), (1_000_000_000, 1_000_000_000))
+    shutil.rmtree(setup.store.record_path(second))
+    assert setup.store.latest_key() == second
+
+    results = setup.render(revision_graph(wire_gain=-6.0))
+
+    assert changes_of(results) == WIRE_GAIN_ON_BUS
 
 
 def test_a_window_change_after_a_render_names_span_and_stems_on_the_mix(tmp_path: Path) -> None:

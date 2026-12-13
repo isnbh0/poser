@@ -21,6 +21,7 @@ from poser.core.timeline import (
     Duration,
     DurationLike,
     PositionLike,
+    Seconds,
     parse_duration,
     parse_position,
     position_text,
@@ -180,7 +181,8 @@ def humanize(
     unit, so a note placed in the other unit raises. Each note draws its velocity offset, then its
     timing offset, in input order, so a seed always gives the same result. Both come from
     `Random.random`, whose sequence for a seed Python keeps stable across versions. Velocities clamp
-    to 1 to 127; a position may move before 0, as the timeline's render start allows.
+    to 1 to 127. A note at or after 0 stops at 0 rather than moving before it; a pickup already
+    before 0 moves freely.
     """
     rng = random.Random(_require_int(seed, "humanize seed"))
     if _require_int(velocity, "velocity spread") < 0:
@@ -200,6 +202,12 @@ def humanize(
                 raise ValueError(
                     f"humanize: {error}, for the note at {position_text(note.at)}"
                 ) from error
+            if (
+                isinstance(note.at, Beats | Seconds)
+                and isinstance(at, Beats | Seconds)
+                and note.at.value >= 0 > at.value
+            ):
+                at = type(note.at)(0.0)
         result.append(replace(note, at=at, velocity=new_velocity))
     return tuple(result)
 

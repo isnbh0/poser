@@ -4,6 +4,7 @@ from typing import cast
 
 import pytest
 
+from poser.adapters.yaml_roundtrip import RoundTripSongEditor
 from poser.core.errors import SongError
 from poser.core.upgrading import upgrade_song_data
 
@@ -158,6 +159,55 @@ def test_a_step_into_changes_that_end_differently_is_fine() -> None:
     upgrade_song_data(data)
 
     assert lanes_of(data)["cc:74"] == [{"at": 0, "value": 0}, {"at": 4, "value": 20}]
+
+
+COMMENTED = """bpm: 120
+marks:
+  parts:
+    - beat: 0   # intro
+      end: 4
+      text: intro
+tracks:
+  - name: lead
+    sound: synth
+    notes:
+      - beat: 0   # downbeat
+        pitch: 60
+        length: 1
+        velocity: 100
+    cc:
+      - beat: 0   # open
+        control: 74   # filter
+        value: 10
+      - beat: 2   # expression
+        control: 11   # expression lane
+        value: 90
+        shape: linear   # ramp
+"""
+
+
+def test_end_of_line_comments_stay_on_the_renamed_keys() -> None:
+    editor = RoundTripSongEditor()
+    data = editor.load(COMMENTED)
+
+    assert upgrade_song_data(data) is True
+
+    lines = editor.dump(data).splitlines()
+
+    def comment_on(line_start: str) -> str:
+        (line,) = (line for line in lines if line.strip().startswith(line_start))
+        return line.partition("#")[2].strip()
+
+    assert comment_on("- start: 0") == "intro"
+    assert comment_on("cc:74:") == "filter"
+    assert comment_on("cc:11:") == "expression lane"
+    assert [line.partition("#")[2].strip() for line in lines if "- at:" in line] == [
+        "downbeat",
+        "open",
+        "expression",
+    ]
+    assert comment_on("shape: linear") == "ramp"
+    assert sum("#" in line for line in lines) == 7
 
 
 def test_an_empty_cc_list_becomes_empty_automation() -> None:

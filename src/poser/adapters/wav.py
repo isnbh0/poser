@@ -1,8 +1,11 @@
 """WAV files in the stem format, read and written through Pedalboard."""
 
+import re
 from collections.abc import Mapping
 from importlib.metadata import version
 from pathlib import Path
+
+import numpy as np
 
 from poser.adapters.filesystem import FileSystem, native, write_file
 from poser.adapters.loading import refuse_options
@@ -103,6 +106,7 @@ class WavDecoder:
     def probe(self, path: Path) -> AudioInfo:
         try:
             with ReadableAudioFile(str(path)) as source:  # ty: ignore[no-matching-overload]
+                check_complete(path, source)
                 return AudioInfo(int(source.samplerate), source.num_channels, source.frames)
         except (OSError, ValueError, RuntimeError) as error:
             raise AudioFileError(f"cannot read {path.name}: {error}") from error
@@ -110,14 +114,31 @@ class WavDecoder:
     def decode(self, path: Path) -> DecodedAudio:
         try:
             with ReadableAudioFile(str(path)) as source:  # ty: ignore[no-matching-overload]
+                check_complete(path, source)
                 rate = int(source.samplerate)
                 data = source.read(source.frames)
         except (OSError, ValueError, RuntimeError) as error:
             raise AudioFileError(f"cannot read {path.name}: {error}") from error
+        if not np.isfinite(data).all():
+            raise AudioFileError(f"cannot read {path.name}: samples hold NaN or infinity")
         try:
             return DecodedAudio(data.astype("float32", copy=False), rate)
         except ValueError as error:
             raise AudioFileError(f"cannot read {path.name}: {error}") from error
+
+
+def check_complete(path: Path, source: ReadableAudioFile) -> None:
+    """Refuse a file that holds fewer bytes than its header's frame count needs.
+
+    The reader takes the frame count from the header and pads missing data with zeros, so a
+    truncated file would otherwise pass as complete audio. Raises ValueError.
+    """
+    match = re.search(r"(\d+)$", str(source.file_dtype))
+    if match is None:
+        return
+    needed = source.frames * source.num_channels * int(match.group(1)) // 8
+    if path.stat().st_size < needed:
+        raise ValueError("file is shorter than its audio data")
 
 
 def create_decoder(options: Mapping[str, JsonValue], _context: AdapterContext) -> WavDecoder:

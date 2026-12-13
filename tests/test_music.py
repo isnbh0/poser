@@ -200,6 +200,30 @@ def test_humanize_clamps_velocity() -> None:
             assert 1 <= note.velocity <= 127
 
 
+def test_humanize_never_moves_a_note_from_beat_zero_or_later_before_beat_zero() -> None:
+    cases = (
+        (
+            (
+                Note(at=0, pitch=60, length=1, velocity=64),
+                Note(at=0.01, pitch=60, length=1, velocity=64),
+            ),
+            0.05,
+        ),
+        ((Note(at="0s", pitch=60, length=1, velocity=64),), "50ms"),
+    )
+    for edge, timing in cases:
+        for seed in range(100):
+            for note in humanize(edge, seed, timing=timing):
+                assert note.at.value >= 0  # ty: ignore[unresolved-attribute]
+
+
+def test_humanize_moves_a_pickup_before_beat_zero_freely() -> None:
+    pickup = (Note(at=-1, pitch=60, length=1, velocity=64),)
+    moved = {humanize(pickup, seed, timing=0.05)[0].at for seed in range(20)}
+    assert len(moved) > 1
+    assert all(position.value < 0 for position in moved)  # ty: ignore[unresolved-attribute]
+
+
 def test_humanize_zero_spread_changes_nothing() -> None:
     assert humanize(SIXTEEN, 1) == SIXTEEN
 
@@ -435,12 +459,13 @@ def test_humanize_shifts_in_the_unit_of_its_timing() -> None:
         humanize(placed, 3, timing=0.05)
 
 
-def test_humanize_can_move_a_note_before_beat_0() -> None:
+def test_humanize_moves_a_note_at_beat_0_only_forward() -> None:
     early = tuple(Note(at=0, pitch=60, length=1, velocity=64) for _ in range(20))
 
     moved = humanize(early, 5, timing=0.5)
 
-    assert any(beat(note) < 0 for note in moved)
+    assert all(beat(note) >= 0 for note in moved)
+    assert any(beat(note) > 0 for note in moved)
 
 
 def test_swing_refuses_notes_placed_in_seconds() -> None:

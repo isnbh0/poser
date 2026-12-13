@@ -27,32 +27,45 @@ POSIX_ONLY = pytest.mark.skipif(
 RATE = 44100
 FRAMES = 1000
 ODD_NAME = "-odd.mp3"  # A name that ffprobe and ffmpeg would read as an option without `-i`.
-PROBE_ARGUMENTS = [
-    "-v",
-    "error",
-    "-select_streams",
-    "a:0",
-    "-show_entries",
-    "stream=channels,sample_rate",
-    "-of",
-    "json",
-    "-i",
-    ODD_NAME,
-]
-DECODE_ARGUMENTS = [
-    "-nostdin",
-    "-v",
-    "error",
-    "-i",
-    ODD_NAME,
-    "-map",
-    "0:a:0",
-    "-f",
-    "f32le",
-    "-acodec",
-    "pcm_f32le",
-    "-",
-]
+COLON_NAME = "colon:name.flac"  # A relative name that ffmpeg would read as a protocol URL.
+
+
+def probe_arguments(name: str) -> list[str]:
+    """The ffprobe arguments for `name`, which both programs get as an absolute path."""
+    return [
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=channels,sample_rate",
+        "-of",
+        "json",
+        "-i",
+        str(Path(name).absolute()),
+    ]
+
+
+def decode_arguments(name: str, channels: int = 2) -> list[str]:
+    """The ffmpeg arguments for `name`: the output is pinned to the probed channels and rate."""
+    return [
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        str(Path(name).absolute()),
+        "-map",
+        "0:a:0",
+        "-ac",
+        str(channels),
+        "-ar",
+        str(RATE),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-",
+    ]
 
 
 def executable(path: Path, body: str) -> Path:
@@ -172,8 +185,30 @@ def test_decode_runs_both_programs_by_absolute_path_with_the_documented_argument
     decoder(ffmpeg, ffprobe, tmp_path).decode(Path(ODD_NAME))
 
     # The fakes sit outside PATH, so each ran only because its configured path was executed.
-    assert calls(ffprobe) == [PROBE_ARGUMENTS]
-    assert calls(ffmpeg) == [DECODE_ARGUMENTS]
+    assert calls(ffprobe) == [probe_arguments(ODD_NAME)]
+    assert calls(ffmpeg) == [decode_arguments(ODD_NAME)]
+
+
+@POSIX_ONLY
+def test_decode_pins_the_output_to_the_probed_channels_and_rate(tmp_path: Path) -> None:
+    ffmpeg, ffprobe = fakes(tmp_path, channels=1)
+
+    decoder(ffmpeg, ffprobe, tmp_path).decode(tmp_path / "x.mp3")
+
+    assert calls(ffmpeg) == [decode_arguments(str(tmp_path / "x.mp3"), channels=1)]
+
+
+@POSIX_ONLY
+def test_a_relative_path_with_a_colon_reaches_both_programs_as_an_absolute_path(
+    tmp_path: Path,
+) -> None:
+    ffmpeg, ffprobe = fakes(tmp_path)
+
+    decoder(ffmpeg, ffprobe, tmp_path).decode(Path(COLON_NAME))
+
+    assert calls(ffprobe) == [probe_arguments(COLON_NAME)]
+    assert calls(ffmpeg) == [decode_arguments(COLON_NAME)]
+    assert Path(calls(ffmpeg)[0][4]).is_absolute()
 
 
 @POSIX_ONLY
@@ -193,8 +228,8 @@ def test_probe_runs_the_same_arguments_as_decode(tmp_path: Path) -> None:
 
     decoder(ffmpeg, ffprobe, tmp_path).probe(Path(ODD_NAME))
 
-    assert calls(ffprobe) == [PROBE_ARGUMENTS]
-    assert calls(ffmpeg) == [DECODE_ARGUMENTS]
+    assert calls(ffprobe) == [probe_arguments(ODD_NAME)]
+    assert calls(ffmpeg) == [decode_arguments(ODD_NAME)]
 
 
 @POSIX_ONLY

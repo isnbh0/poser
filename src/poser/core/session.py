@@ -106,7 +106,9 @@ def song_session(renders: RenderStore, song_id: SongId) -> Generator[SongStore]:
         run = _runs.push()
         try:
             run.latest = store.latest_key()
-            run.baseline = run.latest or store.newest_record_key()
+            # A `latest` whose record is gone names nothing to compare with.
+            named = run.latest if run.latest and store.record_path(run.latest).is_dir() else None
+            run.baseline = named or store.newest_record_key()
             yield store
         finally:
             workers = run.workers

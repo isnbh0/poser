@@ -65,6 +65,7 @@ from poser.core.timeline import (
     parse_position,
     position_problem,
     position_to_data,
+    read_preroll,
     timing_field_problems,
     timing_problems,
 )
@@ -465,6 +466,10 @@ class Graph:
     preroll: Duration | None = None
 
     def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "preroll", read_preroll(self.preroll, "Graph"))
+        except SongError as error:
+            raise GraphError(error.problems) from error
         if problems := _graph_problems(self):
             raise GraphError(problems)
         object.__setattr__(self, "nodes", tuple(self.nodes))

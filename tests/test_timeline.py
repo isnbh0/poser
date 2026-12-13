@@ -9,6 +9,7 @@ from lanes import Change, lanes
 from poser.core import audio, timeline
 from poser.core.cache import TrackInput, unit_key
 from poser.core.errors import SongError
+from poser.core.graph import Graph, GraphError, InstrumentNode
 from poser.core.jsonvalue import JsonValue
 from poser.core.performance import perform, performance_to_data
 from poser.core.song import Note, Song, Track
@@ -586,3 +587,31 @@ def test_a_clip_extent_may_start_before_the_render_start_but_not_end_before_it()
     assert len(timeline.placement_problems(line, [after])) == 1
     note = note_extent(Seconds(-0.01))
     assert len(timeline.placement_problems(line, [note])) == 1
+
+
+def graph_with(**fields: object) -> Graph:
+    node = InstrumentNode("lead", sound="fake", notes=(Note(2, 60, 1, 90),))
+    return Graph(120, (node,), **fields)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.parametrize("preroll", [Seconds(-0.5), Beats(-1)])
+def test_a_negative_preroll_is_refused_naming_the_field(preroll: Beats | Seconds) -> None:
+    with pytest.raises(SongError, match=r"Song\.preroll: must not be negative"):
+        song_with(Note(2, 60, 1, 90), window=Window(2, 4), preroll=preroll)
+    with pytest.raises(GraphError, match=r"Graph\.preroll: must not be negative"):
+        graph_with(window=Window(2, 4), preroll=preroll)
+
+
+def test_python_preroll_reads_text_and_numbers_like_a_note_length() -> None:
+    song = song_with(Note(2, 60, 1, 90), window=Window(2, 4), preroll="250ms")
+    assert song.preroll == Seconds(0.25)
+    assert graph_with(window=Window(2, 4), preroll="250ms").preroll == Seconds(0.25)
+    assert song_with(Note(2, 60, 1, 90), window=Window(2, 4), preroll=1).preroll == Beats(1)
+
+
+@pytest.mark.parametrize("preroll", ["-250ms", "soon", True])
+def test_python_preroll_text_that_is_not_a_duration_is_refused(preroll: object) -> None:
+    with pytest.raises(SongError, match=r"Song\.preroll"):
+        song_with(Note(2, 60, 1, 90), window=Window(2, 4), preroll=preroll)
+    with pytest.raises(GraphError, match=r"Graph\.preroll"):
+        graph_with(window=Window(2, 4), preroll=preroll)

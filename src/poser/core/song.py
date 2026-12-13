@@ -114,6 +114,7 @@ from poser.core.timeline import (
     parse_duration,
     parse_position,
     position_to_data,
+    read_preroll,
     timing_field_problems,
     timing_problems,
 )
@@ -251,6 +252,7 @@ class Song:
     preroll: Duration | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "preroll", read_preroll(self.preroll, "Song"))
         values = {
             "bpm": self.bpm,
             "tracks": self.tracks,

@@ -388,3 +388,7 @@ def test_unreadable_files_exit_2(
     surround = write_wav(tmp_path / "surround.wav", tone(channels=3))
     assert run(surround) == EXIT_BAD_CONFIG
     assert "3 channels" in capsys.readouterr().err
+    truncated = write_wav(tmp_path / "truncated.wav", tone())
+    truncated.write_bytes(truncated.read_bytes()[: truncated.stat().st_size * 6 // 10])
+    assert run(truncated) == EXIT_BAD_CONFIG
+    assert "shorter than its audio data" in capsys.readouterr().err

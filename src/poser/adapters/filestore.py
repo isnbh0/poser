@@ -128,8 +128,9 @@ Each song's results are under `renders/<song path>/`, such as `renders/songs/dem
   naming them, and they are collected. A stem that was ever analyzed keeps until its record is
   deleted — `prune-records` keeps the newest `[store] keep_records` of them, ordered by
   directory mtime with the key as tie-break, never the `latest` target, a draft, or
-  `history/`; healing a record rewrites its directory and resets its mtime, so a healed record
-  counts as newly written, and a backup restore can scramble the order, after which prune
+  `history/`; relinking `latest` to a record, as a re-analysis of unchanged inputs does, and
+  healing a record, which rewrites its directory, reset its mtime, so such a record counts as
+  newly written, and a backup restore can scramble the order, after which prune
   keeps a newest-N set by whatever order it reads. poser has no other way to delete a record.
   A record whose report cannot be read pins every object until the record is
   repaired — a damaged one heals when the next analysis publishes its key again — and a
@@ -707,6 +708,9 @@ class FileSongStore:
 
     def point_latest(self, record_key: str) -> None:
         _check_key(record_key)
+        # The record `latest` names is the newest, so it is the last the prune deletes and the one
+        # a run with no `latest` compares with.
+        os.utime(self._directory / RECORDS_DIR / record_key)
         self._point_latest(f"{RECORDS_DIR}/{record_key}")
 
     def clear_latest(self) -> None:
@@ -722,11 +726,12 @@ class FileSongStore:
         """Delete all but the newest `keep` keyed records, oldest first, and return their keys.
 
         Records are ordered by their directory's mtime with the key as the tie-break, the
-        publish order in practice: a keyed record's directory is written once and never
-        modified, so its mtime is stable -- except that healing a damaged record rewrites its
-        directory (swap-out) and resets its mtime, so a healed record counts as newly
-        written, and a backup restore can scramble the order entirely, after which the order
-        is arbitrary but every deleted record is still whole and re-publishable. `protected`
+        recency order: a keyed record's contents are written once, and its mtime moves when
+        the record is published and whenever `latest` is pointed at it, so the record `latest`
+        names is the newest. Healing a damaged record rewrites its directory (swap-out), so a
+        healed record counts as newly written, and a backup restore can scramble the order
+        entirely, after which the order is arbitrary but every deleted record is still whole
+        and re-publishable. `protected`
         names a key that survives even when oldest, normally the current `latest` target, and
         is not counted in `keep`; drafts and legacy `history/` are never touched, and no
         record carries a timestamp of its own -- no key or record content changes. A pruned
@@ -744,8 +749,8 @@ class FileSongStore:
         return doomed
 
     def newest_record_key(self) -> str | None:
-        """The key of the most recently written keyed record, ordered as `prune_records` orders
-        them, or None when the song holds none."""
+        """The key of the most recent keyed record -- the last one published or pointed at by
+        `latest` -- ordered as `prune_records` orders them, or None when the song holds none."""
         ordered = self._records_oldest_first()
         return ordered[-1] if ordered else None
 

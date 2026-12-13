@@ -1339,6 +1339,7 @@ def test_prune_never_deletes_the_protected_drafts_or_history(tmp_path: Path) -> 
     (song_dir / "history" / "1" / "old.wav").write_bytes(b"old")
     (song_dir / "records" / "not-a-record").mkdir()
     song.point_latest(PRUNE_KEYS[0])
+    age_records(song, PRUNE_KEYS)  # Pointing `latest` made the record newest; make it oldest again.
 
     with song.lock():
         assert song.prune_records(2, song.latest_key()) == [PRUNE_KEYS[1]]

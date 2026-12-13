@@ -174,6 +174,48 @@ def test_the_wav_decoder_refuses_unreadable_files(tmp_path: Path) -> None:
             decoder.decode(path)
 
 
+def write_pcm16(path: Path, audio: np.ndarray) -> Path:
+    with WriteableAudioFile(  # ty: ignore[no-matching-overload]
+        str(path), samplerate=SAMPLE_RATE, num_channels=audio.shape[0], bit_depth=16
+    ) as output:
+        output.write(audio.astype(np.float32))
+    return path
+
+
+@pytest.mark.parametrize("pcm16", [False, True], ids=["float32", "pcm16"])
+def test_the_wav_decoder_refuses_a_truncated_file(tmp_path: Path, pcm16: bool) -> None:
+    writer = write_pcm16 if pcm16 else write_wav
+    path = truncate_to(writer(tmp_path / "clip.wav", constant(0.1, SAMPLE_RATE)), 0.6)
+    decoder = WavDecoder()
+
+    with pytest.raises(AudioFileError, match="shorter than its audio data"):
+        decoder.probe(path)
+    with pytest.raises(AudioFileError, match="shorter than its audio data"):
+        decoder.decode(path)
+
+
+def truncate_to(path: Path, fraction: float) -> Path:
+    path.write_bytes(path.read_bytes()[: int(path.stat().st_size * fraction)])
+    return path
+
+
+def test_the_wav_decoder_accepts_a_complete_pcm16_file(tmp_path: Path) -> None:
+    path = write_pcm16(tmp_path / "clip.wav", constant(0.1))
+
+    assert WavDecoder().probe(path) == AudioInfo(SAMPLE_RATE, 2, FRAMES)
+    assert WavDecoder().decode(path).samples.shape == (2, FRAMES)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_the_wav_decoder_refuses_non_finite_samples(tmp_path: Path, bad: float) -> None:
+    audio = constant(0.1)
+    audio[0, 5] = bad
+    path = write_wav(tmp_path / "clip.wav", audio)
+
+    with pytest.raises(AudioFileError, match="NaN or infinity"):
+        WavDecoder().decode(path)
+
+
 def test_the_wav_decoder_factory_takes_no_options() -> None:
     assert isinstance(create_decoder({}, cast("AdapterContext", None)), WavDecoder)
     with pytest.raises(ConfigError):

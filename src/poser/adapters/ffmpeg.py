@@ -87,7 +87,7 @@ class FfmpegDecoder:
         total = 0
         expired = threading.Event()
         with tempfile.TemporaryFile() as errors:
-            process = self._start(path, errors)
+            process = self._start(path, rate, channels, errors)
             stdout = cast("IO[bytes]", process.stdout)  # `_start` pipes it.
 
             def expire() -> None:
@@ -117,7 +117,7 @@ class FfmpegDecoder:
         rate, channels = self._stream(path)
         try:
             completed = subprocess.run(
-                self._decode_command(path),
+                self._decode_command(path, rate, channels),
                 capture_output=True,
                 timeout=DECODE_TIMEOUT_S * self._patience,
                 check=False,
@@ -139,16 +139,23 @@ class FfmpegDecoder:
         except ValueError as error:
             raise AudioFileError(f"cannot read {path.name}: {error}") from error
 
-    def _decode_command(self, path: Path) -> list[str]:
+    def _decode_command(self, path: Path, rate: int, channels: int) -> list[str]:
+        # The absolute path keeps a relative name with a colon from reading as a protocol URL,
+        # and `-ac` and `-ar` pin the output to the layout the probe reported, so a file whose
+        # layout changes midway cannot be read back at the wrong channel count.
         return [
             str(self._ffmpeg),
             "-nostdin",
             "-v",
             "error",
             "-i",
-            str(path),
+            str(path.absolute()),
             "-map",
             "0:a:0",
+            "-ac",
+            str(channels),
+            "-ar",
+            str(rate),
             "-f",
             "f32le",
             "-acodec",
@@ -156,10 +163,12 @@ class FfmpegDecoder:
             "-",
         ]
 
-    def _start(self, path: Path, errors: IO[bytes]) -> subprocess.Popen[bytes]:
+    def _start(
+        self, path: Path, rate: int, channels: int, errors: IO[bytes]
+    ) -> subprocess.Popen[bytes]:
         try:
             return subprocess.Popen(
-                self._decode_command(path), stdout=subprocess.PIPE, stderr=errors
+                self._decode_command(path, rate, channels), stdout=subprocess.PIPE, stderr=errors
             )
         except OSError as error:
             raise AudioFileError(f"cannot run ffmpeg: {error}") from error
@@ -201,7 +210,7 @@ class FfmpegDecoder:
             "-of",
             "json",
             "-i",
-            str(path),
+            str(path.absolute()),
         ]
         text = self._run(command, PROBE_TIMEOUT_S, f"ffprobe on {path.name}")
         try:

@@ -1284,7 +1284,9 @@ class SongStore(Protocol):
         ...
 
     def point_latest(self, record_key: str) -> None:
-        """Make `latest` link to the published record with this key. The caller holds the lock."""
+        """Make `latest` link to the published record with this key, and make that record the
+        newest, as `newest_record_key` and `prune_records` order records. The caller holds the
+        lock."""
         ...
 
     def clear_latest(self) -> None:
@@ -1292,8 +1294,9 @@ class SongStore(Protocol):
         ...
 
     def newest_record_key(self) -> str | None:
-        """The key of the most recently written keyed record, ordered as `prune_records` orders
-        them (directory mtime, ties broken by key), or None when the song holds none."""
+        """The key of the most recent keyed record -- the last one published or pointed at by
+        `point_latest` -- ordered as `prune_records` orders them (directory mtime, ties broken
+        by key), or None when the song holds none."""
         ...
 
     def prune_records(self, keep: int, protected: str | None = None) -> list[str]:
