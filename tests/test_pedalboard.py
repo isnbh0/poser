@@ -106,6 +106,7 @@ from poser.core.ports import (
     ResolvedSound,
     SoundFailure,
     UnsupportedPlatformError,
+    Voices,
 )
 from poser.core.rendering import RENDER_ATTEMPTS
 from poser.core.song import Note
@@ -115,7 +116,7 @@ from poser.core.watching import TimedOut, Watch, Watcher, timed_out_detail
 
 SERUM = Identifier("serum")
 FORMATS: dict[Suffix, PresetFormat] = {fmt.suffix: fmt for fmt in PRESET_FORMATS.values()}
-PERFORMANCE = Performance(100, (Control(0, 74, 33), NoteOn(0, 60, 37), NoteOff(50, 60)))
+PERFORMANCE = Performance(100, (Control(0, 74, 33), NoteOn(0, 0, 60, 37), NoteOff(50, 0)))
 PERFORMANCE_S = PERFORMANCE.samples / SAMPLE_RATE
 
 
@@ -1244,8 +1245,14 @@ def test_the_factories_pass_the_context_s_patience_and_the_default_limits(
     ]
 
 
-def test_the_instrument_s_adapter_version_is_6(tmp_path: Path) -> None:
-    assert make_instrument(tmp_path).adapter_version == "6"
+def test_the_instrument_s_adapter_version_is_7(tmp_path: Path) -> None:
+    assert make_instrument(tmp_path).adapter_version == "7"
+
+
+def test_the_instrument_resolves_per_pitch_sounds_without_expressions(tmp_path: Path) -> None:
+    sound = resolved(make_instrument(tmp_path), None)
+    assert sound.voices is Voices.PER_PITCH
+    assert sound.expressions == frozenset()
 
 
 @pytest.mark.parametrize("kind", ["instrument", "effect", "group"])
@@ -1530,7 +1537,7 @@ def test_every_message_time_truncates_to_its_sample() -> None:
     changes = (Change(beat, 1, i + 1) for i, beat in enumerate(beats))
     track = cc_track(Change(0, 1, 0), *changes, notes=notes)
 
-    messages = performance_messages(performed(track).events, 0)
+    messages = performance_messages(performed(track).events, 0, {})
     samples = {(m.dict()["type"], pedalboard_sample(m.dict()["time"])) for m in messages}
 
     assert {("note_on", k) for k in (27, 49, 54, 61, 98, 12345)} <= samples
@@ -1539,7 +1546,7 @@ def test_every_message_time_truncates_to_its_sample() -> None:
 
 def test_messages_carry_every_event_field_in_order() -> None:
     # mido sets message fields dynamically, so they are read through `dict()`.
-    fields = [m.dict() for m in performance_messages(PERFORMANCE.events, 0)]
+    fields = [m.dict() for m in performance_messages(PERFORMANCE.events, 0, {})]
 
     assert [(f["type"], f["channel"]) for f in fields] == [
         ("control_change", 0),
@@ -1550,6 +1557,56 @@ def test_messages_carry_every_event_field_in_order() -> None:
     assert (fields[1]["note"], fields[1]["velocity"]) == (60, 37)
     assert fields[2]["note"] == 60
     assert [pedalboard_sample(f["time"]) for f in fields] == [0, 0, 50]
+
+
+def test_a_note_off_sends_the_note_its_voice_started() -> None:
+    events = (
+        NoteOn(0, 0, 57, 100),
+        NoteOn(0, 1, 64, 90),
+        NoteOff(10, 1),
+        NoteOff(20, 0),
+    )
+    voice_notes: dict[int, int] = {}
+    fields = [m.dict() for m in performance_messages(events, 0, voice_notes)]
+
+    assert [(f["type"], f["note"]) for f in fields] == [
+        ("note_on", 57),
+        ("note_on", 64),
+        ("note_off", 64),
+        ("note_off", 57),
+    ]
+    assert voice_notes == {}
+
+
+def test_a_voice_started_in_one_call_ends_in_a_later_one() -> None:
+    first = performance_messages((NoteOn(5, 0, 57, 100),), 0, voice_notes := {})
+    second = performance_messages((NoteOff(CHUNK + 5, 0),), CHUNK, voice_notes)
+
+    assert [m.dict()["type"] for m in first] == ["note_on"]
+    assert [(m.dict()["type"], m.dict()["note"]) for m in second] == [("note_off", 57)]
+
+
+def test_a_render_spanning_calls_releases_each_voice_s_note(loader: "FakeLoader") -> None:
+    plugin = FakePlugin()
+    loader.queue.append(plugin)
+    performance = Performance(
+        2 * CHUNK + 100,
+        (
+            NoteOn(0, 0, 57, 100),
+            NoteOn(CHUNK - 1, 1, 64, 90),
+            NoteOff(CHUNK, 0),
+            NoteOff(2 * CHUNK + 5, 1),
+        ),
+    )
+
+    render_fresh("/S.vst3", None, None, performance, ignore, batched=False)
+
+    played = [
+        (kind, cast("dict[str, int]", fields)["note"])
+        for messages, _, _ in plugin.calls
+        for kind, fields in message_values(messages)
+    ]
+    assert played == [("note_on", 57), ("note_on", 64), ("note_off", 57), ("note_off", 64)]
 
 
 def test_render_duration_gives_exactly_the_samples_for_every_span_length() -> None:
@@ -1568,8 +1625,11 @@ def test_every_batched_message_offset_truncates_to_its_sample() -> None:
     times = ((offsets + 0.5) / SAMPLE_RATE).astype(np.float32)
 
     assert np.array_equal((times * np.float32(SAMPLE_RATE)).astype(np.int64), offsets)
-    events = (NoteOn(int(offset), 60, 100) for offset in (1, CHUNK, MAX_CALL_SAMPLES))
-    messages = performance_messages(events, 0)
+    events = (
+        NoteOn(int(offset), voice, 60, 100)
+        for voice, offset in enumerate((1, CHUNK, MAX_CALL_SAMPLES))
+    )
+    messages = performance_messages(events, 0, {})
 
     assert [pedalboard_sample(m.dict()["time"]) for m in messages] == [1, CHUNK, MAX_CALL_SAMPLES]
 
@@ -1954,7 +2014,7 @@ def test_render_fresh_renders_the_new_instance_without_a_reset(
     }
     assert state == b"state"
     assert message_values(messages) == message_values(
-        list(performance_messages(PERFORMANCE.events, 0))
+        list(performance_messages(PERFORMANCE.events, 0, {}))
     )
     assert kwargs == {
         "duration": render_duration_s(PERFORMANCE.samples),
@@ -2159,7 +2219,7 @@ def test_capture_job_previews_the_captured_state_on_a_new_instance(
     assert prime_messages == []
     assert prime_state == EDITED
     assert message_values(messages) == message_values(
-        list(performance_messages(PERFORMANCE.events, 0))
+        list(performance_messages(PERFORMANCE.events, 0, {}))
     )
     assert state == EDITED
     assert editor_alive == [False, False]
@@ -3179,17 +3239,17 @@ STRADDLING = Performance(
     2 * CHUNK + 700,
     (
         Control(0, 74, 10),
-        NoteOn(0, 60, 100),
+        NoteOn(0, 0, 60, 100),
         Control(CHUNK - 1, 74, 40),
-        NoteOn(CHUNK - 1, 64, 90),
-        NoteOff(CHUNK, 60),
+        NoteOn(CHUNK - 1, 1, 64, 90),
+        NoteOff(CHUNK, 0),
         Control(CHUNK, 74, 70),
-        NoteOn(CHUNK + 300, 67, 80),
-        NoteOff(2 * CHUNK - 1, 64),
+        NoteOn(CHUNK + 300, 2, 67, 80),
+        NoteOff(2 * CHUNK - 1, 1),
         Control(2 * CHUNK, 74, 100),
-        NoteOff(2 * CHUNK + 5, 67),
-        NoteOn(2 * CHUNK + 6, 72, 60),
-        NoteOff(2 * CHUNK + 699, 72),
+        NoteOff(2 * CHUNK + 5, 2),
+        NoteOn(2 * CHUNK + 6, 3, 72, 60),
+        NoteOff(2 * CHUNK + 699, 3),
     ),
 )
 
@@ -3200,13 +3260,15 @@ def test_every_event_is_in_exactly_one_chunk_at_its_chunk_relative_time() -> Non
     assert [(start, end) for start, end, _ in chunks] == render_chunks(STRADDLING.samples)
     assert [event for _, _, events in chunks for event in events] == list(STRADDLING.events)
     assert [len(events) for _, _, events in chunks] == [4, 4, 4]
+    voice_notes: dict[int, int] = {}  # One map for the performance, across its chunks.
     for start, end, events in chunks:
         assert all(start <= event.sample < end for event in events)
-        messages = performance_messages(events, start)
+        before = dict(voice_notes)
+        messages = performance_messages(events, start, voice_notes)
         assert [pedalboard_sample(m.dict()["time"]) for m in messages] == [
             event.sample - start for event in events
         ]
-        whole = performance_messages(events, 0)
+        whole = performance_messages(events, 0, before)
         # Only the time depends on where the chunk starts.
         assert [m.dict() | {"time": 0} for m in messages] == [m.dict() | {"time": 0} for m in whole]
 
@@ -3218,14 +3280,14 @@ SPREAD = Performance(
     2 * MAX_CALL_SAMPLES + 700,
     (
         Control(0, 74, 10),
-        NoteOn(0, 60, 100),
+        NoteOn(0, 0, 60, 100),
         Control(CHUNK - 1, 74, 40),
-        NoteOn(CHUNK - 1, 64, 90),
-        NoteOff(CHUNK, 60),
-        NoteOff(2 * CHUNK - 1, 64),
-        NoteOn(MAX_CALL_SAMPLES - SAMPLE_RATE, 67, 80),
-        NoteOn(MAX_CALL_SAMPLES, 72, 110),
-        NoteOff(MAX_CALL_SAMPLES + 700, 67),
+        NoteOn(CHUNK - 1, 1, 64, 90),
+        NoteOff(CHUNK, 0),
+        NoteOff(2 * CHUNK - 1, 1),
+        NoteOn(MAX_CALL_SAMPLES - SAMPLE_RATE, 2, 67, 80),
+        NoteOn(MAX_CALL_SAMPLES, 3, 72, 110),
+        NoteOff(MAX_CALL_SAMPLES + 700, 2),
         Control(2 * MAX_CALL_SAMPLES + 699, 74, 90),
     ),
 )
@@ -3279,7 +3341,7 @@ def test_a_batched_render_equals_one_call(loader: FakeLoader) -> None:
 
     audio = render_fresh("/S.vst3", None, None, SPREAD, ignore)
     one_call = single(
-        [*performance_messages(SPREAD.events, 0)],
+        [*performance_messages(SPREAD.events, 0, {})],
         # One call over the whole performance, which `render_fresh` never makes.
         duration=(SPREAD.samples + 0.5) / SAMPLE_RATE,
         reset=False,
@@ -3315,7 +3377,7 @@ def test_adjacent_eventful_chunks_join_one_call(loader: FakeLoader) -> None:
     assert plugin.calls[0][1]["duration"] == render_duration_s(STRADDLING.samples)
     # One call carries all of it, so the events' offsets are their absolute samples.
     assert message_values(plugin.calls[0][0]) == message_values(
-        performance_messages(STRADDLING.events, 0)
+        performance_messages(STRADDLING.events, 0, {})
     )
     assert isinstance(audio, np.ndarray)
     assert audio.shape == (2, STRADDLING.samples)
@@ -3329,7 +3391,7 @@ def test_an_eventful_prefix_and_an_event_free_tail_render_as_the_expected_calls(
     ceil(rest / MAX_CALL_SAMPLES) calls."""
     plugin = FakePlugin()
     loader.queue.append(plugin)
-    events = tuple(NoteOn(chunk * CHUNK, 60, 100) for chunk in range(5))
+    events = tuple(NoteOn(chunk * CHUNK, chunk, 60, 100) for chunk in range(5))
     performance = Performance(186 * CHUNK, events)
     tail_chunks = 186 - 5
 

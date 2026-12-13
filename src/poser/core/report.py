@@ -16,10 +16,11 @@ from poser.core.automation import OFF, Gain, Lane, Shape, is_shape
 from poser.core.graph import NODE_KINDS, Graph, NodeKind
 from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.meter import Stretch
+from poser.core.performance import Truncation
 from poser.core.rules import plain_number, span_problems
 from poser.core.song import is_int, is_number
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
-from poser.core.timeline import Beats, position_to_data
+from poser.core.timeline import Beats, abs_seconds, position_to_data
 
 MIX_NAME = "mix"
 
@@ -386,6 +387,114 @@ class MixReport:
         object.__setattr__(self, "defects", _members("MixReport", "defects", self.defects, Defect))
 
 
+@dataclass(frozen=True)
+class TruncationFinding:
+    """A note a `per_pitch` sound cut short, or dropped, because a later note of its pitch
+    started while it sounded. It is a finding, not a defect: it never fails a render or an
+    analysis.
+
+    `at` is where the earlier note starts, as the song places it: a number of beats, or position
+    text such as `"2.5s"`, as a gain point's `at` is. `cut_at` is where the later note starts, in
+    the same form; it equals `at` when both notes start together and the earlier note is dropped.
+    `samples_removed` counts from the note's end, or from the render's end for a note that had
+    none, and `expressions_removed` counts the expression events that fell after the note's new
+    end.
+    """
+
+    node: str
+    pitch: float
+    at: float | str
+    cut_at: float | str
+    samples_removed: int
+    expressions_removed: int
+
+    def __post_init__(self) -> None:
+        _key("TruncationFinding", "node", self.node)
+        _finite("TruncationFinding", "pitch", self.pitch)
+        for name in ("at", "cut_at"):
+            value = getattr(self, name)
+            if not (is_number(value) or (isinstance(value, str) and value)):
+                raise ValueError(
+                    f"TruncationFinding.{name} must be a number or text, got {value!r}"
+                )
+        for name in ("samples_removed", "expressions_removed"):
+            value = getattr(self, name)
+            if not (is_int(value) and value >= 0):
+                raise ValueError(
+                    f"TruncationFinding.{name} must be an integer of at least 0, got {value!r}"
+                )
+
+
+def truncation_finding(node: str, truncation: Truncation) -> TruncationFinding:
+    """Return the finding a node's truncation makes."""
+    return TruncationFinding(
+        node,
+        truncation.pitch,
+        position_to_data(truncation.at),
+        position_to_data(truncation.cut_at),
+        truncation.samples_removed,
+        truncation.expressions_removed,
+    )
+
+
+def _position_label(at: float | str) -> str:
+    return f"beat {at}" if is_number(at) else repr(at)
+
+
+def truncation_text(finding: TruncationFinding) -> str:
+    """Return a finding as one line, such as `lead: shortened the note at pitch 57 at beat 0 to
+    end at beat 2, where a later note of its pitch starts; removed 28800 samples (0.600 s) and 0
+    expression events`. A dropped note reads `dropped the note at pitch 57 at beat 0, which a
+    later note of its pitch starts with`."""
+    at = _position_label(finding.at)
+    if finding.cut_at == finding.at:
+        what = f"dropped the note at pitch {finding.pitch} at {at}, which a later note of its "
+        what += "pitch starts with"
+    else:
+        cut = _position_label(finding.cut_at)
+        what = (
+            f"shortened the note at pitch {finding.pitch} at {at} to end at {cut}, where a "
+            "later note of its pitch starts"
+        )
+    seconds = abs_seconds(finding.samples_removed)
+    return (
+        f"{finding.node}: {what}; removed {finding.samples_removed} samples ({seconds:.3f} s) "
+        f"and {finding.expressions_removed} expression events"
+    )
+
+
+def truncation_to_data(finding: TruncationFinding) -> dict[str, JsonValue]:
+    return {
+        "node": finding.node,
+        "pitch": finding.pitch,
+        "at": finding.at,
+        "cut_at": finding.cut_at,
+        "samples_removed": finding.samples_removed,
+        "expressions_removed": finding.expressions_removed,
+    }
+
+
+TRUNCATION_KEYS = {"node", "pitch", "at", "cut_at", "samples_removed", "expressions_removed"}
+
+
+def _truncation_from_data(data: JsonValue) -> TruncationFinding:
+    fields = _exact_fields("truncation", data, TRUNCATION_KEYS)
+    return TruncationFinding(
+        cast("str", fields["node"]),
+        cast("float", fields["pitch"]),
+        cast("float | str", fields["at"]),
+        cast("float | str", fields["cut_at"]),
+        cast("int", fields["samples_removed"]),
+        cast("int", fields["expressions_removed"]),
+    )
+
+
+def _truncations_from_data(data: JsonValue) -> tuple[TruncationFinding, ...]:
+    if not isinstance(data, list):
+        raise ValueError(f"truncations must be a list, got {data!r}")
+    return tuple(_truncation_from_data(item) for item in data)
+
+
 def _spans(owner: str, spans: object, nodes: Iterable[object], mix: object = None) -> None:
     """Check a report's spans, and that every measured level list has one level per span."""
     count = len(_members(owner, "spans", spans, LevelSpan))
@@ -429,9 +538,15 @@ class CompleteReport:
     nodes: tuple[AnalyzedNode, ...]
     mix: MixReport
     reused: bool = False
+    truncations: tuple[TruncationFinding, ...] = ()
 
     def __post_init__(self) -> None:
         _identity("CompleteReport", self.song, self.song_sha256)
+        object.__setattr__(
+            self,
+            "truncations",
+            _members("CompleteReport", "truncations", self.truncations, TruncationFinding),
+        )
         _key("CompleteReport", "record_key", self.record_key)
         _key("CompleteReport", "mix_key", self.mix_key)
         if not isinstance(self.reused, bool):
@@ -458,9 +573,15 @@ class IncompleteReport:
     song_sha256: str
     spans: tuple[LevelSpan, ...]
     nodes: tuple[MeasuredNode | UnrenderedNode | UnplannedNode, ...]
+    truncations: tuple[TruncationFinding, ...] = ()
 
     def __post_init__(self) -> None:
         _identity("IncompleteReport", self.song, self.song_sha256)
+        object.__setattr__(
+            self,
+            "truncations",
+            _members("IncompleteReport", "truncations", self.truncations, TruncationFinding),
+        )
         _key("IncompleteReport", "record_key", self.record_key)
         nodes = _members("IncompleteReport", "nodes", self.nodes, _Node)
         if any(isinstance(node, AnalyzedNode) for node in nodes):
@@ -546,6 +667,7 @@ def report_to_data(report: Report) -> JsonValue:
     data = _report_scalars_to_data(report)
     data["spans"] = [_span_to_data(span) for span in report.spans]
     data["nodes"] = [_node_to_data(node) for node in report.nodes]
+    data["truncations"] = [truncation_to_data(finding) for finding in report.truncations]
     if isinstance(report, CompleteReport):
         data["mix"] = _mix_to_data(report.mix)
     return data
@@ -559,9 +681,18 @@ COMPLETE_REPORT_KEYS = {
     "song_sha256",
     "spans",
     "nodes",
+    "truncations",
     "mix",
 }
-INCOMPLETE_REPORT_KEYS = {"status", "song", "record_key", "song_sha256", "spans", "nodes"}
+INCOMPLETE_REPORT_KEYS = {
+    "status",
+    "song",
+    "record_key",
+    "song_sha256",
+    "spans",
+    "nodes",
+    "truncations",
+}
 MEASUREMENT_KEYS = {"peak_dbfs", "integrated_lufs", "clipped_samples", "bands_db", "span_dbfs"}
 MIX_KEYS = {"path", "measurements", "spectrogram", "defects"}
 _NODE_BASE_KEYS = {"name", "kind", "upstream", "gain", "status"}
@@ -710,6 +841,7 @@ def report_from_data(data: JsonValue) -> Report:
                 )
             ),
             _mix_from_data(fields["mix"]),
+            truncations=_truncations_from_data(fields["truncations"]),
         )
     if status == "incomplete":
         fields = _exact_fields("report", data, INCOMPLETE_REPORT_KEYS)
@@ -726,6 +858,7 @@ def report_from_data(data: JsonValue) -> Report:
                     ),
                 )
             ),
+            _truncations_from_data(fields["truncations"]),
         )
     raise ValueError(f"a report's status must be complete or incomplete, got {status!r}")
 

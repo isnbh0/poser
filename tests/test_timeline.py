@@ -461,28 +461,28 @@ def test_a_controller_change_counts_as_an_event() -> None:
     assert song.timeline.frames == 4 * 24000 + 2 * SAMPLE_RATE
 
 
-GOLDEN_UNIT_KEY = "a9a3c8ca79afaff06235502cc26769c68a9d3b14abcec93f341d0bebd12b084c"
+GOLDEN_UNIT_KEY = "78eeb6d2f27f22533edbe5ef50b5a37f764b76a6a20ceed92f27be59bce2ba1f"
 GOLDEN_PERFORMANCE: JsonValue = {
     "samples": 211200,
     "events": [
         ["cc", 0, 1, 0],
         ["cc", 0, 7, 64],
         ["cc", 3600, 1, 1],
-        ["on", 8640, 60, 100],
+        ["on", 8640, 0, 60, 100],
         ["cc", 10800, 1, 2],
         ["cc", 18000, 1, 3],
         ["cc", 25200, 1, 4],
         ["cc", 32400, 1, 5],
         ["cc", 39600, 1, 6],
-        ["on", 43200, 64, 90],
-        ["off", 44640, 60],
+        ["on", 43200, 1, 64, 90],
+        ["off", 44640, 0],
         ["cc", 46800, 1, 7],
         ["cc", 54000, 1, 8],
-        ["off", 57600, 64],
+        ["off", 57600, 1],
         ["cc", 61200, 1, 9],
         ["cc", 68400, 1, 10],
-        ["on", 86400, 67, 80],
-        ["off", 115200, 67],
+        ["on", 86400, 2, 67, 80],
+        ["off", 115200, 2],
     ],
 }
 

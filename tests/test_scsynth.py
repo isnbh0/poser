@@ -128,14 +128,14 @@ def resolve(instrument: ScsynthInstrument) -> ResolvedSound:
 def render_failure(instrument: ScsynthInstrument, tmp_path: Path) -> object:
     """Render one two-note song on the demo sound and return the failure, if any."""
     resolved = resolve(instrument)
-    performance = performance_of(NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 4, 60))
+    performance = performance_of(NoteOn(0, 0, 60, 100), NoteOff(SAMPLE_RATE // 4, 0))
     return instrument.render(RenderRequest(resolved, performance, tmp_path / "stem.npy"))
 
 
 def render_ok(instrument: ScsynthInstrument, tmp_path: Path, path: str = "stem.npy") -> Audio:
     """Render the two-note song and return the exact stem."""
     resolved = resolve(instrument)
-    performance = performance_of(NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 4, 60))
+    performance = performance_of(NoteOn(0, 0, 60, 100), NoteOff(SAMPLE_RATE // 4, 0))
     assert instrument.render(RenderRequest(resolved, performance, tmp_path / path)) is None
     audio = read_raw_audio(tmp_path / path, performance.samples)
     assert isinstance(audio, Audio)
@@ -200,12 +200,12 @@ def score_events() -> tuple[Performance, dict[str, object]]:
     """Two same-pitch notes overlapping, a mapped CC, an unmapped CC, and a late CC."""
     return (
         performance_of(
-            NoteOn(0, 60, 100),
+            NoteOn(0, 0, 60, 100),
             Control(10, 1, 64),
-            NoteOn(20, 60, 90),
+            NoteOn(20, 1, 60, 90),
             Control(30, 7, 10),  # CC 7 has no entry in the demo meta.
-            NoteOff(40, 60),
-            NoteOff(50, 60),
+            NoteOff(40, 1),
+            NoteOff(50, 0),
             Control(60, 1, 100),  # No node is open any more.
         ),
         {"cc": {"1": "brightness"}},
@@ -323,15 +323,15 @@ def test_score_records() -> None:
 
 
 def test_trailing_record_runs_past_the_end() -> None:
-    performance = performance_of(NoteOn(0, 60, 100), samples=SAMPLE_RATE // 2)
+    performance = performance_of(NoteOn(0, 0, 60, 100), samples=SAMPLE_RATE // 2)
     score = decode_score(build_score(DEMO_SYNTHDEF, {}, performance, SAMPLE_RATE))
     last_time, last_messages = score[-1]
     assert last_time == pytest.approx(performance.samples / SAMPLE_RATE + 1)
     assert last_messages == [], "the trailing record is an empty bundle"
 
 
-def test_unmatched_note_off_drops() -> None:
-    performance = performance_of(NoteOff(5, 60))
+def test_a_voice_with_no_note_off_is_never_gated() -> None:
+    performance = performance_of(NoteOn(0, 0, 60, 100))
     score = decode_score(build_score(DEMO_SYNTHDEF, {}, performance, SAMPLE_RATE))
     assert messages_of(score, "/n_set") == []
 
@@ -355,7 +355,7 @@ def test_whole_pitch_score_bytes_are_pinned() -> None:
 
 def test_fractional_pitch_sounds_at_its_exact_frequency() -> None:
     score = decode_score(
-        build_score(DEMO_SYNTHDEF, {}, performance_of(NoteOn(0, 69.5, 100)), SAMPLE_RATE)
+        build_score(DEMO_SYNTHDEF, {}, performance_of(NoteOn(0, 0, 69.5, 100)), SAMPLE_RATE)
     )
     (args,) = messages_of(score, "/s_new")
     expected = 440.0 * 2.0 ** (0.5 / 12.0)
@@ -363,11 +363,40 @@ def test_fractional_pitch_sounds_at_its_exact_frequency() -> None:
     assert expected == pytest.approx(452.893, abs=1e-3)
 
 
-def test_note_off_releases_only_its_exact_pitch() -> None:
-    performance = performance_of(NoteOn(0, 69, 100), NoteOn(10, 69.5, 100), NoteOff(20, 69.5))
+def test_note_off_releases_only_its_voice() -> None:
+    performance = performance_of(
+        NoteOn(0, 0, 69, 100), NoteOn(10, 1, 69.5, 100), NoteOff(20, 1), NoteOff(30, 0)
+    )
     score = decode_score(build_score(DEMO_SYNTHDEF, {}, performance, SAMPLE_RATE))
     assert [args[1] for args in messages_of(score, "/s_new")] == [1000, 1001]
-    assert messages_of(score, "/n_set") == [[1001, "gate", 0.0]]
+    assert messages_of(score, "/n_set") == [[1001, "gate", 0.0], [1000, "gate", 0.0]]
+
+
+def test_overlapping_same_pitch_notes_are_each_released_at_their_own_end() -> None:
+    """Pitch 57 at 43.074 s to 44.710 s and 44.240 s to 44.802 s: each gate closes its own node,
+    in the order the notes end."""
+    first_on, second_on = round(43.074 * SAMPLE_RATE), round(44.240 * SAMPLE_RATE)
+    first_off, second_off = round(44.710 * SAMPLE_RATE), round(44.802 * SAMPLE_RATE)
+    performance = performance_of(
+        NoteOn(first_on, 0, 57, 100),
+        NoteOn(second_on, 1, 57, 100),
+        NoteOff(first_off, 0),
+        NoteOff(second_off, 1),
+        samples=46 * SAMPLE_RATE,
+    )
+    score = decode_score(build_score(DEMO_SYNTHDEF, {}, performance, SAMPLE_RATE))
+    first, second = [args[1] for args in messages_of(score, "/s_new")]
+    assert messages_of(score, "/n_set") == [[first, "gate", 0.0], [second, "gate", 0.0]]
+    gates = [
+        (time_s, args[0])
+        for time_s, messages in score
+        for address, args in messages
+        if address == "/n_set"
+    ]
+    assert gates == [
+        (pytest.approx(first_off / SAMPLE_RATE, abs=0.5 / SAMPLE_RATE), first),
+        (pytest.approx(second_off / SAMPLE_RATE, abs=0.5 / SAMPLE_RATE), second),
+    ]
 
 
 def test_instrument_plays_continuous_pitch(instrument: ScsynthInstrument) -> None:

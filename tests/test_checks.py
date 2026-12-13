@@ -40,11 +40,12 @@ def test_check_pattern_plays_four_half_second_notes() -> None:
     assert pattern.samples == 240000
     note_ons = [event for event in pattern.events if isinstance(event, NoteOn)]
     note_offs = [event for event in pattern.events if isinstance(event, NoteOff)]
-    assert [(e.sample, e.pitch, e.velocity) for e in note_ons] == [
-        (sample, pitch, CHECK_VELOCITY) for sample, pitch in zip(NOTE_ONS, CHECK_NOTES, strict=True)
+    assert [(e.sample, e.voice, e.pitch, e.velocity) for e in note_ons] == [
+        (sample, voice, pitch, CHECK_VELOCITY)
+        for voice, (sample, pitch) in enumerate(zip(NOTE_ONS, CHECK_NOTES, strict=True))
     ]
-    assert [(e.sample, e.pitch) for e in note_offs] == [
-        (sample + NOTE_LENGTH, pitch) for sample, pitch in zip(NOTE_ONS, CHECK_NOTES, strict=True)
+    assert [(e.sample, e.voice) for e in note_offs] == [
+        (sample + NOTE_LENGTH, voice) for voice, sample in enumerate(NOTE_ONS)
     ]
 
 

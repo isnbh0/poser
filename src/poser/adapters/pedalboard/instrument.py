@@ -87,6 +87,7 @@ from poser.core.ports import (
     Scratch,
     SoundFailure,
     SoundListing,
+    Voices,
     WorkerPool,
 )
 from poser.core.sounds import SoundEntry, SoundRef
@@ -249,7 +250,9 @@ class PedalboardInstrument:
         # than 128 seconds may place a message a sample off.
         # 6: batch event-free spans into calls capped by the same float32 models; the audio is
         # unchanged, and stems from 5 re-key once as the declared-code-identity law asks.
-        return "6"
+        # 7: events carry voices and the core truncates same-pitch overlaps for this per_pitch
+        # sound; the note-off now follows its voice's MIDI note.
+        return "7"
 
     @property
     def pitches(self) -> PitchSupport:
@@ -330,7 +333,7 @@ class PedalboardInstrument:
                 "keep": self._config.keep,
             }
         )
-        return ResolvedSound(ref, identity, Json.of({"state": text}))
+        return ResolvedSound(ref, identity, Json.of({"state": text}), voices=Voices.PER_PITCH)
 
     def _job(self, state: str | None) -> dict[str, JsonValue]:
         return {
@@ -474,7 +477,7 @@ class PedalboardEffect:
 
     @property
     def adapter_version(self) -> str:
-        return "1"
+        return "2"
 
     @property
     def guide(self) -> str:

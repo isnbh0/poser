@@ -18,7 +18,10 @@ in single quotes, such as `path = 'C:\Program Files\Common Files\VST3\Synth.vst3
 - Saved sounds are under `saved/`, such as `synth:saved/warm-pad`.
 
 A Pedalboard instrument plays whole MIDI pitches only; a fractional pitch fails as
-`unsupported_pitch`.
+`unsupported_pitch`. A plugin sounds one voice per MIDI note, so when a later note of a pitch
+starts before an earlier one ends, the earlier note is shortened to end where the later one
+starts, or dropped when both start together. `render-song` and `analyze-song` print each
+shortened or dropped note, and the report's `truncations` lists them.
 
 After restoring a preset or saved sound, poser processes one block without MIDI before the
 authored notes, including in saved-sound previews. That preparatory output is discarded; authored

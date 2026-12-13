@@ -10,18 +10,23 @@ from poser.core.audio import SAMPLE_RATE
 from poser.core.performance import (
     Control,
     Event,
+    Expression,
+    ExpressionKind,
     NoteOff,
     NoteOn,
     Performance,
+    Performed,
     PitchProblem,
     PitchSupport,
+    Truncation,
+    Voices,
     perform,
     perform_for,
     performance_from_data,
     performance_to_data,
 )
 from poser.core.song import Note, Song, Track
-from poser.core.timeline import TAIL_S, Beats, Markers, Window
+from poser.core.timeline import TAIL_S, Beats, Markers, Seconds, Window
 
 
 def make_song(*tracks: Track, bpm: float = 120) -> Song:
@@ -40,27 +45,33 @@ def performed(track: Track, song: Song | None = None) -> Performance:
     return perform((song or make_song(track)).graph(), track)
 
 
+def events_of(performance: Performance) -> list[tuple[str, float, int]]:
+    """Return each event's kind, its pitch (a note-off's is its voice's) or controller, and its
+    sample. Expressions are left out."""
+    pitches: dict[int, float] = {}
+    fields: list[tuple[str, float, int]] = []
+    for event in performance.events:
+        match event:
+            case NoteOff(sample=sample, voice=voice):
+                fields.append(("note_off", pitches[voice], sample))
+            case Control(sample=sample, control=control):
+                fields.append(("control_change", control, sample))
+            case NoteOn(sample=sample, voice=voice, pitch=pitch):
+                pitches[voice] = pitch
+                fields.append(("note_on", pitch, sample))
+            case Expression():
+                pass
+    return fields
+
+
 def note_events(track: Track) -> list[tuple[str, float, int]]:
     """Return each note event's kind, pitch, and sample."""
-    return [
-        ("note_on" if isinstance(event, NoteOn) else "note_off", event.pitch, event.sample)
-        for event in performed(track).events
-        if isinstance(event, NoteOn | NoteOff)
-    ]
+    return [field for field in event_fields(track) if field[0] != "control_change"]
 
 
 def event_fields(track: Track) -> list[tuple[str, float, int]]:
     """Return each event's kind, its pitch or controller, and its sample."""
-    fields: list[tuple[str, float, int]] = []
-    for event in performed(track).events:
-        match event:
-            case NoteOff(sample, pitch):
-                fields.append(("note_off", pitch, sample))
-            case Control(sample, control, _):
-                fields.append(("control_change", control, sample))
-            case NoteOn(sample, pitch, _):
-                fields.append(("note_on", pitch, sample))
-    return fields
+    return events_of(performed(track))
 
 
 def events_for(*changes: Change) -> list[tuple[int, int, int]]:
@@ -107,15 +118,15 @@ def test_fixed_beats_follow_song_tempo() -> None:
     slow = perform(make_song(track, bpm=60).graph(), track)
     fast = perform(make_song(track, bpm=120).graph(), track)
 
-    assert slow.events == (NoteOn(48000, 60, 100), NoteOff(144000, 60))
-    assert fast.events == (NoteOn(24000, 60, 100), NoteOff(72000, 60))
+    assert slow.events == (NoteOn(48000, 0, 60, 100), NoteOff(144000, 0))
+    assert fast.events == (NoteOn(24000, 0, 60, 100), NoteOff(72000, 0))
     assert slow.samples == int(5 * SAMPLE_RATE)
     assert fast.samples == int(3.5 * SAMPLE_RATE)
 
 
 def test_note_velocity_reaches_the_event() -> None:
     (on, _) = performed(make_track("lead", Note(0, 60, 1, 37))).events
-    assert on == NoteOn(0, 60, 37)
+    assert on == NoteOn(0, 0, 60, 37)
 
 
 def test_every_track_performs_over_the_song_length_plus_tail() -> None:
@@ -255,15 +266,21 @@ def test_performance_uses_a_controller_change_after_the_last_note() -> None:
 @pytest.mark.parametrize(
     "build",
     [
-        lambda: NoteOff(-1, 60),
-        lambda: NoteOff(0, 128),
-        lambda: NoteOff(True, 60),
-        lambda: NoteOff(0.0, 60),  # ty: ignore[invalid-argument-type]
-        lambda: NoteOn(0, -1, 100),
-        lambda: NoteOn(0, 60, 0),
-        lambda: NoteOn(0, 60, 128),
-        lambda: NoteOn(0, 60, True),
-        lambda: NoteOn(-1, 60, 100),
+        lambda: NoteOff(-1, 0),
+        lambda: NoteOff(0, -1),
+        lambda: NoteOff(True, 0),
+        lambda: NoteOff(0.0, 0),  # ty: ignore[invalid-argument-type]
+        lambda: NoteOn(0, 0, -1, 100),
+        lambda: NoteOn(0, 0, 60, 0),
+        lambda: NoteOn(0, 0, 60, 128),
+        lambda: NoteOn(0, 0, 60, True),
+        lambda: NoteOn(0, -1, 60, 100),
+        lambda: NoteOn(-1, 0, 60, 100),
+        lambda: Expression(-1, 0, ExpressionKind.BEND, 0.0),
+        lambda: Expression(0, -1, ExpressionKind.BEND, 0.0),
+        lambda: Expression(0, 0, ExpressionKind.PRESSURE, 1.5),
+        lambda: Expression(0, 0, ExpressionKind.BEND, 49.0),
+        lambda: Expression(0, 0, ExpressionKind.TIMBRE, True),
         lambda: Control(0, 120, 0),
         lambda: Control(0, -1, 0),
         lambda: Control(0, 1, 128),
@@ -278,25 +295,29 @@ def test_event_constructor_refuses_values_out_of_range(build: Callable[[], objec
 
 
 def test_events_accept_their_bounds() -> None:
-    assert NoteOff(0, 127).pitch == 127
-    assert NoteOn(10**9, 0, 127).velocity == 127
-    assert NoteOn(0, 0, 1).velocity == 1
+    assert NoteOff(0, 127).voice == 127
+    assert NoteOn(10**9, 0, 0, 127).velocity == 127
+    assert NoteOn(0, 0, 0, 1).velocity == 1
     assert Control(0, 119, 127).control == 119
+    assert Expression(0, 0, ExpressionKind.BEND, -48).value == -48.0
+    assert Expression(0, 0, ExpressionKind.TIMBRE, 1).value == 1.0
 
 
 @pytest.mark.parametrize(
     "events",
     [
-        (NoteOn(10, 60, 100), NoteOff(5, 60)),
-        (NoteOn(0, 60, 100), NoteOff(0, 60)),
-        (NoteOn(0, 60, 100), Control(0, 1, 0)),
-        (Control(0, 1, 0), NoteOff(0, 60)),
+        (NoteOn(10, 0, 60, 100), NoteOff(5, 0)),
+        (NoteOn(0, 0, 60, 100), Control(0, 1, 0)),
+        (Control(0, 1, 0), NoteOff(0, 0)),
+        (NoteOn(0, 0, 60, 100), Expression(0, 0, ExpressionKind.BEND, 1.0), Control(0, 1, 0)),
+        (NoteOn(0, 0, 60, 100), Expression(5, 0, ExpressionKind.BEND, 1.0), NoteOff(5, 0)),
     ],
     ids=[
         "later sample first",
-        "note-on before note-off",
         "note-on before control",
         "control before note-off",
+        "expression before control",
+        "expression before note-off",
     ],
 )
 def test_performance_refuses_misordered_events(events: tuple[Event, ...]) -> None:
@@ -305,9 +326,51 @@ def test_performance_refuses_misordered_events(events: tuple[Event, ...]) -> Non
 
 
 def test_performance_accepts_events_ordered_by_sample_then_kind() -> None:
-    events = (NoteOff(0, 60), Control(0, 1, 0), NoteOn(0, 60, 100), NoteOff(99, 60))
+    events = (
+        NoteOn(0, 0, 60, 100),
+        NoteOff(1, 0),
+        Control(1, 1, 0),
+        NoteOn(1, 1, 60, 100),
+        Expression(1, 1, ExpressionKind.PRESSURE, 0.5),
+        NoteOff(99, 1),
+    )
     assert Performance(100, events).events == events
     assert Performance(1, ()).events == ()
+
+
+def test_performance_accepts_a_voice_without_a_note_off() -> None:
+    events = (NoteOn(0, 0, 60, 100), Expression(50, 0, ExpressionKind.TIMBRE, 0.25))
+    assert Performance(100, events).events == events
+
+
+@pytest.mark.parametrize(
+    ("events", "message"),
+    [
+        ((NoteOff(5, 0),), "ends voice 0, which has no note-on"),
+        ((NoteOn(0, 0, 60, 100), NoteOff(5, 1)), "ends voice 1, which has no note-on"),
+        (
+            (NoteOn(0, 0, 60, 100), NoteOff(5, 0), NoteOff(6, 0)),
+            "ends voice 0, which already has a note-off",
+        ),
+        ((NoteOn(0, 0, 60, 100), NoteOn(0, 2, 62, 100)), "starts voice 2, but the next voice is 1"),
+        ((NoteOn(0, 1, 60, 100),), "starts voice 1, but the next voice is 0"),
+        (
+            (Expression(5, 0, ExpressionKind.BEND, 0.0),),
+            "names voice 0, which has no note-on",
+        ),
+        (
+            (NoteOn(0, 0, 60, 100), NoteOff(5, 0), Expression(6, 0, ExpressionKind.BEND, 0.0)),
+            "names voice 0, which is not sounding",
+        ),
+        (
+            (NoteOn(0, 0, 60, 100), NoteOff(5, 0), Expression(5, 0, ExpressionKind.BEND, 0.0)),
+            "names voice 0, which is not sounding",
+        ),
+    ],
+)
+def test_performance_refuses_broken_voice_laws(events: tuple[Event, ...], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        Performance(100, events)
 
 
 @pytest.mark.parametrize(
@@ -316,9 +379,9 @@ def test_performance_accepts_events_ordered_by_sample_then_kind() -> None:
         (0, (), "must be an integer"),
         (True, (), "must be an integer"),
         (10.0, (), "must be an integer"),
-        (100, [NoteOn(0, 60, 100)], "must be a tuple"),
+        (100, [NoteOn(0, 0, 60, 100)], "must be a tuple"),
         (100, ((0, 60),), "must be an event"),
-        (100, (NoteOn(100, 60, 100),), "past the 100 samples"),
+        (100, (NoteOn(100, 0, 60, 100),), "past the 100 samples"),
     ],
 )
 def test_performance_refuses_broken_rules(samples: int, events: object, message: str) -> None:
@@ -331,14 +394,31 @@ def test_performance_refuses_broken_rules(samples: int, events: object, message:
 
 def test_performance_round_trips_through_data_and_json() -> None:
     performance = Performance(
-        240000, (NoteOff(0, 59), Control(0, 1, 0), NoteOn(0, 60, 100), NoteOff(24000, 60))
+        240000,
+        (
+            Control(0, 1, 0),
+            NoteOn(0, 0, 60, 100),
+            NoteOn(100, 1, 64, 90),
+            Expression(100, 1, ExpressionKind.BEND, -1.5),
+            Expression(200, 0, ExpressionKind.PRESSURE, 0.5),
+            Expression(300, 1, ExpressionKind.TIMBRE, 1.0),
+            NoteOff(24000, 0),
+        ),
     )
 
     data = performance_to_data(performance)
 
     assert data == {
         "samples": 240000,
-        "events": [["off", 0, 59], ["cc", 0, 1, 0], ["on", 0, 60, 100], ["off", 24000, 60]],
+        "events": [
+            ["cc", 0, 1, 0],
+            ["on", 0, 0, 60, 100],
+            ["on", 100, 1, 64, 90],
+            ["ex", 100, 1, "bend", -1.5],
+            ["ex", 200, 0, "pressure", 0.5],
+            ["ex", 300, 1, "timbre", 1.0],
+            ["off", 24000, 0],
+        ],
     }
     assert performance_from_data(data) == performance
     assert performance_from_data(json.loads(json.dumps(data))) == performance
@@ -357,20 +437,26 @@ def test_performed_song_round_trips_through_data() -> None:
 @pytest.mark.parametrize(
     "data",
     [
-        {"samples": 100, "events": [["up", 0, 60]]},
+        {"samples": 100, "events": [["up", 0, 0]]},
         {"samples": 100, "events": [["off", 0]]},
-        {"samples": 100, "events": [["on", 0, 60]]},
+        {"samples": 100, "events": [["on", 0, 0, 60]]},
         {"samples": 100, "events": [["cc", 0, 1, 0, 9]]},
         {"samples": 100, "events": [[]]},
         {"samples": 100, "events": ["off"]},
-        {"samples": 100, "events": [["off", 0.0, 60]]},
-        {"samples": 100, "events": [["off", 0, True]]},
+        {"samples": 100, "events": [["on", 0.0, 0, 60, 100]]},
+        {"samples": 100, "events": [["on", 0, 0, 60, True]]},
+        {"samples": 100, "events": [["on", 0, 0, 60, 100], ["off", 5, True]]},
         {"samples": 100, "events": [], "extra": 1},
         {"samples": 100},
         {"samples": "100", "events": []},
         {"samples": 100, "events": {}},
-        {"samples": 100, "events": [["off", 50, 60], ["off", 10, 60]]},
-        {"samples": 100, "events": [["off", 100, 60]]},
+        {"samples": 100, "events": [["on", 0, 0, 60, 100], ["off", 50, 0], ["off", 10, 0]]},
+        {"samples": 100, "events": [["on", 100, 0, 60, 100]]},
+        {"samples": 100, "events": [["off", 5, 0]]},
+        {"samples": 100, "events": [["on", 0, 0, 60, 100], ["ex", 5, 0, "vibrato", 0.5]]},
+        {"samples": 100, "events": [["on", 0, 0, 60, 100], ["ex", 5, 0, "bend"]]},
+        {"samples": 100, "events": [["on", 0, 0, 60, 100], ["ex", 5, 0, "pressure", 2.0]]},
+        {"samples": 100, "events": [["on", 0, 0, 60, 100], ["ex", 5, 1, "bend", 0.0]]},
         [],
         None,
     ],
@@ -383,12 +469,18 @@ def test_performed_song_round_trips_through_data() -> None:
         "event not a list",
         "float field",
         "bool field",
+        "bool voice",
         "extra key",
         "missing key",
         "samples not an int",
         "events not a list",
         "misordered",
         "past the end",
+        "note-off of an unknown voice",
+        "unknown expression kind",
+        "expression too short",
+        "expression out of range",
+        "expression of an unknown voice",
         "not an object",
         "null",
     ],
@@ -402,19 +494,16 @@ def test_malformed_performance_data_raises_value_error(data: object) -> None:
 
 
 def test_note_events_take_a_fractional_pitch_and_store_a_whole_one_as_an_int() -> None:
-    assert NoteOn(0, 60.5, 100).pitch == 60.5
-    assert NoteOff(0, 60.5).pitch == 60.5
-    whole = NoteOn(0, 60.0, 100)
+    assert NoteOn(0, 0, 60.5, 100).pitch == 60.5
+    whole = NoteOn(0, 0, 60.0, 100)
     assert type(whole.pitch) is int
-    assert whole == NoteOn(0, 60, 100)
+    assert whole == NoteOn(0, 0, 60, 100)
 
 
 @pytest.mark.parametrize("pitch", [-1, 128, float("nan"), True])
-def test_note_events_reject_a_pitch_outside_the_numbers_from_0_to_127(pitch: object) -> None:
+def test_note_on_rejects_a_pitch_outside_the_numbers_from_0_to_127(pitch: object) -> None:
     with pytest.raises(ValueError, match="pitch must be a number from 0 to 127"):
-        NoteOn(0, pitch, 100)  # ty: ignore[invalid-argument-type]
-    with pytest.raises(ValueError, match="pitch must be a number from 0 to 127"):
-        NoteOff(0, pitch)  # ty: ignore[invalid-argument-type]
+        NoteOn(0, 0, pitch, 100)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_performance_with_fractional_pitches_round_trips() -> None:
@@ -422,8 +511,7 @@ def test_a_performance_with_fractional_pitches_round_trips() -> None:
     performance = performed(track)
 
     assert performance_from_data(performance_to_data(performance)) == performance
-    pitches = [event.pitch for event in performance.events if isinstance(event, NoteOn | NoteOff)]
-    assert pitches == [60.5, 60.5, 61.25, 61.25]
+    assert [pitch for _, pitch, _ in events_of(performance)] == [60.5, 60.5, 61.25, 61.25]
 
 
 def test_an_integer_performance_serializes_to_the_pinned_literal() -> None:
@@ -438,24 +526,35 @@ def test_an_integer_performance_serializes_to_the_pinned_literal() -> None:
     data = performance_to_data(performed(track))
 
     assert json.dumps(data) == (
-        '{"samples": 114000, "events": [["cc", 0, 1, 10], ["on", 0, 60, 100], '
-        '["off", 12000, 60], ["on", 12000, 62, 90], ["off", 18000, 62]]}'
+        '{"samples": 114000, "events": [["cc", 0, 1, 10], ["on", 0, 0, 60, 100], '
+        '["off", 12000, 0], ["on", 12000, 1, 62, 90], ["off", 18000, 1]]}'
     )
+
+
+PER_PITCH = Voices.PER_PITCH
+PER_NOTE = Voices.PER_NOTE
+
+
+def performed_on(track: Track, voices: Voices, song: Song | None = None) -> Performed:
+    song = song or make_song(track)
+    result = perform_for(song.graph(), track, PitchSupport.CONTINUOUS, voices)
+    assert isinstance(result, Performed), result
+    return result
 
 
 def test_perform_for_refuses_a_fraction_unless_support_is_exactly_continuous() -> None:
     quarter = make_track("lead", Note(0, 60.5, 1, 100))
     song = make_song(quarter)
     # A third-party instrument might declare the plain string; only the enum member plays fractions.
-    assert isinstance(perform_for(song, quarter, "semitones"), PitchProblem)  # ty: ignore[invalid-argument-type]
-    assert isinstance(perform_for(song, quarter, "continuous"), PitchProblem)  # ty: ignore[invalid-argument-type]
+    assert isinstance(perform_for(song, quarter, "semitones", PER_NOTE), PitchProblem)  # ty: ignore[invalid-argument-type]
+    assert isinstance(perform_for(song, quarter, "continuous", PER_NOTE), PitchProblem)  # ty: ignore[invalid-argument-type]
 
 
 def test_perform_for_refuses_a_fraction_only_on_a_semitone_instrument() -> None:
     whole = make_track("lead", Note(0, 60, 1, 100))
     quarter = make_track("lead", Note(2, 64.5, 1, 100), Note(0, 60, 1, 100), Note(1, 60.5, 1, 90))
 
-    problem = perform_for(make_song(quarter).graph(), quarter, PitchSupport.SEMITONES)
+    problem = perform_for(make_song(quarter).graph(), quarter, PitchSupport.SEMITONES, PER_NOTE)
 
     assert problem == PitchProblem(
         "plays only whole MIDI pitches; 2 notes are fractional, first at beat 1 with pitch 60.5"
@@ -466,7 +565,120 @@ def test_perform_for_refuses_a_fraction_only_on_a_semitone_instrument() -> None:
         (quarter, PitchSupport.CONTINUOUS),
     ]:
         song = make_song(track)
-        assert perform_for(song.graph(), track, pitches) == perform(song.graph(), track)
+        assert perform_for(song.graph(), track, pitches, PER_NOTE) == Performed(
+            perform(song.graph(), track), ()
+        )
+
+
+# Voices and same-pitch overlaps
+
+# Pitch 57 at 43.074 s to 44.710 s and 44.240 s to 44.802 s, at 120 bpm.
+OVERLAP = make_track(
+    "lead",
+    Note(at="43.074s", pitch=57, length="1.636s", velocity=100),
+    Note(at="44.240s", pitch=57, length="562ms", velocity=100),
+)
+
+
+def test_per_note_gives_each_overlapping_note_its_own_voice_and_end() -> None:
+    performed = performed_on(OVERLAP, PER_NOTE)
+
+    assert performed.truncations == ()
+    assert performed.performance.events == (
+        NoteOn(round(43.074 * SAMPLE_RATE), 0, 57, 100),
+        NoteOn(round(44.240 * SAMPLE_RATE), 1, 57, 100),
+        NoteOff(round(44.710 * SAMPLE_RATE), 0),
+        NoteOff(round(44.802 * SAMPLE_RATE), 1),
+    )
+
+
+def test_per_pitch_ends_the_earlier_note_where_the_later_one_starts() -> None:
+    performed = performed_on(OVERLAP, PER_PITCH)
+
+    first_on, second_on = round(43.074 * SAMPLE_RATE), round(44.240 * SAMPLE_RATE)
+    first_off, second_off = round(44.710 * SAMPLE_RATE), round(44.802 * SAMPLE_RATE)
+    assert performed.performance.events == (
+        NoteOn(first_on, 0, 57, 100),
+        NoteOff(second_on, 0),
+        NoteOn(second_on, 1, 57, 100),
+        NoteOff(second_off, 1),
+    )
+    assert performed.truncations == (
+        Truncation(
+            pitch=57,
+            at=Seconds(43.074),
+            cut_at=Seconds(44.240),
+            samples_removed=first_off - second_on,
+            expressions_removed=0,
+        ),
+    )
+
+
+def test_per_pitch_drops_an_earlier_note_that_starts_with_a_later_one() -> None:
+    track = make_track("lead", Note(0, 60, 2, 100), Note(0, 60, 1, 90), Note(0, 64, 1, 80))
+
+    performed = performed_on(track, PER_PITCH)
+
+    # The longer note, authored first, has no sound left; the shorter one plays.
+    assert performed.performance.events == (
+        NoteOn(0, 0, 60, 90),
+        NoteOn(0, 1, 64, 80),
+        NoteOff(24000, 0),
+        NoteOff(24000, 1),
+    )
+    assert performed.truncations == (
+        Truncation(
+            pitch=60, at=Beats(0), cut_at=Beats(0), samples_removed=48000, expressions_removed=0
+        ),
+    )
+
+
+def test_per_pitch_truncates_a_note_that_sounds_to_the_render_end() -> None:
+    track = make_track("lead", Note(0, 60, 99, 100), Note(1, 60, 99, 100))
+    song = Song(120, (track,), window=Window(0, 4))
+
+    performed = performed_on(track, PER_PITCH, song)
+
+    assert performed.performance.events == (
+        NoteOn(0, 0, 60, 100),
+        NoteOff(24000, 0),
+        NoteOn(24000, 1, 60, 100),
+    )
+    assert performed.truncations == (
+        Truncation(
+            pitch=60,
+            at=Beats(0),
+            cut_at=Beats(1),
+            samples_removed=performed.performance.samples - 24000,
+            expressions_removed=0,
+        ),
+    )
+
+
+def test_per_pitch_leaves_notes_that_only_touch_and_other_pitches_alone() -> None:
+    track = make_track("lead", Note(0, 60, 1, 100), Note(1, 60, 1, 100), Note(0.5, 62, 1, 100))
+
+    performed = performed_on(track, PER_PITCH)
+
+    assert performed.truncations == ()
+    assert performed.performance == performed_on(track, PER_NOTE).performance
+
+
+def test_voices_number_notes_by_start_then_pitch_then_authored_order() -> None:
+    track = make_track(
+        "lead", Note(1, 60, 1, 100), Note(0, 64, 1, 100), Note(0, 62, 1, 100), Note(0, 62, 2, 99)
+    )
+
+    performance = performed_on(track, PER_NOTE).performance
+
+    assert [
+        (e.voice, e.pitch, e.velocity) for e in performance.events if isinstance(e, NoteOn)
+    ] == [
+        (0, 62, 100),
+        (1, 62, 99),
+        (2, 64, 100),
+        (3, 60, 100),
+    ]
 
 
 # Positions: events fall relative to the render start
@@ -481,9 +693,9 @@ def test_a_note_at_a_marker_plays_at_the_marker() -> None:
     track = make_track("lead", Note(at="slam + 250ms", pitch=60, length=1, velocity=100))
     song = Song(120, (track,), markers=Markers({"slam": 2}))
     performance = performed(track, song)
-    assert [(e.sample, e.pitch) for e in performance.events if isinstance(e, NoteOn | NoteOff)] == [
-        (48000 + 12000, 60),
-        (48000 + 12000 + 24000, 60),
+    assert events_of(performance) == [
+        ("note_on", 60, 48000 + 12000),
+        ("note_off", 60, 48000 + 12000 + 24000),
     ]
 
 
@@ -491,10 +703,7 @@ def test_events_are_relative_to_the_render_start() -> None:
     track = make_track("lead", Note(at=-1, pitch=60, length=2, velocity=100))
     song = Song(120, (track,), window=Window(0, 4))
     performance = performed(track, song)
-    assert [(e.sample, e.pitch) for e in performance.events if isinstance(e, NoteOn | NoteOff)] == [
-        (0, 60),
-        (48000, 60),
-    ]
+    assert events_of(performance) == [("note_on", 60, 0), ("note_off", 60, 48000)]
     assert performance.samples == 24000 + 4 * 24000
 
 
@@ -502,10 +711,7 @@ def test_a_preroll_shifts_every_event_later() -> None:
     track = make_track("lead", Note(at=0, pitch=60, length=1, velocity=100))
     song = Song(120, (track,), preroll=Beats(2))
     performance = performed(track, song)
-    assert [(e.sample, e.pitch) for e in performance.events if isinstance(e, NoteOn | NoteOff)] == [
-        (48000, 60),
-        (72000, 60),
-    ]
+    assert events_of(performance) == [("note_on", 60, 48000), ("note_off", 60, 72000)]
 
 
 def test_a_note_still_sounding_at_the_render_end_gets_no_note_off() -> None:

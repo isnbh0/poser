@@ -70,6 +70,7 @@ from poser.core.report import (
     report_to_data,
     silent_defects,
     span_dbfs,
+    truncation_finding,
 )
 from poser.core.session import restore_latest, song_session
 from poser.core.statuses import UnrenderedStatus
@@ -295,6 +296,7 @@ def _analyze(
         )
 
     complete = not failures
+    findings = tuple(truncation_finding(str(name), found) for name, found in planned.truncations())
     report: Report
     # The record write is the one stretch that clears `latest`, so it is the one the restore
     # covers: a failure here publishes nothing, and an incomplete analysis leaves only a
@@ -355,10 +357,11 @@ def _analyze(
                     spans,
                     tuple(analyzed),
                     mix_report,
+                    truncations=findings,
                 )
             else:
                 report = IncompleteReport(
-                    song_name, analysis_key, song_sha256, spans, tuple(incomplete)
+                    song_name, analysis_key, song_sha256, spans, tuple(incomplete), findings
                 )
             record.path(REPORT_NAME).write_text(report_json(report), encoding="utf-8", newline="\n")
     except BaseException:

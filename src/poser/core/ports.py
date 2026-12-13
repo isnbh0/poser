@@ -21,6 +21,7 @@ from poser.core.evidence import PitchTally
 from poser.core.graph import Graph, MemberWire
 from poser.core.jsonvalue import Json, JsonValue
 from poser.core.names import Identifier, NodeName, SongId, Suffix
+from poser.core.performance import ExpressionKind, Voices
 from poser.core.piano_roll import PianoRoll
 from poser.core.reading import (
     Agrees,
@@ -433,16 +434,26 @@ class ResolvedSound:
     `identity` is all the core knows of the sound: `sound_key` digests it with the adapter's id
     and version into every render key, so it must cover everything that changes the audio the
     instrument renders for the same request, such as preset bytes and parameters.
+
+    `voices` declares how the sound plays overlapping notes of one pitch: the render plan
+    truncates the earlier note on a `per_pitch` sound and passes overlaps through on a
+    `per_note` one. `expressions` declares the note expressions the sound honors.
     """
 
     ref: SoundRef
     identity: str  # A recipe: equal when the render inputs are equal. Samples may still differ.
     payload: Json  # The instrument's own data for rendering. The core never reads it.
+    voices: Voices = Voices.PER_PITCH
+    expressions: frozenset[ExpressionKind] = frozenset()
 
     def __post_init__(self) -> None:
         _require("ResolvedSound", "ref", self.ref, SoundRef)
         _text("ResolvedSound", "identity", self.identity)
         _require("ResolvedSound", "payload", self.payload, Json)
+        _require("ResolvedSound", "voices", self.voices, Voices)
+        _require("ResolvedSound", "expressions", self.expressions, frozenset)
+        for kind in self.expressions:
+            _require("ResolvedSound", "expressions", kind, ExpressionKind)
 
 
 @dataclass(frozen=True)
@@ -532,6 +543,9 @@ class Instrument(Protocol):
       performance through `perform_for` and fails a track it cannot play as
       `unsupported_pitch`. `Performance` is public, so code outside the render path could still
       build a fractional one.
+    - The `voices` of a sound `resolve` returns says how it plays overlapping notes of one pitch:
+      on `per_pitch`, the plan truncates the earlier note and reports it, so the instrument never
+      sees the overlap; on `per_note`, it receives both notes, each with its own voice.
     - `render` returns in bounded time, whatever the plugin or engine does. The instrument sets
       its own limits, multiplied by the `AdapterContext.patience` its factory received, and stops
       a render that passes them. `poser.core.watching` is the supported way to meet this: a
@@ -576,7 +590,8 @@ class Instrument(Protocol):
         TIMED_OUT a render the instrument stopped under its own limits, which scale with
         `AdapterContext.patience`.
 
-        A `NoteOn` with no later `NoteOff` sounds to the end of the render.
+        A `NoteOn` with no later `NoteOff` sounds to the end of the render. A `NoteOff` names
+        only its voice, so keep a voice-to-note map for the whole performance.
 
         The core renders a performance again when its first note comes out silent, with a higher
         `request.attempt`. An instrument may take more care on a later attempt, such as waiting

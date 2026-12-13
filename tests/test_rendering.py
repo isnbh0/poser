@@ -695,7 +695,7 @@ def audio_loud(frames: int, *spans: tuple[int, int]) -> np.ndarray:
 
 
 def one_note(start: int, length: int, frames: int = 48000) -> Performance:
-    return Performance(frames, (NoteOn(start, 60, 90), NoteOff(start + length, 60)))
+    return Performance(frames, (NoteOn(start, 0, 60, 90), NoteOff(start + length, 0)))
 
 
 def test_late_start_measures_the_first_sound_from_the_first_note() -> None:
@@ -713,7 +713,12 @@ def test_late_start_sees_a_lost_first_note_under_later_notes() -> None:
     # The first note holds a second; the second note starts inside it and is the first heard.
     performance = Performance(
         96000,
-        (NoteOn(0, 48, 90), NoteOn(24000, 60, 90), NoteOff(36000, 60), NoteOff(48000, 48)),
+        (
+            NoteOn(0, 0, 48, 90),
+            NoteOn(24000, 1, 60, 90),
+            NoteOff(36000, 1),
+            NoteOff(48000, 0),
+        ),
     )
 
     late = rendering.late_start_s(audio_loud(96000, (24000, 36000)), performance)
@@ -781,7 +786,7 @@ def test_planning_runs_before_the_old_stem_is_discarded(
     setup.render(make_song())
     units = dict(setup.store.state.units)
 
-    def refuse(graph: Graph, timed: object, pitches: PitchSupport) -> None:
+    def refuse(graph: Graph, timed: object, pitches: PitchSupport, sound: object) -> None:
         raise RuntimeError("perform failed")
 
     monkeypatch.setattr(planning, "perform_for", refuse)

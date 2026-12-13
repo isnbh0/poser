@@ -23,6 +23,7 @@ from poser.core.report import (
     MixReport,
     RecordReport,
     Report,
+    TruncationFinding,
     UnplannedNode,
     UnrenderedNode,
     level_spans,
@@ -33,6 +34,7 @@ from poser.core.report import (
     report_to_data,
     silent_defects,
     span_dbfs,
+    truncation_text,
 )
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
@@ -168,6 +170,7 @@ def test_a_complete_report_is_json_in_the_documented_shape() -> None:
             "spectrogram": "images/mix.png",
             "defects": ["clipping"],
         },
+        "truncations": [],
     }
     assert json.loads(json.dumps(data, allow_nan=False)) == data
 
@@ -237,7 +240,45 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
                 "detail": "upstream 'echo' did not render",
             },
         ],
+        "truncations": [],
     }
+
+
+def test_truncation_findings_are_json_and_read_back() -> None:
+    finding = TruncationFinding("lead", 57, "43.074s", "44.240s", 22560, 0)
+    value = replace(complete(), truncations=(finding,))
+
+    data = report_to_data(value)
+
+    assert isinstance(data, dict)
+    assert data["truncations"] == [
+        {
+            "node": "lead",
+            "pitch": 57,
+            "at": "43.074s",
+            "cut_at": "44.240s",
+            "samples_removed": 22560,
+            "expressions_removed": 0,
+        }
+    ]
+    assert report_from_data(data) == value
+    assert truncation_text(finding) == (
+        "lead: shortened the note at pitch 57 at '43.074s' to end at '44.240s', where a later "
+        "note of its pitch starts; removed 22560 samples (0.470 s) and 0 expression events"
+    )
+
+
+def test_a_dropped_note_finding_reads_as_dropped() -> None:
+    finding = TruncationFinding("lead", 57, 0, 0, 28800, 0)
+
+    assert truncation_text(finding) == (
+        "lead: dropped the note at pitch 57 at beat 0, which a later note of its pitch starts "
+        "with; removed 28800 samples (0.600 s) and 0 expression events"
+    )
+    shortened = TruncationFinding("lead", 57, 0, 2, 28800, 0)
+    assert truncation_text(shortened).startswith(
+        "lead: shortened the note at pitch 57 at beat 0 to end at beat 2, where a later note"
+    )
 
 
 def test_an_incomplete_report_needs_a_node_that_is_not_measured() -> None:

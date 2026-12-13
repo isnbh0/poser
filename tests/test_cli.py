@@ -100,6 +100,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "stem": str(stem(workspace, "lead")),
             "detail": None,
             "cached": True,
+            "truncations": [],
         },
         {
             "node": "odd",
@@ -108,6 +109,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "stem": None,
             "detail": "no sound named 'nope'",
             "cached": False,
+            "truncations": [],
         },
         {
             "node": "pad",
@@ -116,6 +118,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "stem": str(stem(workspace, "pad")),
             "detail": None,
             "cached": False,
+            "truncations": [],
         },
     ]
 
@@ -128,7 +131,7 @@ def test_result_data_has_exactly_the_documented_keys(
     render.main([SONG, "--json"])
 
     (data,) = json.loads(out(capsys))
-    assert list(data) == ["node", "status", "peak_dbfs", "stem", "detail", "cached"]
+    assert list(data) == ["node", "status", "peak_dbfs", "stem", "detail", "cached", "truncations"]
 
 
 def test_render_caches_then_force_renders_again(

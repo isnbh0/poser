@@ -40,7 +40,7 @@ from poser.core.graph import (
     Wire,
 )
 from poser.core.names import Identifier, NodeName
-from poser.core.performance import PitchProblem, perform_for
+from poser.core.performance import PitchProblem, Truncation, perform_for
 from poser.core.ports import (
     AudioDecoder,
     AudioFileError,
@@ -290,6 +290,7 @@ class TrackUnit:
     name: NodeName
     input: TrackInput
     resolved: ResolvedInstrument
+    truncations: tuple[Truncation, ...] = ()  # What the sound's voices cut from the notes.
     key: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -441,6 +442,15 @@ class Plan:
         """Return the key of every planned unit."""
         return frozenset(unit.key for unit in self.units if not isinstance(unit, Unplanned))
 
+    def truncations(self) -> tuple[tuple[NodeName, Truncation], ...]:
+        """Return each truncation a planned track made, with its node, in plan order."""
+        return tuple(
+            (unit.name, truncation)
+            for unit in self.units
+            if isinstance(unit, TrackUnit)
+            for truncation in unit.truncations
+        )
+
 
 def plan(graph: Graph, resolutions: Mapping[str, Resolution]) -> Plan:
     """Divide the graph into units in `graph.groups()` order and plan each one.
@@ -511,12 +521,15 @@ def _plan_node(
     audio = tuple(_ref(places, wire, timeline) for wire in wires if wire.kind == "audio")
     match node, resolution:
         case InstrumentNode(), ResolvedInstrument():
-            performance = perform_for(graph, node, resolution.adapter.pitches)
-            if isinstance(performance, PitchProblem):
+            performed = perform_for(
+                graph, node, resolution.adapter.pitches, resolution.resolved.voices
+            )
+            if isinstance(performed, PitchProblem):
                 instrument = parse_sound_ref(node.sound).instrument
-                detail = f"instrument '{instrument}' {performance.detail}"
+                detail = f"instrument '{instrument}' {performed.detail}"
                 return Unplanned((name,), SkipStatus.UNSUPPORTED_PITCH, detail, name)
-            return TrackUnit(name, TrackInput(resolution.sound_key, performance), resolution)
+            track_input = TrackInput(resolution.sound_key, performed.performance)
+            return TrackUnit(name, track_input, resolution, performed.truncations)
         case AudioNode(), ResolvedAudio():
             entries = tuple(clip.entry for clip in resolution.clips)
             return ClipUnit(name, ClipInput(entries, frames), resolution)

@@ -22,7 +22,7 @@ import pytest
 from fakes import adapter_context
 from helpers import NON_ASCII_DIR, tracks_of
 from poser_scsynth.instrument import ScsynthInstrument, create, scratch
-from poser_scsynth.synthdefs import VOICE_BYTES
+from poser_scsynth.synthdefs import VOICE_BYTES, VOICE_RELEASE_S
 
 from poser.cli.check import EXIT_ALL_PASS
 from poser.cli.check import main as check_main
@@ -253,10 +253,10 @@ def test_real_controller_reaches_the_voice(tmp_path: Path, monkeypatch: pytest.M
     resolved = instrument.resolve(SoundRef(Identifier("sc"), "cc/voice"))
     assert isinstance(resolved, ResolvedSound), resolved
 
-    plain = Performance(SAMPLE_RATE, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 2, 60)))
+    plain = Performance(SAMPLE_RATE, (NoteOn(0, 0, 60, 100), NoteOff(SAMPLE_RATE // 2, 0)))
     steered = Performance(
         SAMPLE_RATE,
-        (NoteOn(0, 60, 100), Control(SAMPLE_RATE // 4, 1, 30), NoteOff(SAMPLE_RATE // 2, 60)),
+        (NoteOn(0, 0, 60, 100), Control(SAMPLE_RATE // 4, 1, 30), NoteOff(SAMPLE_RATE // 2, 0)),
     )
     plain_path, steered_path = tmp_path / "plain.npy", tmp_path / "steered.npy"
     assert instrument.render(RenderRequest(resolved, plain, plain_path)) is None
@@ -285,8 +285,8 @@ def test_real_initial_controls_and_polyphonic_broadcast(tmp_path: Path) -> None:
     )
     resolved = instrument.resolve(SoundRef(Identifier("sc"), "demo/voice"))
     assert isinstance(resolved, ResolvedSound)
-    notes = (NoteOn(0, 60, 100), NoteOn(0, 64, 100))
-    offs = (NoteOff(24000, 60), NoteOff(24000, 64))
+    notes = (NoteOn(0, 0, 60, 100), NoteOn(0, 1, 64, 100))
+    offs = (NoteOff(24000, 0), NoteOff(24000, 1))
     plain = Performance(SAMPLE_RATE, (*notes, *offs))
     controlled = Performance(SAMPLE_RATE, (Control(0, 1, 0), *notes, Control(12000, 1, 60), *offs))
     paths = [tmp_path / "plain.npy", tmp_path / "controlled.npy"]
@@ -303,6 +303,46 @@ def test_real_initial_controls_and_polyphonic_broadcast(tmp_path: Path) -> None:
         first.samples[:, 14000:20000] * 0.6,
         rtol=1e-5,
         atol=1e-6,  # Scale-before-sum and sum-before-scale differ at float32 precision.
+    )
+
+
+def test_real_overlapping_same_pitch_notes_release_at_their_own_ends(
+    instrument: ScsynthInstrument, tmp_path: Path
+) -> None:
+    """Once the first note's release has finished, the overlap render is the second note alone."""
+    from poser.core.sounds import SoundRef
+
+    resolved = instrument.resolve(SoundRef(Identifier("sc"), None))
+    assert isinstance(resolved, ResolvedSound), resolved
+    first_off, second_on, second_off = 28800, 14400, 44000
+    overlap = Performance(
+        SAMPLE_RATE,
+        (
+            NoteOn(0, 0, 57, 100),
+            NoteOn(second_on, 1, 57, 50),
+            NoteOff(first_off, 0),
+            NoteOff(second_off, 1),
+        ),
+    )
+    alone = Performance(SAMPLE_RATE, (NoteOn(second_on, 0, 57, 50), NoteOff(second_off, 0)))
+    paths = [tmp_path / "overlap.npy", tmp_path / "alone.npy"]
+    for performance, path in zip((overlap, alone), paths, strict=True):
+        assert instrument.render(RenderRequest(resolved, performance, path)) is None
+    both = read_raw_audio(paths[0], SAMPLE_RATE)
+    single = read_raw_audio(paths[1], SAMPLE_RATE)
+    assert isinstance(both, Audio)
+    assert isinstance(single, Audio)
+    # Linen runs at control rate: its release is quantized to 64-sample blocks and the audio-rate
+    # multiply interpolates across a block, so a voice can sound up to two blocks past its
+    # release; the window starts three blocks after it. Pitch 57 is 220 Hz and second_on is
+    # whole cycles, so the different velocities (100 and 50) are what tell the voices apart.
+    settled = first_off + round(VOICE_RELEASE_S * SAMPLE_RATE) + 3 * 64
+    assert np.max(np.abs(single.samples[:, settled:second_off])) > 0.1
+    both_tail = both.samples[:, settled:second_off]
+    assert np.allclose(both_tail, single.samples[:, settled:second_off], rtol=0, atol=1e-6)
+    # Before the first note ends, the two notes sound together.
+    assert not np.allclose(
+        both.samples[:, second_on:first_off], single.samples[:, second_on:first_off], atol=1e-6
     )
 
 
@@ -323,7 +363,7 @@ def test_real_unknown_ugen_is_load_failed_not_silent_success(
     missing = replace(voice.ugens[0], name="PoserUnavailableUGen")
     recipe = SoundRecipe(emit(replace(voice, ugens=(missing, *voice.ugens[1:]))), Json.of({}))
     sound = ResolvedSound(SoundRef(Identifier("sc")), "missing-ugen", recipe.payload)
-    performance = Performance(SAMPLE_RATE, (NoteOn(0, 60, 100), NoteOff(24000, 60)))
+    performance = Performance(SAMPLE_RATE, (NoteOn(0, 0, 60, 100), NoteOff(24000, 0)))
     result = instrument.render(RenderRequest(sound, performance, tmp_path / "bad.npy"))
     assert isinstance(result, RenderFailure)
     assert result.status is RenderFailureStatus.LOAD_FAILED

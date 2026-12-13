@@ -197,12 +197,12 @@ class FakeInstrument:
         if sound.gated:
             samples = np.load(request.audio_path)
             held = np.zeros(samples.shape[1], dtype=bool)
-            began: dict[float, int] = {}
+            began: dict[int, int] = {}
             for event in request.performance.events:
                 if isinstance(event, NoteOn):
-                    began[event.pitch] = event.sample
+                    began[event.voice] = event.sample
                 elif isinstance(event, NoteOff):
-                    held[began.pop(event.pitch) : event.sample] = True
+                    held[began.pop(event.voice) : event.sample] = True
             for start in began.values():
                 held[start:] = True
             write_raw_audio(request.audio_path, np.where(held, samples, 0.0).astype(np.float32))

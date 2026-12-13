@@ -40,7 +40,7 @@ from poser.core.statuses import SkipStatus, SoundFailureStatus
 
 KEY_A = "a" * 64
 KEY_B = "b" * 64
-PERFORMANCE = Performance(48000, (NoteOn(0, 60, 100), NoteOff(24000, 60)))
+PERFORMANCE = Performance(48000, (NoteOn(0, 0, 60, 100), NoteOff(24000, 0)))
 REF = StemRef(KEY_A, 0, -3.0)
 
 
@@ -67,7 +67,7 @@ BASES: tuple[RenderInput, ...] = (
 VARIANTS: Mapping[type, Mapping[str, object]] = {
     TrackInput: {
         "sound": KEY_B,
-        "performance": Performance(48000, (NoteOn(0, 60, 100), NoteOff(24001, 60))),
+        "performance": Performance(48000, (NoteOn(0, 0, 60, 100), NoteOff(24001, 0))),
     },
     EffectInput: {
         "recipe": KEY_B,
@@ -278,7 +278,7 @@ def test_a_track_unit_holds_the_performance_its_instrument_plays() -> None:
     lead = unit_of(chain(), "lead")
     assert isinstance(lead, TrackUnit)
     assert lead.input.performance == Performance(
-        lead.input.performance.samples, (NoteOn(0, 60, 100), NoteOff(24000, 60))
+        lead.input.performance.samples, (NoteOn(0, 0, 60, 100), NoteOff(24000, 0))
     )
     assert lead.input.sound == lead.resolved.sound_key
 

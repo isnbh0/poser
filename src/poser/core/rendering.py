@@ -24,7 +24,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import perf_counter
 
@@ -43,7 +43,7 @@ from poser.core.automation import ResolvedLane, resolved_envelope
 from poser.core.cache import DelayMemberInput, EffectMemberInput, StemRef
 from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, NodeName, SongId
-from poser.core.performance import NoteOn, Performance
+from poser.core.performance import NoteOn, Performance, Truncation
 from poser.core.planning import (
     EMPTY_EFFECTS,
     ClipUnit,
@@ -154,13 +154,18 @@ def late_start_s(samples: np.ndarray, performance: Performance) -> float | None:
 
 @dataclass(frozen=True)
 class Rendered:
-    """A node with a stem: rendered this run, or found under its key when `cached`."""
+    """A node with a stem: rendered this run, or found under its key when `cached`.
+
+    `truncations` are the findings of the node's plan, reported whether the stem rendered now or
+    was found: notes its sound's voices cut short. They never fail the render.
+    """
 
     node: NodeName
     status: StemStatus
     peak_dbfs: float
     stem: Path
     cached: bool = False
+    truncations: tuple[Truncation, ...] = ()
 
     def __post_init__(self) -> None:
         _require("Rendered", "node", self.node, NodeName)
@@ -415,6 +420,15 @@ def render_in_session(
     # The results come back in the plan's order, not completion order, so a run's report reads
     # the same whichever units finished first.
     ordered = [run.results[name] for unit in planned.units for name in unit.nodes]
+    cut: dict[NodeName, list[Truncation]] = {}
+    for name, truncation in planned.truncations():
+        cut.setdefault(name, []).append(truncation)
+    ordered = [
+        replace(result, truncations=tuple(cut[result.node]))
+        if isinstance(result, Rendered) and result.node in cut
+        else result
+        for result in ordered
+    ]
     if any(isinstance(result, NotRendered) for result in ordered):
         restore_latest(store, notify)
     return ordered, timing, planned

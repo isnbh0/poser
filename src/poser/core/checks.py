@@ -21,12 +21,13 @@ _NOTE_LENGTH = 24000
 
 
 def check_pattern() -> Performance:
-    """Return the check pattern: each note in turn, half a second long, a second apart."""
+    """Return the check pattern: each note in turn, half a second long, a second apart, each its
+    own voice."""
     events: list[NoteOn | NoteOff] = []
     for index, pitch in enumerate(CHECK_NOTES):
         start = _FIRST_NOTE + index * _NOTE_SPACING
-        events.append(NoteOn(start, pitch, CHECK_VELOCITY))
-        events.append(NoteOff(start + _NOTE_LENGTH, pitch))
+        events.append(NoteOn(start, index, pitch, CHECK_VELOCITY))
+        events.append(NoteOff(start + _NOTE_LENGTH, index))
     return Performance(CHECK_SAMPLES, tuple(events))
 
 
@@ -127,7 +128,7 @@ def _note_windows() -> list[tuple[int, int]]:
             end = next(
                 e.sample
                 for e in events[position + 1 :]
-                if isinstance(e, NoteOff) and e.pitch == event.pitch
+                if isinstance(e, NoteOff) and e.voice == event.voice
             )
             windows.append((event.sample, end))
     return windows

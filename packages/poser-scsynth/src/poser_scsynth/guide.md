@@ -17,9 +17,12 @@ non-realtime. A track names one of its sounds as `<instrument>:<source>/<path>`,
 - The instrument plays any pitch from 0 to 127 at its exact frequency, so fractional pitches
   such as 60.5 render as written.
 - Every note-on starts a synth with `freq` (Hz, A4 = 440), `amp` (velocity / 127), and `gate`
-  1, plus the latest mapped controller values; the note-off sets `gate` to 0. Mapped controller
-  values arrive as value / 127, from 0 to 1. poser never frees a synth, so a synthdef should
-  release on `gate` 0 and then free itself (`doneAction: 2`), as the built-in sound does.
+  1, plus the latest mapped controller values; the note-off sets `gate` to 0 on that note's own
+  synth, so overlapping notes of one pitch each release at their own end. The instrument plays
+  one voice per note: same-pitch overlaps sound in full and are never truncated or reported.
+  Mapped controller values arrive as value / 127, from 0 to 1. poser never frees a synth, so a
+  synthdef should release on `gate` 0 and then free itself (`doneAction: 2`), as the built-in
+  sound does.
 - `sources` in `poser.toml` names sound folders; `saved` reads artifact pairs directly under
   `<sounds_dir>/<instrument>/`. Case matters in `<source>/<path>`; `builtin` and `saved` are
   reserved source names.

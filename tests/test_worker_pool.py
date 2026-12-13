@@ -578,7 +578,7 @@ def test_a_render_request_carries_the_pool_and_the_instrument_receives_it() -> N
     fake = FakeInstrument("probe", {None: FakeSound()})
     sound = fake.resolve(SoundRef(Identifier("probe"), None))
     assert isinstance(sound, ResolvedSound), sound
-    performance = Performance(64, (NoteOn(0, 60, 100), NoteOff(32, 60)))
+    performance = Performance(64, (NoteOn(0, 0, 60, 100), NoteOff(32, 0)))
     request = RenderRequest(sound, performance, Path("out.npy"), workers=pool)
     assert fake.render(request) is None
     assert fake.renders[-1].workers is pool
@@ -643,7 +643,7 @@ def test_a_group_s_pool_key_names_its_member_identities() -> None:
 
 
 def _performance() -> Performance:
-    return Performance(64, (NoteOn(0, 60, 100), NoteOff(32, 60)))
+    return Performance(64, (NoteOn(0, 0, 60, 100), NoteOff(32, 0)))
 
 
 def _effect() -> ResolvedEffect:

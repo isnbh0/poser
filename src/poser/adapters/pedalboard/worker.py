@@ -44,6 +44,7 @@ from poser.core.jsonvalue import JsonValue
 from poser.core.performance import (
     Control,
     Event,
+    Expression,
     NoteOff,
     NoteOn,
     Performance,
@@ -97,7 +98,9 @@ def midi_note(pitch: float) -> int:
     return pitch
 
 
-def performance_messages(events: Iterable[Event], call_start: int) -> list[mido.Message]:
+def performance_messages(
+    events: Iterable[Event], call_start: int, voice_notes: dict[int, int]
+) -> list[mido.Message]:
     """Return one plugin call's events as MIDI messages for Pedalboard, in the order given.
 
     `call_start` is the sample the plugin call starts at. Pedalboard reads `time` as seconds
@@ -105,16 +108,32 @@ def performance_messages(events: Iterable[Event], call_start: int) -> list[mido.
     truncates `time * sample_rate` to a sample, so each time sits half a sample past its
     sample. A batched call's offsets reach `MAX_CALL_SAMPLES`, so `render_spans` checks every
     offset it emits against the same truncation and splits at an event the model would miss.
+
+    `voice_notes` maps each voice to the MIDI note its note-on sent. A `NoteOff` names only its
+    voice, and `render_spans` can put a voice's note-on and note-off in different calls, so the
+    caller passes one map for the whole performance. The core truncates same-pitch overlaps
+    before this adapter sees them, since a `per_pitch` sound has one voice per MIDI note.
+    Expressions are ignored: the adapter declares none.
+
+    MPE (one MIDI member channel per voice, carrying pitch bend, channel pressure, and CC74 for
+    timbre) would let MPE-capable plugins declare `per_note` and all three expressions. The MPE
+    specification sends each voice's initial bend, pressure, and CC74 on its channel before its
+    note-on, so the adapter would emit a voice's expressions at its note-on sample first, though
+    the core sorts them after the note-on. It needs a per-sound `mpe` option in `poser.toml` and
+    a test against an MPE-capable plugin.
     """
-    messages = []
+    messages: list[mido.Message] = []
     for event in events:
         match event:
-            case NoteOff(sample, pitch):
-                message = mido.Message("note_off", note=midi_note(pitch))
-            case Control(sample, control, value):
+            case NoteOff(sample=sample, voice=voice):
+                message = mido.Message("note_off", note=voice_notes.pop(voice))
+            case Control(sample=sample, control=control, value=value):
                 message = mido.Message("control_change", control=control, value=value)
-            case NoteOn(sample, pitch, velocity):
-                message = mido.Message("note_on", note=midi_note(pitch), velocity=velocity)
+            case NoteOn(sample=sample, voice=voice, pitch=pitch, velocity=velocity):
+                voice_notes[voice] = midi_note(pitch)
+                message = mido.Message("note_on", note=voice_notes[voice], velocity=velocity)
+            case Expression():
+                continue
         messages.append(message.copy(time=(sample - call_start + 0.5) / SAMPLE_RATE))
     return messages
 
@@ -814,9 +833,10 @@ def _render_instance(
     report(RENDER, 0, performance.samples)
     audio = np.zeros((NUM_CHANNELS, performance.samples), dtype=np.float32)
     calls = render_spans(performance) if batched else chunk_events(performance)
+    voice_notes: dict[int, int] = {}  # The whole performance's, across plugin calls.
     for start, end, events in calls:
         # Pedalboard's stubs take a `list` of its message union, and `list` is invariant.
-        messages: list[MIDIMessageLike] = [*performance_messages(events, start)]
+        messages: list[MIDIMessageLike] = [*performance_messages(events, start, voice_notes)]
         chunk = plugin(
             messages,
             duration=render_duration_s(end - start),

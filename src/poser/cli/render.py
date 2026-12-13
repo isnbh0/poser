@@ -23,6 +23,12 @@ from poser.core.jsonvalue import JsonValue
 from poser.core.loading import load_song
 from poser.core.ports import ConfigError, SongBusyError
 from poser.core.rendering import NodeResult, NotRendered, Rendered, render_song
+from poser.core.report import (
+    TruncationFinding,
+    truncation_finding,
+    truncation_text,
+    truncation_to_data,
+)
 from poser.core.song import SongError
 from poser.core.statuses import StemStatus
 
@@ -30,9 +36,11 @@ PROG = "render-song"
 
 
 def result_to_data(result: NodeResult) -> dict[str, JsonValue]:
+    findings: list[JsonValue] = []
     match result:
         case Rendered():
             peak, stem, detail, cached = result.peak_dbfs, str(result.stem), None, result.cached
+            findings = [truncation_to_data(finding) for finding in _findings(result)]
         case NotRendered():
             peak, stem, detail, cached = None, None, result.detail, False
     return {
@@ -42,7 +50,12 @@ def result_to_data(result: NodeResult) -> dict[str, JsonValue]:
         "stem": stem,
         "detail": detail,
         "cached": cached,
+        "truncations": findings,
     }
+
+
+def _findings(result: Rendered) -> list[TruncationFinding]:
+    return [truncation_finding(str(result.node), cut) for cut in result.truncations]
 
 
 def exit_code(results: list[NodeResult]) -> int:
@@ -68,6 +81,7 @@ def format_table(results: list[NodeResult]) -> str:
                         str(result.stem),
                     )
                 )
+                details.extend(truncation_text(finding) for finding in _findings(result))
             case NotRendered():
                 rows.append((result.node, str(result.status), "-", "-", "-"))
                 details.append(f"{result.node}: {result.detail}")

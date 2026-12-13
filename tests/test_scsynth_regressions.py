@@ -81,7 +81,7 @@ def test_invalid_render_payload_fails_without_spawn(
     instrument = make_instrument(tmp_path, make_stub(tmp_path))
     sound = ResolvedSound(SoundRef(Identifier("sc"), None), "invalid-payload", payload)
     output = tmp_path / "stem.npy"
-    request = RenderRequest(sound, performance_of(NoteOn(0, 60, 100)), output)
+    request = RenderRequest(sound, performance_of(NoteOn(0, 0, 60, 100)), output)
     monkeypatch.setattr("subprocess.run", _forbid_io)
     monkeypatch.setattr("subprocess.Popen", _forbid_io)
 
@@ -157,7 +157,7 @@ def _controls(args: list[object], offset: int) -> dict[str, float]:
 @pytest.mark.parametrize("value", [0, 64, 127])
 def test_initial_controls_are_in_first_node_arguments(value: int) -> None:
     performance = performance_of(
-        Control(0, 1, value), Control(0, 2, 127 - value), NoteOn(0, 60, 100)
+        Control(0, 1, value), Control(0, 2, 127 - value), NoteOn(0, 0, 60, 100)
     )
     score = decode_score(
         build_score(
@@ -174,17 +174,16 @@ def test_initial_controls_are_in_first_node_arguments(value: int) -> None:
 def test_controllers_broadcast_and_latch_across_overlaps_and_silence() -> None:
     performance = performance_of(
         Control(0, 1, 16),
-        NoteOn(0, 60, 100),
-        NoteOn(10, 60, 90),
-        NoteOff(15, 61),  # Unmatched: neither same-pitch voice may be removed.
+        NoteOn(0, 0, 60, 100),
+        NoteOn(10, 1, 60, 90),
         Control(20, 1, 64),
-        NoteOff(30, 60),
-        NoteOff(40, 60),
+        NoteOff(30, 1),
+        NoteOff(40, 0),
         Control(45, 1, 100),  # No held voices: still latch for the next note.
         Control(46, 7, 127),  # Unmapped CC must not replace the mapped state.
-        NoteOn(50, 67, 80),
+        NoteOn(50, 2, 67, 80),
         Control(55, 1, 127),
-        NoteOff(60, 67),
+        NoteOff(60, 2),
     )
     score = decode_score(
         build_score(DEMO_SYNTHDEF, {"cc": {"1": "brightness"}}, performance, SAMPLE_RATE)

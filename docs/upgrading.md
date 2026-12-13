@@ -48,6 +48,45 @@ case-sensitive and search `.` and `songs`, respectively. PowerShell's `-Force` i
 files and folders in these searches. When there are no matches, `grep` exits with status 1, not a
 search error; the PowerShell pipeline instead succeeds with no output.
 
+## Note voices and truncations
+
+- **Symptom:** an adapter that builds or reads performances fails with `TypeError:
+  NoteOn.__init__() missing 1 required positional argument: 'velocity'` or `AttributeError:
+  'NoteOff' object has no attribute 'pitch'`; a `Performance` raises `ValueError: ... ends voice
+  60, which has no note-on before it` or `... ends voice 0, which already has a note-off`; a
+  script reading `render-song --json` or `report.json` meets a new `truncations` list; or the
+  first `analyze-song` after upgrading measures a song again.
+  **Cause:** events changed shape.
+  - `NoteOn(sample, pitch, velocity)` is now `NoteOn(sample, voice, pitch, velocity)`. Each
+    note-on starts a voice, numbered from 0 in note-on order.
+  - `NoteOff(sample, pitch)` is now `NoteOff(sample, voice)`, and names the voice it ends. A voice
+    has at most one note-off, and may have none.
+  - `Expression(sample, voice, kind, value)` is new. A sound receives it only if its
+    `ResolvedSound.expressions` declares the kind.
+  - `ResolvedSound.voices` defaults to `Voices.PER_PITCH` (import `Voices` from
+    `poser.core.ports`). An adapter that declares nothing gets same-pitch overlaps truncated
+    before rendering: the earlier note ends where the later one starts, or is dropped when both
+    start together. Declare `Voices.PER_NOTE` to receive overlaps unchanged.
+  - Each truncation is reported in `render-song --json`, where every node has a `truncations`
+    list, and in the report's `truncations`, a key that every report from this version holds.
+  Records carry schema version 4, which is part of every record key.
+  **Fix:** keep a voice map for the whole performance, not per call, and end the note its voice
+  started:
+
+  ```python
+  voices: dict[int, float] = {}  # Voice to pitch, for the whole performance.
+  for event in performance.events:
+      match event:
+          case NoteOn():
+              voices[event.voice] = event.pitch
+              start(event.sample, event.pitch, event.velocity)
+          case NoteOff():
+              end(event.sample, voices[event.voice])
+  ```
+
+  Raise the adapter's version so cached stems render again. Read `truncations` as a list that is
+  always present; the re-measure happens once per song.
+
 ## Gain lanes in reports and records
 
 - **Symptom:** a script reading `report.json` fails on a node's `gain`, or the first

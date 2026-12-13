@@ -41,6 +41,7 @@ from poser.core.ports import (
     Scratch,
     SoundFailure,
     SoundListing,
+    Voices,
 )
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
@@ -65,7 +66,7 @@ scsynth carries no long-path manifest, so Windows opens no deeper path for it, w
 LongPathsEnabled lets poser itself use. A render keeps the engine's command file and output
 sound within the limit and reads and writes the results itself."""
 
-ADAPTER_VERSION = "2"
+ADAPTER_VERSION = "3"
 SYNTHDEF_SUFFIX = ".scsyndef"
 META_SUFFIX = ".json"
 BUILTIN_SOUND = f"{BUILTIN_SOURCE}/{VOICE_NAME}"
@@ -369,7 +370,9 @@ class ScsynthInstrument:
             recipe = SoundRecipe(synthdef, Json.of(meta))
         except ValueError as error:
             return SoundFailure(SoundFailureStatus.LOAD_FAILED, f"sound {ref}: {error}")
-        return ResolvedSound(ref, recipe.identity(ADAPTER_VERSION), recipe.payload)
+        return ResolvedSound(
+            ref, recipe.identity(ADAPTER_VERSION), recipe.payload, voices=Voices.PER_NOTE
+        )
 
     def render(self, request: RenderRequest) -> RenderFailure | None:
         try:

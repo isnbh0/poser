@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -23,30 +24,30 @@ def copy_of(name: str, tmp_path: Path) -> Path:
     return path
 
 
-def in_control_order(events: list[list[object]]) -> list[list[object]]:
-    """Return the events with each run of controller events at one sample ordered by controller.
-
-    The old playback ran them in the order the song listed their changes. A lane list has no
-    order across controllers, so playback runs them by controller number.
-    """
-    ordered: list[list[object]] = []
-    run: list[list[object]] = []
-
-    def flush() -> None:
-        ordered.extend(sorted(run, key=lambda event: int(str(event[2]))))
-        run.clear()
-
+def pitch_keyed(events: list[list[object]]) -> list[list[object]]:
+    """Return a performance's events in the goldens' shape, where a note-off names its pitch."""
+    pitches: dict[object, object] = {}
+    keyed: list[list[object]] = []
     for event in events:
-        if event[0] == "cc" and (not run or run[0][1] == event[1]):
-            run.append(event)
-            continue
-        flush()
-        if event[0] == "cc":
-            run.append(event)
+        if event[0] == "on":
+            pitches[event[2]] = event[3]
+            keyed.append([event[0], event[1], event[3], event[4]])
+        elif event[0] == "off":
+            keyed.append([event[0], event[1], pitches[event[2]]])
         else:
-            ordered.append(event)
-    flush()
-    return ordered
+            keyed.append(event)
+    return keyed
+
+
+def in_playing_order(events: list[list[object]]) -> list[list[object]]:
+    """Return the events ordered by sample, then off, controller, on, then by content.
+
+    The old playback ran the events of one sample in the order the song listed them. Playback now
+    orders notes by pitch and controllers by number, so the comparison ignores order within a
+    run of one kind at one sample.
+    """
+    rank = {"off": 0, "cc": 1, "on": 2}
+    return sorted(events, key=lambda e: (int(str(e[1])), rank[str(e[0])], json.dumps(e)))
 
 
 def test_the_corpus_is_not_empty() -> None:
@@ -77,7 +78,10 @@ def test_an_upgraded_song_performs_as_its_golden(name: str, tmp_path: Path) -> N
     for (_, performance), track in zip(tracks, golden["tracks"], strict=True):
         data = performance_to_data(performance)
         assert isinstance(data, dict)
-        assert data["events"] == in_control_order(track["performance"]["events"])
+        events = cast("list[list[object]]", data["events"])
+        assert in_playing_order(pitch_keyed(events)) == in_playing_order(
+            track["performance"]["events"]
+        )
 
 
 # Rounding replaced truncation at the end of the render, so a song gains one frame when its end

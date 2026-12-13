@@ -1,7 +1,10 @@
 """Performances: what an instrument plays for one track, as events in samples."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import pairwise
+from types import MappingProxyType
 from typing import cast
 
 from poser.core.automation import CONTROL_MAX, Point, Target, Timed, breakpoints
@@ -18,6 +21,21 @@ class PitchSupport(StrEnum):
     CONTINUOUS = "continuous"  # Any pitch from 0 to 127.
 
 
+class Voices(StrEnum):
+    """How a sound plays notes that overlap at one pitch."""
+
+    PER_PITCH = "per_pitch"  # One voice per pitch: a later note of a pitch cuts the earlier one.
+    PER_NOTE = "per_note"  # Every note has its own voice, so overlapping notes both sound.
+
+
+class ExpressionKind(StrEnum):
+    """What a note expression moves: pitch in semitones, or a 0 to 1 pressure or timbre."""
+
+    BEND = "bend"
+    PRESSURE = "pressure"
+    TIMBRE = "timbre"
+
+
 def _check_int(owner: str, field: str, value: object, low: int, high: int | None) -> None:
     if not (is_int(value) and value >= low and (high is None or value <= high)):
         bounds = f"from {low} to {high}" if high is not None else f"of at least {low}"
@@ -32,12 +50,11 @@ def _check_pitch(owner: str, value: object) -> None:
 @dataclass(frozen=True)
 class NoteOff:
     sample: int
-    pitch: float  # 0 to 127; an integral pitch is stored as an int, any other as a float.
+    voice: int  # The voice of the note-on it ends.
 
     def __post_init__(self) -> None:
         _check_int("NoteOff", "sample", self.sample, 0, None)
-        _check_pitch("NoteOff", self.pitch)
-        object.__setattr__(self, "pitch", normal_pitch(self.pitch))
+        _check_int("NoteOff", "voice", self.voice, 0, None)
 
 
 @dataclass(frozen=True)
@@ -55,22 +72,58 @@ class Control:
 @dataclass(frozen=True)
 class NoteOn:
     sample: int
+    voice: int  # Each note-on starts a new voice, numbered from 0 in note-on order.
     pitch: float  # 0 to 127; an integral pitch is stored as an int, any other as a float.
     velocity: int  # 1 to 127
 
     def __post_init__(self) -> None:
         _check_int("NoteOn", "sample", self.sample, 0, None)
+        _check_int("NoteOn", "voice", self.voice, 0, None)
         _check_pitch("NoteOn", self.pitch)
         _check_int("NoteOn", "velocity", self.velocity, 1, 127)
         object.__setattr__(self, "pitch", normal_pitch(self.pitch))
 
 
-type Event = NoteOff | Control | NoteOn
+EXPRESSION_RANGES: Mapping[ExpressionKind, tuple[float, float]] = MappingProxyType(
+    {
+        ExpressionKind.BEND: (-48.0, 48.0),  # Semitones.
+        ExpressionKind.PRESSURE: (0.0, 1.0),
+        ExpressionKind.TIMBRE: (0.0, 1.0),
+    }
+)
+
+
+@dataclass(frozen=True)
+class Expression:
+    """A note expression: `kind` moves to `value` on the sounding `voice` at `sample`. Bend is in
+    semitones from -48 to 48; pressure and timbre run from 0 to 1."""
+
+    sample: int
+    voice: int
+    kind: ExpressionKind
+    value: float
+
+    def __post_init__(self) -> None:
+        _check_int("Expression", "sample", self.sample, 0, None)
+        _check_int("Expression", "voice", self.voice, 0, None)
+        if not isinstance(self.kind, ExpressionKind):
+            raise ValueError(f"Expression.kind must be an ExpressionKind, got {self.kind!r}")
+        low, high = EXPRESSION_RANGES[self.kind]
+        if not (is_number(self.value) and low <= self.value <= high):
+            raise ValueError(
+                f"Expression.value of {self.kind} must be a number from {low:g} to {high:g}, "
+                f"got {self.value!r}"
+            )
+        object.__setattr__(self, "value", float(self.value))
+
+
+type Event = NoteOff | Control | NoteOn | Expression
 
 
 def _rank(event: Event) -> int:
     """Return an event's place among events at one sample: note-offs first, then controller
-    changes, then note-ons, so a repeated pitch retriggers."""
+    changes, then note-ons, then expressions, so a repeated pitch retriggers and an expression at
+    a note's start applies to that note."""
     match event:
         case NoteOff():
             return 0
@@ -78,10 +131,21 @@ def _rank(event: Event) -> int:
             return 1
         case NoteOn():
             return 2
+        case Expression():
+            return 3
 
 
 @dataclass(frozen=True)
 class Performance:
+    """What an instrument plays: events in order of sample, then note-offs, controller changes,
+    note-ons, and expressions.
+
+    Voice laws: each `NoteOn` introduces a new voice, numbered from 0 in note-on order. A voice
+    has at most one `NoteOff`, at a later sample than its `NoteOn`; a voice without one sounds to
+    the end of the performance. An `Expression` names a voice sounding at its sample: at or after
+    its note-on, and before its note-off if it has one.
+    """
+
     samples: int  # The render length; every event's sample is below it.
     events: tuple[Event, ...]
 
@@ -90,8 +154,10 @@ class Performance:
         if not isinstance(self.events, tuple):
             raise ValueError(f"Performance.events must be a tuple, got {self.events!r}")
         previous: tuple[int, int] | None = None
+        started: dict[int, int] = {}  # Each voice's note-on sample.
+        ended: set[int] = set()
         for index, event in enumerate(cast("tuple[object, ...]", self.events)):
-            if not isinstance(event, NoteOff | Control | NoteOn):
+            if not isinstance(event, NoteOff | Control | NoteOn | Expression):
                 raise ValueError(f"Performance.events[{index}] must be an event, got {event!r}")
             if event.sample >= self.samples:
                 raise ValueError(
@@ -102,9 +168,37 @@ class Performance:
             if previous is not None and order < previous:
                 raise ValueError(
                     f"Performance.events[{index}] is out of order: events are ordered by "
-                    "sample, then note-offs, controller changes, and note-ons"
+                    "sample, then note-offs, controller changes, note-ons, and expressions"
                 )
             previous = order
+            if problem := _voice_problem(event, started, ended):
+                raise ValueError(f"Performance.events[{index}] {problem}")
+
+
+def _voice_problem(event: Event, started: dict[int, int], ended: set[int]) -> str | None:
+    """Apply a note event to the voices so far, and return how it breaks the voice laws, if it
+    does."""
+    match event:
+        case NoteOn():
+            if event.voice != len(started):
+                return f"starts voice {event.voice}, but the next voice is {len(started)}"
+            started[event.voice] = event.sample
+        case NoteOff():
+            if event.voice not in started:
+                return f"ends voice {event.voice}, which has no note-on before it"
+            if event.voice in ended:
+                return f"ends voice {event.voice}, which already has a note-off"
+            if event.sample <= started[event.voice]:
+                return f"ends voice {event.voice} at or before its note-on"
+            ended.add(event.voice)
+        case Expression():
+            if event.voice not in started:
+                return f"names voice {event.voice}, which has no note-on before it"
+            if event.voice in ended:
+                return f"names voice {event.voice}, which is not sounding at its sample"
+        case Control():
+            pass
+    return None
 
 
 def _control_sample(timeline: Timeline, position: Position) -> int:
@@ -176,25 +270,108 @@ def _control_events(timeline: Timeline, timed: Timed) -> list[Control]:
     return kept
 
 
+@dataclass
+class _Played:
+    """A note as the performance plays it: its samples, and where truncation leaves its end."""
+
+    index: int  # Authored order.
+    at: Position
+    pitch: float
+    velocity: int
+    start: int
+    end: int | None  # None while the note sounds to the render's end.
+    dropped: bool = False
+
+
+@dataclass(frozen=True)
+class Truncation:
+    """A note a `per_pitch` sound cut short, or dropped, because a later note of its pitch
+    started while it sounded."""
+
+    pitch: float
+    at: Position  # Where the earlier note starts, as the song places it.
+    cut_at: Position  # Where the later note starts; `at` itself when the earlier note is dropped.
+    samples_removed: int  # From the note's end, or from the render's end if it had none.
+    expressions_removed: int  # Expression events after the note's new end.
+
+
+@dataclass(frozen=True)
+class Performed:
+    """A member's performance, with the truncations that shaped it."""
+
+    performance: Performance
+    truncations: tuple[Truncation, ...]
+
+
+def _played_notes(graph: Graph, timed: Timed) -> list[_Played]:
+    """Return the member's notes in voice order: start sample, then pitch, then authored order."""
+    timeline = graph.timeline
+    played: list[_Played] = []
+    for index, note in enumerate(timed.notes):
+        start = timeline.sample(note.at)
+        end = max(timeline.sample(timeline.end(note.at, note.length)), start + 1)
+        played.append(
+            _Played(
+                index,
+                note.at,
+                note.pitch,
+                note.velocity,
+                start,
+                end if end < timeline.frames else None,
+            )
+        )
+    played.sort(key=lambda note: (note.start, note.pitch, note.index))
+    return played
+
+
+def _truncate(played: list[_Played], frames: int) -> list[Truncation]:
+    """Cut each note that a later note of its pitch starts over, at that note's start, as a
+    DAW's overlap removal does. A note that starts with the later one has no length left, so it
+    is dropped. Return the truncations in voice order."""
+    by_pitch: dict[float, list[_Played]] = {}
+    for note in played:
+        by_pitch.setdefault(note.pitch, []).append(note)
+    cut: list[tuple[_Played, Truncation]] = []
+    for notes in by_pitch.values():
+        for earlier, later in pairwise(notes):
+            limit = frames if earlier.end is None else earlier.end
+            if later.start >= limit:
+                continue
+            dropped = earlier.start == later.start
+            cut_at = earlier.at if dropped else later.at
+            removed = Truncation(earlier.pitch, earlier.at, cut_at, limit - later.start, 0)
+            earlier.end = later.start
+            earlier.dropped = dropped
+            cut.append((earlier, removed))
+    cut.sort(key=lambda pair: (pair[0].start, pair[0].pitch, pair[0].index))
+    return [truncation for _, truncation in cut]
+
+
+def _perform(graph: Graph, timed: Timed, voices: Voices) -> Performed:
+    timeline = graph.timeline
+    played = _played_notes(graph, timed)
+    truncations = _truncate(played, timeline.frames) if voices is Voices.PER_PITCH else []
+    events: list[Event] = []
+    for voice, note in enumerate(note for note in played if not note.dropped):
+        events.append(NoteOn(note.start, voice, note.pitch, note.velocity))
+        if note.end is not None:
+            events.append(NoteOff(note.end, voice))
+    events.extend(_control_events(timeline, timed))
+    events.sort(key=lambda event: (event.sample, _rank(event)))
+    return Performed(Performance(timeline.frames, tuple(events)), tuple(truncations))
+
+
 def perform(graph: Graph, timed: Timed) -> Performance:
-    """Return what the member's instrument plays, over the graph's stem length.
+    """Return what the member's instrument plays, over the graph's stem length, with every note
+    its own voice.
 
     Times snap to whole samples, so float error, as in beats 0.1 + 0.2 against 0.3, cannot place
     a note-off just after the note-on it should precede. A note ends at least one sample after it
     starts, and a note still sounding at the render's end gets no note-off. Samples count from the
-    render start.
+    render start. Voices number the notes in the order of start sample, then pitch, then authored
+    order, so equal songs give equal performances.
     """
-    timeline = graph.timeline
-    events: list[Event] = []
-    for note in timed.notes:
-        start = timeline.sample(note.at)
-        end = max(timeline.sample(timeline.end(note.at, note.length)), start + 1)
-        events.append(NoteOn(start, note.pitch, note.velocity))
-        if end < timeline.frames:
-            events.append(NoteOff(end, note.pitch))
-    events.extend(_control_events(timeline, timed))
-    events.sort(key=lambda event: (event.sample, _rank(event)))
-    return Performance(timeline.frames, tuple(events))
+    return _perform(graph, timed, Voices.PER_NOTE).performance
 
 
 @dataclass(frozen=True)
@@ -204,12 +381,19 @@ class PitchProblem:
     detail: str  # Names the first offending note's beat and pitch, and how many notes are affected.
 
 
-def perform_for(graph: Graph, timed: Timed, pitches: PitchSupport) -> Performance | PitchProblem:
-    """Return what the member's instrument plays, or the problem when it cannot play the pitches.
+def perform_for(
+    graph: Graph, timed: Timed, pitches: PitchSupport, voices: Voices
+) -> Performed | PitchProblem:
+    """Return what the member's instrument plays on a sound with these voices, or the problem when
+    it cannot play the pitches.
 
     The render path builds every track's performance here, so an instrument declaring anything
     but `CONTINUOUS` receives only whole pitches. `Performance` is public, so code outside the
     render path can still build a fractional one; the instrument's own conversion is the backstop.
+
+    On a `per_pitch` sound, a note that a later note of its pitch starts over ends at that note's
+    start, and the truncations come back with the performance. A `per_note` sound receives
+    overlaps unchanged.
     """
     if pitches is not PitchSupport.CONTINUOUS:
         fractional = [note for note in timed.notes if not isinstance(note.pitch, int)]
@@ -221,17 +405,19 @@ def perform_for(graph: Graph, timed: Timed, pitches: PitchSupport) -> Performanc
                 f"plays only whole MIDI pitches; {notes} fractional, first at "
                 f"{position_text(first.at)} with pitch {first.pitch}"
             )
-    return perform(graph, timed)
+    return _perform(graph, timed, voices)
 
 
 def _event_to_data(event: Event) -> JsonValue:
     match event:
-        case NoteOff(sample, pitch):
-            return ["off", sample, pitch]
-        case Control(sample, control, value):
+        case NoteOff(sample=sample, voice=voice):
+            return ["off", sample, voice]
+        case Control(sample=sample, control=control, value=value):
             return ["cc", sample, control, value]
-        case NoteOn(sample, pitch, velocity):
-            return ["on", sample, pitch, velocity]
+        case NoteOn(sample=sample, voice=voice, pitch=pitch, velocity=velocity):
+            return ["on", sample, voice, pitch, velocity]
+        case Expression(sample=sample, voice=voice, kind=kind, value=value):
+            return ["ex", sample, voice, str(kind), value]
 
 
 def performance_to_data(performance: Performance) -> JsonValue:
@@ -246,25 +432,41 @@ def _event_from_data(value: object) -> Event:
     if not isinstance(value, list) or not value:
         raise ValueError(f"an event must be a non-empty list, got {value!r}")
     tag, *fields = cast("list[object]", value)
-    # A pitch is any number; every other field is an integer.
-    pitch_at = 1 if tag in ("off", "on") else None
-    if not all(
-        is_number(field) if index == pitch_at else is_int(field)
-        for index, field in enumerate(fields)
+    # Per tag, each field is an integer ("i"), a number ("n"), or an expression kind ("k").
+    shapes = {"off": "ii", "cc": "iii", "on": "iini", "ex": "iikn"}
+    shape = shapes.get(tag) if isinstance(tag, str) else None
+    if shape is None:
+        raise ValueError(f"unknown event {value!r}")
+    kinds = {str(kind) for kind in ExpressionKind}
+    checks = {
+        "i": is_int,
+        "n": is_number,
+        "k": lambda field: isinstance(field, str) and field in kinds,
+    }
+    if len(fields) != len(shape) or not all(
+        checks[code](field) for code, field in zip(shape, fields, strict=True)
     ):
         raise ValueError(
-            f"an event's pitch must be a number and its other fields integers, got {value!r}"
+            f"an event's pitch and expression value must be numbers, its kind an expression "
+            f"kind, and its other fields integers, got {value!r}"
         )
-    numbers = cast("list[int]", fields)
-    match tag, numbers:
-        case "off", [sample, pitch]:
-            return NoteOff(sample, pitch)
+    match tag, fields:
+        case "off", [sample, voice]:
+            return NoteOff(cast("int", sample), cast("int", voice))
         case "cc", [sample, control, level]:
-            return Control(sample, control, level)
-        case "on", [sample, pitch, velocity]:
-            return NoteOn(sample, pitch, velocity)
+            return Control(cast("int", sample), cast("int", control), cast("int", level))
+        case "on", [sample, voice, pitch, velocity]:
+            return NoteOn(
+                cast("int", sample), cast("int", voice), cast("float", pitch), cast("int", velocity)
+            )
         case _:
-            raise ValueError(f"unknown event {value!r}")
+            sample, voice, kind, level = fields
+            return Expression(
+                cast("int", sample),
+                cast("int", voice),
+                ExpressionKind(cast("str", kind)),
+                cast("float", level),
+            )
 
 
 def performance_from_data(value: object) -> Performance:

@@ -73,7 +73,7 @@ from poser.reference_setups.surge.showcase import build as showcase
 
 pytestmark = pytest.mark.real_plugins
 
-SHORT = Performance(27, (NoteOn(0, 60, 100), NoteOff(20, 60)))
+SHORT = Performance(27, (NoteOn(0, 0, 60, 100), NoteOff(20, 0)))
 
 
 def render(
@@ -114,7 +114,9 @@ def test_a_windows_plugin_loads_from_its_binary_as_from_its_bundle(tmp_path: Pat
         if isinstance(instrument, PedalboardInstrument)
     }
     # Long enough for a plugin's latency to pass, unlike SHORT.
-    performance = Performance(SAMPLE_RATE // 2, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 4, 60)))
+    performance = Performance(
+        SAMPLE_RATE // 2, (NoteOn(0, 0, 60, 100), NoteOff(SAMPLE_RATE // 4, 0))
+    )
     bundles = 0
     for item in composition.config.instruments:
         if item.name not in pedalboard:
@@ -163,7 +165,9 @@ def test_a_plugin_loads_from_a_non_ascii_path(tmp_path: Path) -> None:
         1.0,
     )
     # Long enough for a plugin's latency to pass, unlike SHORT.
-    performance = Performance(SAMPLE_RATE // 2, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 4, 60)))
+    performance = Performance(
+        SAMPLE_RATE // 2, (NoteOn(0, 0, 60, 100), NoteOff(SAMPLE_RATE // 4, 0))
+    )
     audio = render(instrument, SoundRef(Identifier("surge")), performance, tmp_path / "copy.npy")
     assert audio.frames == performance.samples
     assert measure_peak_dbfs(audio.samples) > SILENCE_DBFS
@@ -193,7 +197,7 @@ def test_surge_restored_preset_keeps_its_first_note(tmp_path: Path, delay_sample
     off = next(
         event
         for event in performance.events
-        if isinstance(event, NoteOff) and event.pitch == first.pitch and event.sample > first.sample
+        if isinstance(event, NoteOff) and event.voice == first.voice and event.sample > first.sample
     )
     sound = instrument.resolve(bass.sound_ref)
     assert isinstance(sound, ResolvedSound), sound
@@ -234,7 +238,7 @@ def test_surge_factory_presets_take_effect_headlessly(
     print(f"headless factory preset selection: {versions}")
     # A4 is held throughout the 0.2-1.2 s analysis window; every request is a fresh attempt 1.
     performance = Performance(
-        2 * SAMPLE_RATE, (NoteOn(0, 69, 100), NoteOff(3 * SAMPLE_RATE // 2, 69))
+        2 * SAMPLE_RATE, (NoteOn(0, 0, 69, 100), NoteOff(3 * SAMPLE_RATE // 2, 0))
     )
 
     def measure(sound: ResolvedSound, label: str) -> HarmonicMetrics:
@@ -308,7 +312,7 @@ if mode == "single":
     # One call over the whole performance, which `render_fresh` never makes. This length is
     # short enough for Pedalboard's 32-bit duration to give the exact frame count.
     audio = plugin(
-        performance_messages(performance.events, 0),
+        performance_messages(performance.events, 0, {}),
         duration=(performance.samples + 0.5) / SAMPLE_RATE,
         **shape,
     )
@@ -361,24 +365,24 @@ def test_a_batched_render_equals_one_plugin_call_bit_for_bit(tmp_path: Path) -> 
         samples,
         (
             Control(0, 1, 0),
-            NoteOn(0, 57, 100),
+            NoteOn(0, 0, 57, 100),
             Control(chunk - 1, 1, 40),
-            NoteOn(chunk - 1, 64, 90),
-            NoteOff(chunk, 57),
+            NoteOn(chunk - 1, 1, 64, 90),
+            NoteOff(chunk, 0),
             Control(chunk, 1, 90),
-            NoteOn(chunk + 20000, 69, 110),
-            NoteOff(2 * chunk - 1, 64),
+            NoteOn(chunk + 20000, 2, 69, 110),
+            NoteOff(2 * chunk - 1, 1),
             Control(2 * chunk - 1, 74, 20),
             Control(2 * chunk, 74, 110),
-            NoteOn(2 * chunk, 61, 80),
+            NoteOn(2 * chunk, 3, 61, 80),
             Control(3 * chunk + 7, 1, 127),
-            NoteOff(4 * chunk + 100, 69),
-            NoteOff(5 * chunk - 1, 61),
-            NoteOn(5 * chunk - 1, 72, 100),
+            NoteOff(4 * chunk + 100, 2),
+            NoteOff(5 * chunk - 1, 3),
+            NoteOn(5 * chunk - 1, 4, 72, 100),
             Control(5 * chunk, 1, 0),
-            NoteOff(6 * chunk, 72),
-            NoteOn(6 * chunk, 45, 100),
-            NoteOff(samples - 1, 45),
+            NoteOff(6 * chunk, 4),
+            NoteOn(6 * chunk, 5, 45, 100),
+            NoteOff(samples - 1, 5),
         ),
     )
     job_path = tmp_path / "job.json"
@@ -463,11 +467,11 @@ def test_a_batched_render_is_byte_identical_to_one_call_per_chunk(tmp_path: Path
         samples,
         (
             Control(0, 1, 0),
-            NoteOn(0, 57, 100),
+            NoteOn(0, 0, 57, 100),
             *(Control(k * chunk + chunk // 2, 74, 20 + k) for k in range(chunks)),
-            NoteOn(cap, 61, 80),
-            NoteOff(cap + chunk + 5, 57),
-            NoteOff(samples - 1, 61),
+            NoteOn(cap, 1, 61, 80),
+            NoteOff(cap + chunk + 5, 0),
+            NoteOff(samples - 1, 1),
         ),
     )
     job_path = tmp_path / "job.json"
@@ -587,8 +591,8 @@ def test_a_long_release_preset_is_silent_until_its_note(tmp_path: Path, preset: 
     serum = PedalboardInstrument(
         config, tmp_path / "sounds", REAL_FORMATS, native(), PedalboardLimits(), 1.0
     )
-    note_on = NoteOn(SAMPLE_RATE // 2, 48, 100)
-    performance = Performance(3 * SAMPLE_RATE // 2, (note_on, NoteOff(SAMPLE_RATE, 48)))
+    note_on = NoteOn(SAMPLE_RATE // 2, 0, 48, 100)
+    performance = Performance(3 * SAMPLE_RATE // 2, (note_on, NoteOff(SAMPLE_RATE, 0)))
     first = note_on.sample
 
     audio = render(serum, SoundRef(config.name, preset), performance, tmp_path / "out.npy")
@@ -667,7 +671,7 @@ def test_three_renders_load_the_plugin_once(
     instrument = _surge_instrument(tmp_path)
     sound = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init Sine"))
     assert isinstance(sound, ResolvedSound), sound
-    performance = Performance(SAMPLE_RATE, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 2, 60)))
+    performance = Performance(SAMPLE_RATE, (NoteOn(0, 0, 60, 100), NoteOff(SAMPLE_RATE // 2, 0)))
     phases: list[str] = []
     watcher_mark = Watcher.mark
 
@@ -697,7 +701,7 @@ def test_a_pooled_render_is_byte_identical_to_the_fresh_path(tmp_path: Path) -> 
     instrument = _surge_instrument(tmp_path)
     sound = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init Sine"))
     assert isinstance(sound, ResolvedSound), sound
-    performance = Performance(SAMPLE_RATE, (NoteOn(0, 60, 100), NoteOff(SAMPLE_RATE // 2, 60)))
+    performance = Performance(SAMPLE_RATE, (NoteOn(0, 0, 60, 100), NoteOff(SAMPLE_RATE // 2, 0)))
     pooled_path, fresh_path = tmp_path / "pooled.npy", tmp_path / "fresh.npy"
     pool = WorkerPool()
     try:
@@ -722,7 +726,7 @@ def test_a_warm_worker_serves_a_different_preset_byte_identically(tmp_path: Path
     saw = instrument.resolve(SoundRef(Identifier("surge"), "presets/Templates/Init FM2"))
     assert isinstance(sine, ResolvedSound), sine
     assert isinstance(saw, ResolvedSound), saw
-    performance = Performance(SAMPLE_RATE, (NoteOn(0, 69, 100), NoteOff(SAMPLE_RATE // 2, 69)))
+    performance = Performance(SAMPLE_RATE, (NoteOn(0, 0, 69, 100), NoteOff(SAMPLE_RATE // 2, 0)))
     pooled = tmp_path / "pooled"
     pooled.mkdir()
     fresh = tmp_path / "fresh"

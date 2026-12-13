@@ -9,7 +9,7 @@ import struct
 from collections.abc import Sequence
 
 from poser.core.jsonvalue import Json
-from poser.core.performance import Control, NoteOff, NoteOn, Performance
+from poser.core.performance import Control, Expression, NoteOff, NoteOn, Performance
 from poser_scsynth.formats import SoundRecipe
 
 FIRST_NODE_ID = 1000
@@ -71,17 +71,19 @@ def build_score(
 def compile_score(recipe: SoundRecipe, performance: Performance, sample_rate: int) -> bytes:
     """Compile an already-checked recipe, without any engine or filesystem access.
 
-    Notes own distinct ids; note-offs release per-pitch LIFO by exact pitch, so 69.5 never
-    releases a 69 node; unmatched offs drop. Controllers are track-wide state: every mapped
-    change sets the root group (all existing voices, even during release), and is latched into
-    every future note. Thus controls before simultaneous note-ons and during silent gaps have the
-    same meaning as the core's automation timeline. Unmapped controls drop. The final empty
+    Each voice owns a distinct node id, and a note-off releases the node of the voice it names,
+    so overlapping notes of one pitch release at their own ends; an off for an unknown voice
+    drops. Expression events are ignored: this sound declares no expressions. Controllers are
+    track-wide state: every mapped change sets the root group (all existing voices, even during
+    release), and is latched into every future note. Thus controls before simultaneous note-ons
+    and during silent gaps have the same meaning as the core's automation timeline. Unmapped
+    controls drop. The final empty
     bundle runs the engine past the stem's last frame.
     """
     bundles = [osc_bundle(0.0, [_message("/d_recv", [recipe.synthdef])])]
     mapping = dict(recipe.controls)
     current: dict[str, float] = {}
-    opened: dict[float, list[int]] = {}
+    nodes: dict[int, int] = {}  # Voice to node id.
     next_id = FIRST_NODE_ID
     for event in performance.events:
         seconds = event.sample / sample_rate
@@ -89,7 +91,7 @@ def compile_score(recipe: SoundRecipe, performance: Performance, sample_rate: in
             case NoteOn():
                 node_id = next_id
                 next_id += 1
-                opened.setdefault(event.pitch, []).append(node_id)
+                nodes[event.voice] = node_id
                 args: list[int | float | str | bytes] = [
                     recipe.name,
                     node_id,
@@ -106,9 +108,11 @@ def compile_score(recipe: SoundRecipe, performance: Performance, sample_rate: in
                     args.extend([param, value])
                 bundles.append(osc_bundle(seconds, [_message("/s_new", args)]))
             case NoteOff():
-                if stack := opened.get(event.pitch):
-                    release = _message("/n_set", [stack.pop(), "gate", 0.0])
+                if (node_id := nodes.get(event.voice)) is not None:
+                    release = _message("/n_set", [node_id, "gate", 0.0])
                     bundles.append(osc_bundle(seconds, [release]))
+            case Expression():
+                pass  # The sound declares no expressions.
             case Control():
                 if param := mapping.get(event.control):
                     value = event.value / 127

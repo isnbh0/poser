@@ -38,6 +38,7 @@ from poser.core.report import (
     UnplannedNode,
     UnrenderedNode,
     report_failed,
+    truncation_text,
 )
 from poser.core.song import SongError
 
@@ -80,6 +81,7 @@ def format_table(report: Report, record: str) -> str:
             case UnrenderedNode() | UnplannedNode():
                 rows.append((node.name, str(node.status), gain, "-", "-", "-", "-"))
                 details.append(f"{node.name}: {node.detail}")
+    details.extend(truncation_text(finding) for finding in report.truncations)
     # Brackets cannot appear in a node name, so this row cannot be mistaken for a node.
     match report:
         case CompleteReport(mix=mix):

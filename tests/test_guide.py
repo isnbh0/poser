@@ -383,7 +383,14 @@ def test_report_fields_exist() -> None:
         "bands_db",
         "spans",
         "span_dbfs",
+        "truncations",
     } <= names
+
+
+def test_the_truncation_row_names_every_finding_field() -> None:
+    row = next(line for line in GUIDE.splitlines() if line.startswith("| `truncations` |"))
+    for field in dataclasses.fields(report.TruncationFinding):
+        assert f"`{field.name}`" in row
 
 
 def test_bands_are_named_with_their_ranges() -> None:

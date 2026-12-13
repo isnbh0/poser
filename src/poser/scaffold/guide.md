@@ -36,6 +36,15 @@ delivered file holds the window only. Without `preroll`, moving the earliest eve
 window moves the render start and changes every track's render inputs, so declare a `preroll` (and
 a `window`) to pin the keys against that edit.
 
+Every note plays on its own voice, ended by its own note-off. An instrument that sounds one voice
+per pitch cannot play two notes of one pitch at once, so, as DAWs' overlap removal does, when a
+later note of a pitch starts before an earlier one ends, the earlier note ends where the later one
+starts, and a note that starts with a later note of its pitch does not sound. A truncation never
+fails a render or an analysis: both `render-song` and `analyze-song` print a line for each one,
+including when the stem comes from the cache, `render-song --json` lists them under each node's
+`truncations`, and the report's `truncations` holds them. An instrument that sounds a voice per
+note plays overlapping notes in full.
+
 When the script format is enabled, write song scripts that import `poser` directly and run in
 this project's environment; omit any PEP 723 header. Loading a Python song runs its `build()`
 code, so load only trusted scripts. This short song shows the form:
@@ -339,6 +348,7 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | `bands_db` | Level in each frequency band, relative and uncalibrated |
 | `spans` | The beat spans the levels cover, up to the song's last beat, each with `beat` and `end`: the declared bars, each with its bar `number`, where the song declares a meter, and 4-beat spans where it declares none. A last span that would be shorter than 0.25 beats joins the one before it |
 | `span_dbfs` | RMS level of each entry of `spans` |
+| `truncations` | The report's top-level list of notes the plan ended early because a later note of the same pitch starts first, on an instrument that sounds one voice per pitch. Each finding has `node`, `pitch`, `at` (where the earlier note starts: a number of beats, or a position text such as `"2.5s"`), `cut_at` (where the later note starts, in the same form; equal to `at` when the earlier note is dropped because both start together), `samples_removed` (the length of sound cut from the earlier note), and `expressions_removed` (expression events dropped with it). A finding never fails the analysis |
 | `detail` | Why a node has no measurements |
 | `spectrogram` | The node's or the mix's spectrogram, as a path relative to the record directory |
 | `path` | The mix's audio file, as a path relative to the record directory |

@@ -21,8 +21,8 @@ from poser.core.names import (
     is_inner_relative,
     name_problem,
 )
-from poser.core.performance import Control, NoteOff, NoteOn, Performance
-from poser.core.ports import StemMeta
+from poser.core.performance import Control, Expression, NoteOff, NoteOn, Performance
+from poser.core.ports import ExpressionKind, StemMeta
 from poser.core.report import (
     BANDS,
     AnalyzedNode,
@@ -390,8 +390,8 @@ def test_make_audio_faults() -> None:
 
 
 def test_note_off() -> None:
-    assert NoteOff(0, 127).pitch == 127
-    for args in ((-1, 60), (0, -1), (0, 128), (True, 60), (0, True), (0.0, 60)):
+    assert NoteOff(0, 127).voice == 127
+    for args in ((-1, 0), (0, -1), (True, 0), (0, True), (0.0, 0)):
         _bad(NoteOff, *args)
 
 
@@ -403,13 +403,37 @@ def test_control() -> None:
 
 
 def test_note_on() -> None:
-    assert NoteOn(0, 60, 1).velocity == 1
-    for args in ((-1, 60, 100), (0, 128, 100), (0, 60, 0), (0, 60, 128), (0, 60, True)):
+    assert NoteOn(0, 0, 60, 1).velocity == 1
+    for args in (
+        (-1, 0, 60, 100),
+        (0, -1, 60, 100),
+        (0, True, 60, 100),
+        (0, 0, 128, 100),
+        (0, 0, 60, 0),
+        (0, 0, 60, 128),
+        (0, 0, 60, True),
+    ):
         _bad(NoteOn, *args)
 
 
+def test_expression() -> None:
+    assert Expression(0, 0, ExpressionKind.BEND, -48).value == -48.0
+    assert Expression(0, 0, ExpressionKind.PRESSURE, 1).value == 1.0
+    for args in (
+        (-1, 0, ExpressionKind.BEND, 0.0),
+        (0, -1, ExpressionKind.BEND, 0.0),
+        (0, 0, "bend", 0.0),
+        (0, 0, ExpressionKind.BEND, 49.0),
+        (0, 0, ExpressionKind.PRESSURE, 1.5),
+        (0, 0, ExpressionKind.TIMBRE, -0.5),
+        (0, 0, ExpressionKind.TIMBRE, math.nan),
+        (0, 0, ExpressionKind.TIMBRE, True),
+    ):
+        _bad(Expression, *args)
+
+
 def test_performance() -> None:
-    events = (NoteOff(0, 60), Control(0, 1, 5), NoteOn(0, 60, 100), NoteOff(9, 60))
+    events = (Control(0, 1, 5), NoteOn(0, 0, 60, 100), NoteOff(9, 0))
     assert Performance(10, events).events == events
     assert Performance(1, ()).samples == 1
     for samples in (0, True, -1):
@@ -417,10 +441,9 @@ def test_performance() -> None:
     _bad(Performance, 10, list(events))
     _bad(Performance, 10, ("event",))
     _bad(Performance, 9, events)  # An event at sample 9 is past 9 samples.
-    _bad(Performance, 10, (NoteOn(1, 60, 100), NoteOff(0, 60)))
-    _bad(Performance, 10, (NoteOn(0, 60, 100), NoteOff(0, 60)))
-    _bad(Performance, 10, (Control(0, 1, 5), NoteOff(0, 60)))
-    _bad(Performance, 10, (NoteOn(0, 60, 100), Control(0, 1, 5)))
+    _bad(Performance, 10, (NoteOn(1, 0, 60, 100), NoteOff(0, 0)))
+    _bad(Performance, 10, (NoteOn(0, 0, 60, 100), NoteOff(0, 0)))
+    _bad(Performance, 10, (NoteOn(0, 0, 60, 100), Control(1, 1, 5), Control(0, 1, 5)))
 
 
 # Cache
