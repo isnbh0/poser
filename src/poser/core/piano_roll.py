@@ -11,7 +11,6 @@ from poser.core.rules import (
     is_number,
     song_field_problems,
 )
-from poser.core.song import song_last_beat
 
 
 @dataclass(frozen=True)
@@ -69,7 +68,7 @@ class PianoRoll:
 def project_piano_roll(graph: Graph) -> PianoRoll:
     """Project the track nodes' authored notes and the declared bar starts, without consulting
     instruments."""
-    last = song_last_beat(graph)
+    last = graph.timeline.end_beat
     return PianoRoll(
         graph.bpm,
         tuple(PianoRollPanel(node.name, node.notes) for node in graph.track_nodes),

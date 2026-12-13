@@ -336,7 +336,7 @@ def test_span_levels_are_the_rms_of_each_span() -> None:
     audio = np.zeros((2, 6 * SAMPLE_RATE), dtype=np.float32)
     audio[:, : 2 * SAMPLE_RATE] = sine(1000.0, 2.0)
 
-    levels = span_dbfs(audio, [(0.0, 2.0), (2.0, 4.0)])
+    levels = span_dbfs(audio, [(0, 96000), (96000, 192000)])
 
     assert len(levels) == 2
     assert levels[0] == pytest.approx(-3.01, abs=0.02)
@@ -347,7 +347,7 @@ def test_span_levels_are_the_rms_of_each_span() -> None:
 def test_span_levels_past_the_audio_are_at_the_floor() -> None:
     audio = np.full((2, SAMPLE_RATE), 0.5, dtype=np.float32)
 
-    levels = span_dbfs(audio, [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)])
+    levels = span_dbfs(audio, [(0, 48000), (48000, 96000), (96000, 144000)])
 
     assert levels == [pytest.approx(-6.02, abs=0.01), LEVEL_FLOOR_DBFS, LEVEL_FLOOR_DBFS]
 

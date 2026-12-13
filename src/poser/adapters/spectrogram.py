@@ -1,6 +1,6 @@
 """The spectrogram visualizer: a PNG of each track's and the mix's spectrum over time.
 
-It relies on the port's precondition that audio is at least `TAIL_S` long.
+It relies on the port's precondition that audio is at least `timeline.TAIL_S` long.
 """
 
 from collections.abc import Mapping

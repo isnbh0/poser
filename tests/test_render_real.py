@@ -22,7 +22,6 @@ from poser.core.audio import (
     SAMPLE_RATE,
     SILENCE_DBFS,
     measure_peak_dbfs,
-    stem_samples,
 )
 from poser.core.loading import load_song
 from poser.core.rendering import Rendered
@@ -46,7 +45,7 @@ def test_demo_song_renders_from_a_non_ascii_directory(tmp_path: Path) -> None:
 def assert_demo_song_renders_aligned_audible_stems(directory: Path) -> None:
     song = load_song(SURGE_DIR / "demo.yaml", SONG_FORMATS)
     assert isinstance(song.source, Song)
-    expected_samples = stem_samples(song.graph)
+    expected_samples = song.graph.timeline.frames
 
     results = real_render(directory, song, "songs/demo.yaml")
 

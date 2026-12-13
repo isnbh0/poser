@@ -33,7 +33,6 @@ from poser.core.audio import (
     SAMPLE_RATE,
     Audio,
     measure_peak_dbfs,
-    stem_samples,
     write_raw_audio,
 )
 from poser.core.graph import DelayNode, EffectNode, Graph, TrackNode, Wire
@@ -218,7 +217,7 @@ def test_measure_takes_peak_clipping_and_spans_from_the_audio_and_levels_from_th
     None
 ):
     song = Song(bpm=120, tracks=(Track("lead", "fake", (Note(0, 60, 8, 100),)),))
-    samples = np.zeros((2, stem_samples(song.graph())), dtype=np.float32)
+    samples = np.zeros((2, song.graph().timeline.frames), dtype=np.float32)
     samples[:, :96000] = 0.5
     samples[:, 96000:192000] = 0.25
     samples[0, 10] = 1.5
@@ -230,7 +229,7 @@ def test_measure_takes_peak_clipping_and_spans_from_the_audio_and_levels_from_th
 
     assert measurements.peak_dbfs == measure_peak_dbfs(samples)
     assert measurements.clipped_samples == 2
-    assert measurements.span_dbfs == tuple(span_dbfs(samples, [(0.0, 2.0), (2.0, 4.0)]))
+    assert measurements.span_dbfs == tuple(span_dbfs(samples, [(0, 96000), (96000, 192000)]))
     assert measurements.span_dbfs == (-6.02, -12.04)
     assert measurements.integrated_lufs == -9.0
     assert measurements.bands_db == levels.bands_db
@@ -238,9 +237,9 @@ def test_measure_takes_peak_clipping_and_spans_from_the_audio_and_levels_from_th
 
 def test_the_last_level_stops_at_the_last_beat_and_leaves_out_the_tail() -> None:
     graph = Song(bpm=120, tracks=(Track("lead", "fake", (Note(0, 60, 10, 100),)),)).graph()
-    samples = np.zeros((2, stem_samples(graph)), dtype=np.float32)
-    last = int(graph.seconds(10) * SAMPLE_RATE)
-    samples[:, : int(graph.seconds(8) * SAMPLE_RATE)] = 0.5
+    samples = np.zeros((2, graph.timeline.frames), dtype=np.float32)
+    last = graph.timeline.sample(10)
+    samples[:, : graph.timeline.sample(8)] = 0.5
     samples[:, last:] = 0.5
     assert samples.shape[1] > last
 
@@ -339,7 +338,7 @@ def test_mix_is_the_gain_weighted_sum_of_the_stems(tmp_path: Path) -> None:
 
     report = setup.analyze_complete(make_song(gain=-6.0))
 
-    mix = setup.audio_files.read(setup.mix_path(), stem_samples(make_song().graph()))
+    mix = setup.audio_files.read(setup.mix_path(), make_song().graph().timeline.frames)
     assert np.allclose(mix.samples, 0.5 * 10 ** (-6 / 20) + 0.2)
     lead, bass = report.nodes
     assert lead.gain_db == -6.0
@@ -350,13 +349,13 @@ def test_mix_is_the_gain_weighted_sum_of_the_stems(tmp_path: Path) -> None:
 def test_stray_stem_does_not_enter_the_mix(tmp_path: Path) -> None:
     setup = Setup(tmp_path)
     with setup.store.write_unit("f" * 64) as draft:
-        frames = stem_samples(make_song().graph())
+        frames = make_song().graph().timeline.frames
         write_raw_audio(draft.stem_path(0), np.full((2, frames), 0.25, dtype=np.float32))
         draft.describe(0, StemStatus.RENDERED, -12.0)
 
     setup.analyze()
 
-    mix = setup.audio_files.read(setup.mix_path(), stem_samples(make_song().graph()))
+    mix = setup.audio_files.read(setup.mix_path(), make_song().graph().timeline.frames)
     assert np.allclose(mix.samples, 0.7)
 
 
@@ -374,7 +373,7 @@ def test_report_keys_are_the_keys_of_the_stored_objects(tmp_path: Path) -> None:
 def spoil(setup: Setup, case: str) -> Song:
     """Spoil the bass stem one way and return the song to analyze."""
     stem = setup.stored_stem(make_song(), 1)
-    frames = stem_samples(make_song().graph())
+    frames = make_song().graph().timeline.frames
     match case:
         case "missing" | "missing_and_unresolved":
             setup.forget(make_song(), 1)
@@ -395,7 +394,7 @@ def spoil(setup: Setup, case: str) -> Song:
     return make_song()
 
 
-FRAMES = stem_samples(make_song().graph())
+FRAMES = make_song().graph().timeline.frames
 
 
 NOT_RENDERED = "render-song has not rendered this node's current inputs"

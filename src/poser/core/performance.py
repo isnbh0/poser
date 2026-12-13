@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
-from poser.core.audio import sample_at, stem_samples
 from poser.core.graph import Graph
 from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.rules import (
@@ -17,6 +16,7 @@ from poser.core.rules import (
     normal_pitch,
     plain_number,
 )
+from poser.core.timeline import Timeline
 
 
 class PitchSupport(StrEnum):
@@ -115,7 +115,7 @@ class Performance:
             previous = order
 
 
-def _ramp_events(graph: Graph, start: ControlChange, end: ControlChange) -> list[Control]:
+def _ramp_events(timeline: Timeline, start: ControlChange, end: ControlChange) -> list[Control]:
     """Return one event per value along a linear segment, at the beat where the line rounds to it.
 
     The segment's start value is the start entry's own event, so values run from one past it.
@@ -124,7 +124,7 @@ def _ramp_events(graph: Graph, start: ControlChange, end: ControlChange) -> list
     direction = 1 if end.value > start.value else -1
     return [
         Control(
-            sample_at(graph, start.beat + (step - 0.5) / span * (end.beat - start.beat)),
+            timeline.sample(start.beat + (step - 0.5) / span * (end.beat - start.beat)),
             start.control,
             start.value + direction * step,
         )
@@ -132,7 +132,7 @@ def _ramp_events(graph: Graph, start: ControlChange, end: ControlChange) -> list
     ]
 
 
-def _control_events(graph: Graph, timed: Timed) -> list[Control]:
+def _control_events(timeline: Timeline, timed: Timed) -> list[Control]:
     """Return a member's controller changes as events in time order.
 
     Each controller holds its first value from the start of the song, as automation does in a
@@ -143,14 +143,14 @@ def _control_events(graph: Graph, timed: Timed) -> list[Control]:
     events: list[Control] = []
     seen: set[int] = set()
     for index, change in enumerate(timed.cc):
-        events.append(Control(sample_at(graph, change.beat), change.control, change.value))
+        events.append(Control(timeline.sample(change.beat), change.control, change.value))
         if change.control not in seen:
             seen.add(change.control)
             events.append(Control(0, change.control, change.value))
         if change.shape == "linear":
             # The constructor guarantees a later change to the same controller.
             target = next(c for c in timed.cc[index + 1 :] if c.control == change.control)
-            events.extend(_ramp_events(graph, change, target))
+            events.extend(_ramp_events(timeline, change, target))
     events.sort(key=lambda event: event.sample)
 
     last_at_sample = {
@@ -176,15 +176,16 @@ def perform(graph: Graph, timed: Timed) -> Performance:
     a note-off just after the note-on it should precede. A note ends at least one sample after it
     starts.
     """
+    timeline = graph.timeline
     events: list[Event] = []
     for note in timed.notes:
-        start = sample_at(graph, note.beat)
-        end = max(sample_at(graph, note.beat + note.length), start + 1)
+        start = timeline.sample(note.beat)
+        end = max(timeline.sample(note.beat + note.length), start + 1)
         events.append(NoteOn(start, note.pitch, note.velocity))
         events.append(NoteOff(end, note.pitch))
-    events.extend(_control_events(graph, timed))
+    events.extend(_control_events(timeline, timed))
     events.sort(key=lambda event: (event.sample, _rank(event)))
-    return Performance(stem_samples(graph), tuple(events))
+    return Performance(timeline.frames, tuple(events))
 
 
 @dataclass(frozen=True)

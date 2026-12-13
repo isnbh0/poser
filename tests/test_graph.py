@@ -452,7 +452,7 @@ def test_song_graph_is_one_isolated_node_per_track(song: Song) -> None:
     assert graph.bpm == song.bpm
     assert graph.wires == ()
     assert graph.mode == "acyclic"
-    assert graph.seconds(1) == song.seconds(1)
+    assert graph.timeline.seconds(1) == pytest.approx(60 / song.bpm)
     assert [node.name for node in graph.nodes] == [track.name for track in song.tracks]
     for node, track in zip(graph.nodes, song.tracks, strict=True):
         assert isinstance(node, TrackNode)

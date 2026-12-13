@@ -1,4 +1,4 @@
-"""Audio: the stem format, the song's timeline in samples, and stem-format audio values."""
+"""Audio: the stem format and stem-format audio values."""
 
 from dataclasses import dataclass
 from enum import StrEnum
@@ -8,14 +8,10 @@ from typing import cast, final
 import numpy as np
 from numpy.lib.format import read_array_header_1_0, read_array_header_2_0, read_magic
 
-from poser.core.graph import Graph
-from poser.core.rules import last_beat
-
 SAMPLE_RATE = 48000
 NUM_CHANNELS = 2
 SILENCE_DBFS = -60.0
 FLOOR_DBFS = -120.0  # Reported for digital silence, because JSON has no -inf.
-TAIL_S = 2.0
 STEM_BIT_DEPTH = 32  # Float WAV, so levels above full scale survive until mixing.
 
 
@@ -30,28 +26,6 @@ def measure_peak_dbfs(samples: np.ndarray) -> float:
     if np.isfinite(samples).all():
         return to_dbfs(float(np.abs(samples).max(initial=0.0)))
     return to_dbfs(float(np.abs(samples[np.isfinite(samples)]).max(initial=0.0)))
-
-
-def song_duration_s(graph: Graph) -> float:
-    """Return the length shared by every stem: the song's last beat plus the tail. Pedalboard
-    ignores messages after the end, so changes must fall within.
-    """
-    return graph.seconds(last_beat(graph.track_nodes)) + TAIL_S
-
-
-def expected_samples(duration_s: float) -> int:
-    """Return the sample count Pedalboard renders, which truncates rather than rounds."""
-    return int(duration_s * SAMPLE_RATE)
-
-
-def stem_samples(graph: Graph) -> int:
-    """Return the frame count of every stem of the song."""
-    return expected_samples(song_duration_s(graph))
-
-
-def sample_at(graph: Graph, beat: float) -> int:
-    """Return the sample a beat falls on."""
-    return round(graph.seconds(beat) * SAMPLE_RATE)
 
 
 class AudioFault(StrEnum):

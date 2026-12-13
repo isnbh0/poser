@@ -883,8 +883,8 @@ class Measurer(Protocol):
         ...
 
     def measure(self, audio: "Audio") -> "Levels":
-        """Return the audio's levels. Precondition: `audio` is at least TAIL_S long, as every
-        stem and mix is."""
+        """Return the audio's levels. Precondition: `audio` is at least `timeline.TAIL_S` long,
+        as every stem and mix is."""
         ...
 
 
@@ -905,7 +905,7 @@ class Visualizer(Protocol):
 
     def draw(self, audio: "Audio", path: Path, title: str) -> None:
         """Write an image of the audio to `path`, whose parent exists. Precondition: `audio` is
-        at least TAIL_S long, as every stem and mix is."""
+        at least `timeline.TAIL_S` long, as every stem and mix is."""
         ...
 
 

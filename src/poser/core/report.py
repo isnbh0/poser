@@ -11,12 +11,12 @@ from typing import ClassVar, cast
 
 import numpy as np
 
-from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS
+from poser.core.audio import SILENCE_DBFS
 from poser.core.graph import NODE_KINDS, Graph, NodeKind
 from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.meter import Stretch
 from poser.core.rules import plain_number, span_problems
-from poser.core.song import is_int, is_number, song_last_beat
+from poser.core.song import is_int, is_number
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
 
 MIX_NAME = "mix"
@@ -149,7 +149,7 @@ def level_spans(graph: Graph) -> tuple[LevelSpan, ...]:
     gives unnumbered spans of UNMETERED_SPAN_BEATS counted from its start, the last cut at its
     end. A graph with no notes or controller changes has none.
     """
-    last = song_last_beat(graph)
+    last = graph.timeline.end_beat
     numbered = iter(graph.meter.bars(last))
     spans: list[LevelSpan] = []
     for stretch in graph.meter.stretches(last):
@@ -704,14 +704,13 @@ def record_report(text: str) -> RecordReport | None:
     )
 
 
-def span_dbfs(audio: np.ndarray, bounds: Sequence[tuple[float, float]]) -> list[float]:
-    """Return the RMS level in dBFS between each `(start_s, end_s)` pair of seconds."""
+def span_dbfs(audio: np.ndarray, bounds: Sequence[tuple[int, int]]) -> list[float]:
+    """Return the RMS level in dBFS between each `(start, stop)` pair of sample indexes. A stop
+    past the audio is clamped to its length."""
     mono = audio.mean(axis=0, dtype=np.float64)
     levels = []
-    for start_s, end_s in bounds:
-        start = int(start_s * SAMPLE_RATE)
-        stop = min(int(end_s * SAMPLE_RATE), mono.size)
-        span = mono[start:stop]
+    for start, end in bounds:
+        span = mono[start : min(end, mono.size)]
         rms = math.sqrt(float(np.mean(span**2))) if span.size else 0.0
         level = 20.0 * math.log10(rms) if rms > 0 else LEVEL_FLOOR_DBFS
         levels.append(round(max(level, LEVEL_FLOOR_DBFS), 2))

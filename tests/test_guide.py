@@ -15,18 +15,18 @@ import poser
 from poser.adapters.song_formats import SONG_FORMATS
 from poser.compose import DEFAULT_PRESET, PRESETS, read_config
 from poser.core import analysis, checks, music, report, song
-from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, TAIL_S
+from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE
 from poser.core.graph import Graph
 from poser.core.guide import FIRST_INSTRUMENT_PLACEHOLDER
 from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
 from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
-from poser.core.rules import MAX_SONG_S
 from poser.core.song import Song, SongError, parse_song
 from poser.core.song import Song as SongValue
 from poser.core.sounds import parse_sound_ref
 from poser.core.statuses import RENDER_STATUSES
+from poser.core.timeline import MAX_SONG_S, TAIL_S
 
 GUIDE_PATH = SCAFFOLD_DIR / "guide.md"
 GUIDE = GUIDE_PATH.read_text(encoding="utf-8")

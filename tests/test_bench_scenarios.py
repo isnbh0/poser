@@ -79,7 +79,7 @@ def test_durations_match_the_short_and_long_contracts() -> None:
     for item in bench.SCENARIOS:
         song = bench.build_scenario_song(item, "synth")
         last_beat = max(note.beat + note.length for track in song.tracks for note in track.notes)
-        duration = song.seconds(last_beat)
+        duration = song.graph().timeline.seconds(last_beat)
         expected = 30.0 if item.length == "short" else 180.0
         assert duration == pytest.approx(expected, rel=0.01), item.name
 

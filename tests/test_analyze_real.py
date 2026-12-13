@@ -9,7 +9,6 @@ from pedalboard.io import ReadableAudioFile
 
 from poser.adapters.song_formats import SONG_FORMATS
 from poser.core.analysis import report_json
-from poser.core.audio import stem_samples
 from poser.core.loading import load_song
 from poser.core.report import CompleteReport, Defect
 
@@ -33,7 +32,7 @@ def test_demo_song_mixes_and_analyzes(tmp_path: Path) -> None:
     record = tmp_path / "renders" / "songs" / "demo.yaml" / "records" / report.record_key
     assert (tmp_path / "renders" / "songs" / "demo.yaml" / "latest").resolve() == record.resolve()
     with ReadableAudioFile(str(record / report.mix.path)) as mix:  # ty: ignore[no-matching-overload]
-        assert mix.frames == stem_samples(song.graph)
+        assert mix.frames == song.graph.timeline.frames
 
 
 @pytest.mark.real_plugins

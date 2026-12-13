@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import cast
 
-from poser.core.audio import stem_samples
 from poser.core.cache import (
     DelayInput,
     DelayMemberInput,
@@ -284,7 +283,7 @@ def plan(graph: Graph, resolutions: Mapping[str, Resolution]) -> Plan:
     (unsupported_pitch). Upstream failures are checked first, so a node downstream of a failure
     reports that failure whatever its own resolution.
     """
-    frames = stem_samples(graph)
+    frames = graph.timeline.frames
     units: list[Unit] = []
     places: dict[str, tuple[Unit, int]] = {}
     for group in graph.groups():

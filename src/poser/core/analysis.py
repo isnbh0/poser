@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from poser.core.audio import Audio, stem_samples, to_dbfs
+from poser.core.audio import Audio, to_dbfs
 from poser.core.cache import RECORD_SCHEMA_VERSION, mix_key, record_key
 from poser.core.graph import Graph, GraphNode
 from poser.core.jsonvalue import JsonValue
@@ -99,7 +99,8 @@ def measure(
     feeds both the peak and the clipping count."""
     samples = audio.samples
     levels = measurer.measure(audio)
-    bounds = [(graph.seconds(span.beat), graph.seconds(span.end)) for span in spans]
+    timeline = graph.timeline
+    bounds = [timeline.span_samples(span.beat, span.end) for span in spans]
     magnitudes = np.abs(samples)
     return Measurements(
         peak_dbfs=to_dbfs(float(magnitudes.max(initial=0.0))),
@@ -186,7 +187,7 @@ def _analyze(
     analysis that keeps no record relinks `latest` to the record the session opened with."""
     loaded.check_effects([*effects])
     graph = loaded.graph
-    frames = stem_samples(graph)
+    frames = graph.timeline.frames
     spans = level_spans(graph)
     resolutions = resolve_all(graph, instruments, effects)
     planned = plan(graph, resolutions)

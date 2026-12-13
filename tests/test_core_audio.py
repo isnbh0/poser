@@ -12,16 +12,15 @@ from poser.core.audio import (
     FLOOR_DBFS,
     NUM_CHANNELS,
     SAMPLE_RATE,
-    TAIL_S,
     Audio,
     AudioFault,
     AudioProblem,
     measure_peak_dbfs,
     read_raw_audio,
-    stem_samples,
     write_raw_audio,
 )
-from poser.core.song import ControlChange, Note, Song, Track, song_last_beat
+from poser.core.song import ControlChange, Note, Song, Track
+from poser.core.timeline import TAIL_S
 
 FRAMES = 1000
 
@@ -53,8 +52,9 @@ def song_of(bpm: float, notes: tuple[Note, ...], cc: tuple[ControlChange, ...] =
     ],
 )
 def test_stem_samples_cover_the_last_beat_and_the_tail(song: Song) -> None:
-    expected = int((song.seconds(song_last_beat(song.graph())) + TAIL_S) * SAMPLE_RATE)
-    assert stem_samples(song.graph()) == expected
+    graph = song.graph()
+    expected = int((graph.timeline.seconds(graph.timeline.end_beat) + TAIL_S) * SAMPLE_RATE)
+    assert graph.timeline.frames == expected
 
 
 def test_peak_of_half_scale_is_minus_six_dbfs() -> None:

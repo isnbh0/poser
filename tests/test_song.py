@@ -38,8 +38,9 @@ def valid_song() -> dict[str, object]:
     return {"bpm": 120, "tracks": [valid_track()]}
 
 
-def test_seconds_uses_bpm() -> None:
-    assert parse_song({**valid_song(), "bpm": 90}).seconds(3) == pytest.approx(2.0)
+def test_graph_timeline_uses_bpm() -> None:
+    graph = parse_song({**valid_song(), "bpm": 90}).graph()
+    assert graph.timeline.seconds(3) == pytest.approx(2.0)
 
 
 def first_item(container: dict[str, object], key: str) -> dict[str, object]:

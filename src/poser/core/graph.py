@@ -19,12 +19,14 @@ from poser.core.rules import (
     duplicate_name_problems,
     is_int,
     is_number,
+    last_beat,
     length_problems,
     note_to_data,
     plain_number,
     song_field_problems,
     track_problems,
 )
+from poser.core.timeline import Timeline
 
 # A node is a track, an effect chain, or a delay line; a wire carries audio or control.
 type NodeKind = Literal["track", "effect", "delay"]
@@ -199,8 +201,10 @@ class Graph:
         """Return the wires into the named node, in declaration order."""
         return tuple(wire for wire in self.wires if wire.to_name == name)
 
-    def seconds(self, beat: float) -> float:
-        return beat * 60 / self.bpm
+    @property
+    def timeline(self) -> Timeline:
+        """The graph's tempo and last beat as the one converter of positions to time."""
+        return Timeline(self.bpm, last_beat(self.track_nodes))
 
     def to_data(self) -> "GraphData":
         """Return the graph as plain data: its tempo and mode, each node's kind payload, and every

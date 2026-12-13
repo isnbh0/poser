@@ -44,7 +44,6 @@ from poser.core.rules import (
     is_int,
     is_number,
     is_shape,
-    last_beat,
     length_problems,
     note_problems,
     note_to_data,
@@ -131,9 +130,6 @@ class Song:
             raise SongError(problems)
         object.__setattr__(self, "tracks", tuple(self.tracks))
 
-    def seconds(self, beat: float) -> float:
-        return beat * 60 / self.bpm
-
     def graph(self) -> Graph:
         """Compile the song to its graph: each track's node followed by its effect chain, wired
         in series, in song order, with the song's marks and meter.
@@ -185,11 +181,6 @@ class Song:
             marks=self.marks,
             meter=self.meter,
         )
-
-
-def song_last_beat(graph: Graph) -> float:
-    """Return the latest note end or controller change across a graph's nodes."""
-    return last_beat(graph.track_nodes)
 
 
 def _leaf_flags(recipes: Sequence[str]) -> Sequence[tuple[bool, str]]:

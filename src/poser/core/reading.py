@@ -18,7 +18,7 @@ from poser.core.jsonvalue import JsonValue
 from poser.core.marks import LAYER_PATTERN, LayerName, Mark
 from poser.core.names import Identifier, NodeName
 from poser.core.rules import Note, line_problems, plain_number, span_problems
-from poser.core.song import is_number, song_last_beat
+from poser.core.song import is_number
 
 
 @runtime_checkable
@@ -195,7 +195,7 @@ class ScoreRequest:
     @property
     def end(self) -> float:
         """The song's last beat: its latest note end or controller change, over every track."""
-        return float(song_last_beat(self.song))
+        return float(self.song.timeline.end_beat)
 
     def notes(self) -> tuple[Note, ...]:
         """The selected tracks' notes, track by track in selection order."""

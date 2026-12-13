@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import pytest
 
-from poser.core.audio import SAMPLE_RATE, TAIL_S
+from poser.core.audio import SAMPLE_RATE
 from poser.core.performance import (
     Control,
     Event,
@@ -20,6 +20,7 @@ from poser.core.performance import (
     performance_to_data,
 )
 from poser.core.song import ControlChange, Note, Song, Track
+from poser.core.timeline import TAIL_S
 
 
 def make_song(*tracks: Track, bpm: float = 120) -> Song:

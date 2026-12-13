@@ -614,3 +614,67 @@ def test_the_showcase_states_its_key() -> None:
     ).layers["key"]
     assert isinstance(layer, ParsedLayer)
     assert [parsed.value for parsed in layer.marks] == [KeyMark(9, "minor")]
+
+
+SAMPLE_RATE_ARITHMETIC = {
+    "poser/core/rendering.py": (
+        "render timing and the late-start tolerance are durations of audio, not song positions"
+    ),
+}
+
+
+def _is_named(node: ast.expr, name: str) -> bool:
+    return (isinstance(node, ast.Name) and node.id == name) or (
+        isinstance(node, ast.Attribute) and node.attr == name
+    )
+
+
+def time_conversions(root: Path = POSER, *, core: Path = CORE) -> list[str]:
+    """Return `file:line` for each arithmetic operation under `root`, outside `core/timeline.py`,
+    that has a `bpm` operand, or, in `core`, multiplies or divides by `SAMPLE_RATE` in a module
+    not listed in `SAMPLE_RATE_ARITHMETIC`."""
+    found: list[str] = []
+    for path in source_files(root):
+        relative = path.relative_to(root.parent).as_posix()
+        if relative == "poser/core/timeline.py":
+            continue
+        in_core = core in path.parents
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+            if isinstance(node, ast.BinOp):
+                operands = [node.left, node.right]
+                operator: ast.operator = node.op
+            elif isinstance(node, ast.AugAssign):
+                operands = [node.target, node.value]
+                operator = node.op
+            else:
+                continue
+            if any(_is_named(operand, "bpm") for operand in operands) or (
+                in_core
+                and isinstance(operator, ast.Mult | ast.Div | ast.FloorDiv)
+                and relative not in SAMPLE_RATE_ARITHMETIC
+                and any(_is_named(operand, "SAMPLE_RATE") for operand in operands)
+            ):
+                found.append(f"{relative}:{node.lineno}")
+    return found
+
+
+def test_only_timeline_converts_time() -> None:
+    assert time_conversions() == []
+
+
+def test_the_time_conversion_check_can_fail(tmp_path: Path) -> None:
+    core = tmp_path / "poser" / "core"
+    core.mkdir(parents=True)
+    (core / "bad.py").write_text(
+        "a = beat * 60 / graph.bpm\nb = seconds * SAMPLE_RATE\nc = SAMPLE_RATE + 1\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert time_conversions(tmp_path / "poser", core=core) == [
+        "poser/core/bad.py:1",
+        "poser/core/bad.py:2",
+    ]
+
+
+def test_audio_imports_no_core_module() -> None:
+    assert {name for name in imports(CORE / "audio.py") if name.startswith("poser")} == set()

@@ -18,7 +18,6 @@ from poser.adapters.pedalboard.formats import PresetError, PresetFormat
 from poser.core.audio import (
     NUM_CHANNELS,
     SAMPLE_RATE,
-    TAIL_S,
     Audio,
     read_raw_audio,
 )
@@ -50,6 +49,7 @@ from poser.core.report import BANDS, Levels
 from poser.core.song import Note, Song, SongError, Track
 from poser.core.sounds import SoundRef
 from poser.core.statuses import SoundFailureStatus, StemStatus
+from poser.core.timeline import TAIL_S
 
 CONTRACT_FRAMES = int(TAIL_S * SAMPLE_RATE)
 

@@ -11,7 +11,7 @@ from poser.adapters.measuring import StandardMeasurer, bands_db
 from poser.adapters.mixing import GainMixer
 from poser.adapters.spectrogram import SPECGRAM_NFFT, SpectrogramVisualizer, spectrogram_figure
 from poser.core.analysis import measure
-from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio, stem_samples
+from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
 from poser.core.names import TrackName
 from poser.core.ports import MixInput
 from poser.core.report import BANDS, level_spans
@@ -123,7 +123,7 @@ MEASURED_SONG = Song(bpm=120, tracks=(Track("lead", "Serum", (Note(0, 60, 8, 100
 
 def rising_chord() -> np.ndarray:
     """Return 100 Hz and 1 kHz on the left and 1 kHz and 5 kHz on the right, rising over 4 s."""
-    t = np.arange(stem_samples(MEASURED_SONG.graph())) / SAMPLE_RATE
+    t = np.arange(MEASURED_SONG.graph().timeline.frames) / SAMPLE_RATE
     rise = np.minimum(t / 4.0, 1.0)
     left = rise * (0.3 * np.sin(2 * np.pi * 100 * t) + 0.2 * np.sin(2 * np.pi * 1000 * t))
     right = rise * (0.2 * np.sin(2 * np.pi * 1000 * t) + 0.1 * np.sin(2 * np.pi * 5000 * t))
@@ -161,7 +161,7 @@ def test_standard_measurer_gives_no_loudness_for_silence() -> None:
 def test_span_count_ends_at_the_last_beat(bpm: float, bars: int) -> None:
     note = Note(beat=0, pitch=60, length=4 * bars, velocity=100)
     song = Song(bpm=bpm, tracks=(Track("lead", "Serum", (note,)),))
-    audio = Audio(np.full((2, stem_samples(song.graph())), 0.5, dtype=np.float32))
+    audio = Audio(np.full((2, song.graph().timeline.frames), 0.5, dtype=np.float32))
 
     graph = song.graph()
     measured = measure(audio, graph, StandardMeasurer(), level_spans(graph))

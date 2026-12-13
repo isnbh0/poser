@@ -9,6 +9,7 @@ from typing import Literal, NotRequired, Protocol, TypedDict, TypeGuard, cast
 
 from poser.core.names import Identifier, TrackName
 from poser.core.sounds import parse_sound_ref
+from poser.core.timeline import length_problem
 
 # A track's level in decibels, applied at mixdown.
 GAIN_MIN_DB, GAIN_MAX_DB = -60, 12
@@ -18,9 +19,6 @@ CONTROL_MAX = 119
 # `step` holds a value until the next change of its controller; `linear` ramps to that change.
 type Shape = Literal["step", "linear"]
 SHAPES: tuple[Shape, ...] = ("step", "linear")
-
-# The longest a song may run, to its last beat. Every frame count of a valid song fits in an int.
-MAX_SONG_S = 3600.0
 
 
 class SongError(Exception):
@@ -372,18 +370,8 @@ def last_beat(values: Sequence[Timed]) -> float:
 
 def length_problems(bpm: float, values: Sequence[Timed], where: str) -> list[str]:
     """Check that a song or graph with a valid bpm and valid members ends within `MAX_SONG_S`."""
-    try:
-        seconds = float(last_beat(values) * 60 / bpm)
-    except OverflowError:
-        seconds = math.inf
-    if seconds <= MAX_SONG_S:
-        return []
-    return [
-        (
-            f"{where}: must end within {MAX_SONG_S:.0f} seconds, but its last beat is at "
-            f"{seconds:.0f} seconds"
-        )
-    ]
+    problem = length_problem(bpm, last_beat(values), where)
+    return [] if problem is None else [problem]
 
 
 # The plain-data form of the timed values, shared by the song and graph records so both write a

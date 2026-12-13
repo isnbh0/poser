@@ -493,6 +493,4 @@ def test_two_engine_mix_sums_the_leaves(tmp_path: Path) -> None:
 
 
 def stem_samples_of(song: Song) -> int:
-    from poser.core.audio import stem_samples
-
-    return stem_samples(song.graph())
+    return song.graph().timeline.frames
