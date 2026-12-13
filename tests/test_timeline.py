@@ -4,13 +4,14 @@ import math
 import random
 
 import pytest
+from lanes import Change, lanes
 
 from poser.core import audio, timeline
 from poser.core.cache import TrackInput, unit_key
 from poser.core.errors import SongError
 from poser.core.jsonvalue import JsonValue
 from poser.core.performance import perform, performance_to_data
-from poser.core.song import ControlChange, Note, Song, Track
+from poser.core.song import Note, Song, Track
 from poser.core.timeline import (
     MAX_SONG_S,
     NO_MARKERS,
@@ -23,6 +24,7 @@ from poser.core.timeline import (
     Seconds,
     Timeline,
     Window,
+    abs_sample,
     compare_positions,
     parse_duration,
     parse_position,
@@ -308,7 +310,7 @@ def test_the_window_is_measured_by_differences_on_one_grid() -> None:
     assert line.window_offset == line.window_start - line.render_start
     assert line.window_frames == line.window_end - line.window_start
     assert line.frames == line.window_offset + line.window_frames
-    assert line.window_start == line.abs_sample(0.3333333)
+    assert line.window_start == abs_sample(0.3333333)
 
 
 def test_end_beat_is_capped_at_the_window_end() -> None:
@@ -451,7 +453,7 @@ def test_a_controller_change_counts_as_an_event() -> None:
                 "lead",
                 "fake",
                 (Note(at=0, pitch=60, length=1, velocity=90),),
-                cc=(ControlChange(beat=4, control=1, value=5),),
+                automation=lanes(Change(beat=4, control=1, value=5)),
             ),
         ),
     )
@@ -499,10 +501,10 @@ def test_the_timeline_keeps_the_pinned_performance_and_key() -> None:
                     Note(at=1.5, pitch=64, length=0.5, velocity=90),
                     Note(at=3, pitch=67, length=1, velocity=80),
                 ),
-                cc=(
-                    ControlChange(beat=0, control=1, value=0, shape="linear"),
-                    ControlChange(beat=2.5, control=1, value=10),
-                    ControlChange(beat=4, control=7, value=64),
+                automation=lanes(
+                    Change(beat=0, control=1, value=0, shape="linear"),
+                    Change(beat=2.5, control=1, value=10),
+                    Change(beat=4, control=7, value=64),
                 ),
             ),
             Track("bass", "fake", (Note(at=0, pitch=40, length=4, velocity=100),)),
@@ -513,3 +515,54 @@ def test_the_timeline_keeps_the_pinned_performance_and_key() -> None:
 
     assert performance_to_data(performance) == GOLDEN_PERFORMANCE
     assert unit_key(TrackInput("a" * 64, performance)) == GOLDEN_UNIT_KEY
+
+
+# The spec's worked cases
+
+
+@pytest.mark.parametrize(("preroll", "offset"), [(None, 0), (Seconds(0.17), 8160)])
+def test_an_88_second_window_is_4_224_000_frames_whatever_the_preroll(
+    preroll: Seconds | None, offset: int
+) -> None:
+    line = Timeline(
+        120, window=Window("0s", "88s"), preroll=preroll, extents=(note_extent(Beats(0)),)
+    )
+    assert line.window_frames == 4_224_000
+    assert line.window_offset == offset
+
+
+def test_a_note_170_ms_early_starts_the_render_there_and_sounds_at_sample_0() -> None:
+    song = song_with(Note(at="-170ms", pitch=60, length=1, velocity=90))
+    assert song.timeline.render_start == -8160
+    graph = song.graph()
+    (on, *_) = perform(graph, graph.instrument_nodes[0]).events
+    assert on.sample == 0
+
+
+def test_a_shorter_preroll_leaves_that_note_before_the_render_start() -> None:
+    with pytest.raises(SongError, match=r"notes\[0\]\.at: starts before the render start"):
+        song_with(
+            Note(at="-170ms", pitch=60, length=1, velocity=90),
+            window=Window(0, 4),
+            preroll=Seconds(0.1),
+        )
+
+
+def test_moving_a_seconds_marker_by_one_second_moves_what_is_tied_to_it_by_48_000() -> None:
+    def sample(marker: float) -> int:
+        line = Timeline(
+            120, Markers({"hit": Seconds(marker)}), extents=(note_extent(FromMarker("hit")),)
+        )
+        return abs_sample(line.seconds(FromMarker("hit", Seconds(0.069))))
+
+    assert abs(sample(3) - sample(2) - 48_000) <= 1
+
+
+@pytest.mark.parametrize("bpm", [60, 97, 120.5])
+def test_an_all_beats_song_places_every_note_at_its_rounded_sample(bpm: float) -> None:
+    beats = [0, 0.25, 1 / 3, 2.5, 7.125]
+    notes = tuple(Note(at=beat, pitch=60, length=0.5, velocity=90) for beat in beats)
+    song = Song(bpm, (Track("lead", "fake", notes),))
+    assert song.timeline.render_start == 0
+    for beat in beats:
+        assert song.timeline.sample(Beats(beat)) == round(beat * 60 / bpm * SAMPLE_RATE)

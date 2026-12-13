@@ -14,6 +14,7 @@ from helpers import (
     real_render,
     require_instrument,
 )
+from lanes import Change, lanes
 from pedalboard.io import ReadableAudioFile
 
 from poser.adapters.song_formats import SONG_FORMATS
@@ -25,7 +26,7 @@ from poser.core.audio import (
 )
 from poser.core.loading import load_song
 from poser.core.rendering import Rendered
-from poser.core.song import ControlChange, Note, Song, Track
+from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
 
 
@@ -64,9 +65,9 @@ def assert_demo_song_renders_aligned_audible_stems(directory: Path) -> None:
 SOUND = "surge:presets/Leads/Saw Octaves"
 
 
-def render_cc_song(tmp_path: Path, name: str, beats: float, *changes: ControlChange) -> np.ndarray:
+def render_cc_song(tmp_path: Path, name: str, beats: float, *changes: Change) -> np.ndarray:
     require_instrument(real_composition(tmp_path), "surge")
-    track = Track("lead", SOUND, (Note(0, 60, beats, 100),), cc=changes)
+    track = Track("lead", SOUND, (Note(0, 60, beats, 100),), automation=lanes(*changes))
     (result,) = real_render(tmp_path, Song(120, (track,)), f"songs/{name}.yaml")
     assert isinstance(result, Rendered), result
     assert result.status is StemStatus.RENDERED
@@ -75,8 +76,8 @@ def render_cc_song(tmp_path: Path, name: str, beats: float, *changes: ControlCha
 
 @pytest.mark.real_plugins
 def test_mod_wheel_changes_a_preset_that_maps_it(tmp_path: Path) -> None:
-    low = render_cc_song(tmp_path, "low", 3, ControlChange(0, 1, 0))
-    high = render_cc_song(tmp_path, "high", 3, ControlChange(0, 1, 127))
+    low = render_cc_song(tmp_path, "low", 3, Change(0, 1, 0))
+    high = render_cc_song(tmp_path, "high", 3, Change(0, 1, 127))
 
     difference = np.abs(band_spectrum_db(low, 0.3, 1.5) - band_spectrum_db(high, 0.3, 1.5))
 
@@ -85,10 +86,8 @@ def test_mod_wheel_changes_a_preset_that_maps_it(tmp_path: Path) -> None:
 
 @pytest.mark.real_plugins
 def test_controller_change_lands_within_a_block_of_its_time(tmp_path: Path) -> None:
-    held = render_cc_song(tmp_path, "held", 5, ControlChange(0, 1, 0))
-    stepped = render_cc_song(
-        tmp_path, "stepped", 5, ControlChange(0, 1, 0), ControlChange(2.6, 1, 127)
-    )
+    held = render_cc_song(tmp_path, "held", 5, Change(0, 1, 0))
+    stepped = render_cc_song(tmp_path, "stepped", 5, Change(0, 1, 0), Change(2.6, 1, 127))
 
     # The step is at 1.30 seconds; it must take effect within one processing block of it.
     assert 1.27 <= change_time_s(held, stepped) <= 1.35

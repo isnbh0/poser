@@ -197,7 +197,9 @@ def humanize(
             try:
                 at = shift(note.at, amount)
             except ValueError as error:
-                raise ValueError(f"humanize: {error}") from error
+                raise ValueError(
+                    f"humanize: {error}, for the note at {position_text(note.at)}"
+                ) from error
         result.append(replace(note, at=at, velocity=new_velocity))
     return tuple(result)
 
@@ -242,7 +244,9 @@ def notes(
             try:
                 position = shift(start, type(gap)(gap.value * index))
             except ValueError as error:
-                raise ValueError(f"notes: {error}") from error
+                raise ValueError(
+                    f"notes: {error}, for the line starting at {position_text(start)}"
+                ) from error
         result.append(Note(at=position, pitch=value, length=span, velocity=velocity))
     return tuple(result)
 

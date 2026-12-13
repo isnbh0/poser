@@ -162,12 +162,11 @@ def level_spans(graph: Graph) -> tuple[LevelSpan, ...]:
             bars = islice(numbered, len(stretch.bars()))
             spans += [LevelSpan(bar.beat, bar.end, bar.number) for bar in bars]
     timeline = graph.timeline
-    inside = [
-        span
-        for span in spans
-        if timeline.window_bounds(Beats(span.beat), Beats(span.end))[0]
-        < timeline.window_bounds(Beats(span.beat), Beats(span.end))[1]
-    ]
+    inside: list[LevelSpan] = []
+    for span in spans:
+        first, last_sample = timeline.window_bounds(Beats(span.beat), Beats(span.end))
+        if first < last_sample:
+            inside.append(span)
     return tuple(inside)
 
 

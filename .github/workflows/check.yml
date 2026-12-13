@@ -344,6 +344,8 @@ jobs:
           if ($global:runs -ne 3 -or $global:failures -ne 2) { throw "broken song loop lost coverage" }
           $global:LASTEXITCODE = 0
           Remove-Item -Recurse songs\broken.yaml, 'songs\nested folder'
+          Invoke-Example 'upgrade-format' @{ '<song-path>' = 'songs/demo.yaml' }
+          Invoke-Example 'upgrade-format-all'
           Invoke-Example 'setup-compose' @{ '<song-path>' = 'songs/demo.yaml' }
           Invoke-Example 'setup-export' @{ '<song-path>' = 'songs/demo.yaml' }
           Copy-Item (Join-Path $env:GITHUB_WORKSPACE src/poser/reference_setups/surge/showcase.py) songs/showcase.py

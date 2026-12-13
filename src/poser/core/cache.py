@@ -27,7 +27,7 @@ RENDER_FORMAT = 3
 # Raise whenever analysis code changes what a record holds for the same inputs, so every existing
 # record key stops matching. The declared code input for records, as `adapter_version` is for
 # stems. poser's package version stays out of every key.
-RECORD_SCHEMA_VERSION = 1
+RECORD_SCHEMA_VERSION = 2
 
 _KEY = re.compile(r"[0-9a-f]{64}")
 

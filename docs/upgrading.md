@@ -48,6 +48,79 @@ case-sensitive and search `.` and `songs`, respectively. PowerShell's `-Force` i
 files and folders in these searches. When there are no matches, `grep` exits with status 1, not a
 search error; the PowerShell pipeline instead succeeds with no output.
 
+## Song format: positions, markers, regions, automation
+
+- **Symptom:** a song fails to load with `This song uses the format before markers and
+  automation`, or a Python song fails with `unexpected keyword argument 'beat'`, `'cc'`,
+  `'marks'`, or `'gain_db'`, or with `cannot import name` for `TrackNode`, `Mark`, `Marks`, or
+  `ControlChange`.
+  **Cause:** a song places notes and automation by position, so a note has `at` in place of
+  `beat`, and a position may be beats, seconds, or a named marker. Controller changes are
+  automation lanes, labels are regions, and graph gains are `gain`.
+  **Fix:** upgrade each YAML song with `upgrade-song`, which rewrites it in place, keeps its
+  comments and key order, and leaves a song already in the new format untouched. It plays the
+  same notes at the same samples:
+
+  ```bash
+  uv run upgrade-song <song-path>
+  ```
+
+  In PowerShell:
+
+  ```powershell
+  uv run upgrade-song <song-path>
+  ```
+
+  To upgrade every YAML song in a studio:
+
+  ```bash
+  find songs \( -name '*.yaml' -o -name '*.yml' \) -exec uv run upgrade-song {} \;
+  ```
+
+  In PowerShell:
+
+  ```powershell
+  Get-ChildItem songs -Recurse -File | Where-Object { $_.Extension -in '.yaml', '.yml' } | ForEach-Object { uv run upgrade-song $_.FullName }
+  ```
+
+  `upgrade-song` prints `<path>: upgraded`, `needs upgrading`, or `already current`. `--check`
+  writes nothing and exits 1 if any song needs upgrading. A file it cannot convert is left
+  unchanged, with the reason printed, and the other files still run; the exit status is 2 if any
+  file failed. One case needs a hand edit: a `linear` controller change that ramps into several
+  changes at one beat with different values, where the message names the track and the `cc`
+  index. Rewrite that ramp by hand, then run `upgrade-song` again. Several changes at one beat
+  otherwise collapse to the last, which is what played before. When a controller's first beat
+  holds several changes with different values and lies above beat 0, `upgrade-song` also inserts
+  a step point at beat 0 that holds the first of those values, which the old playback held from
+  the start.
+
+  Python songs are upgraded by hand, with this table:
+
+  | Before | Now |
+  |---|---|
+  | `Note(beat=...)` | `Note(at=...)` |
+  | `ControlChange(...)` in `cc=[...]` | `Point(...)` in `automation={"cc:74": [...]}`, one list per controller |
+  | `Mark(beat, end, text)`, `Marks(...)`, `marks=` | `Region(start, end, text)`, `Regions(...)`, `regions=` |
+  | `TrackNode`, `Graph.track_nodes` | `InstrumentNode`, `Graph.instrument_nodes` |
+  | `gain_db=` on `Wire` and nodes | `gain=` |
+  | `poser.core.marks` | `poser.core.regions` |
+  | `interpret_marks`, `ParsedMark`, `AuthoredMarks`, `marks_to_data` | `interpret_regions`, `ParsedRegion`, `AuthoredRegions`, `regions_to_data` |
+
+  A position is a number of beats, a duration such as `"250ms"` or `"1.5s"`, or a marker such as
+  `"slam + 2"`. A song may add `markers`, a `window`, and a `preroll`; none is required, and the
+  guide's Songs section describes them. `notes()` takes `at` where it took `beat`. `swing`
+  accepts only positions in beats, and `humanize` may move a note before beat 0.
+
+  Scripts that read poser's output change too. `read-song --json` has `"regions"` where it had
+  `"marks"`, and its text headings read `<layer> regions`. `render-song --json` names each node's
+  result `"node"` where it had `"track"`, and its table header reads `NODE`. The report's node
+  `gain_db` is `gain`, and the node kind `"track"` is `"instrument_track"`. Stems cover the render
+  span, which holds the window and any preroll, while the mix and every delivered file hold
+  exactly the window. Unit keys change once, so every track renders again.
+
+  Check that every song loads with the song loop at the top of this guide, which runs `read-song`
+  on each.
+
 ## Python pin
 
 - **Symptom:** the studio has no `.python-version`, and `uv run python -V` prints a Python newer
@@ -247,13 +320,13 @@ search error; the PowerShell pipeline instead succeeds with no output.
 - **New:** a song may carry an optional `marks` key: layers of the author's labels over spans of
   beats, such as `chords` or `parts`. Marks never change audio or readings.
 
-- **New:** a song may carry a `chords` layer, such as `{start: 0, end: 4, text: Am7}`, and
+- **New:** a song may carry a `chords` layer, such as `{beat: 0, end: 4, text: Am7}`, and
   `read-song` shows the parsed chords above the framework readings; other layers show as text.
   `[adapters] vocabularies` selects what reads layers, by preset or list, as `[adapters]
   frameworks` does; the default `western` preset reads `chords`. A studio that sets
   `frameworks = "neutral"` may also want `vocabularies = "neutral"`.
 
-- **New:** a `key` layer, such as `{start: 0, end: 64, text: A minor}`, states the song's key, and
+- **New:** a `key` layer, such as `{beat: 0, end: 64, text: A minor}`, states the song's key, and
   `read-song` shows it above `tonal`'s inferred key. Studios on the `western` preset read it
   automatically; a studio with a pinned `vocabularies` list adds `"key"` to it.
 

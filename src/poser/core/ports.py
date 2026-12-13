@@ -11,7 +11,7 @@ that check for them, so a plugin-free command can import the ports without loadi
 
 import math
 import os
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -505,6 +505,8 @@ class Instrument(Protocol):
         LOAD_FAILED means a plugin or state that does not load, CRASHED a worker that died, and
         TIMED_OUT a render the instrument stopped under its own limits, which scale with
         `AdapterContext.patience`.
+
+        A `NoteOn` with no later `NoteOff` sounds to the end of the render.
 
         The core renders a performance again when its first note comes out silent, with a higher
         `request.attempt`. An instrument may take more care on a later attempt, such as waiting
@@ -1023,6 +1025,26 @@ class FileWriter(Protocol):
         receives its path and the error. Without `leftover`, that failure is raised after the
         file is published, or added as a note to the exception of a failed write.
         """
+        ...
+
+
+@runtime_checkable
+class SongTextEditor(Protocol):
+    """Edit a YAML song's text so that what the author wrote besides the data, such as comments
+    and key order, survives."""
+
+    def load(self, text: str) -> MutableMapping[str, object]:
+        """Return the song mapping the text holds, editable in place. Raises ValueError when the
+        text is not YAML, holds a duplicate key, or is not a mapping."""
+        ...
+
+    def dump(self, data: MutableMapping[str, object]) -> str:
+        """Return the text of a mapping `load` returned, with its comments and key order."""
+        ...
+
+    def plain(self, text: str) -> object:
+        """Return the text's data as plain mappings, lists, and scalars, as the song loader
+        reads it. Raises ValueError for text that is not YAML."""
         ...
 
 

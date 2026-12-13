@@ -82,6 +82,7 @@ class Example:
 
 SETUP = "docs/setup.md"
 UPGRADE = "docs/upgrading.md"
+FORMAT_SECTION = "Song format: positions, markers, regions, automation"
 SCSYNTH = "packages/poser-scsynth/README.md"
 SCENARIOS = (
     Scenario("registry", SETUP, ("Create a studio", "Prerequisites"), runner="long-paths"),
@@ -97,6 +98,8 @@ SCENARIOS = (
     Scenario("search-devices", UPGRADE, ("Upgrade a studio", "Names Windows cannot hold")),
     Scenario("search-levels", UPGRADE, ("Upgrade a studio", "Song meter")),
     Scenario("search-modes", UPGRADE, ("Upgrade a studio", "Mark checks and key modes")),
+    Scenario("upgrade-format", UPGRADE, ("Upgrade a studio", FORMAT_SECTION)),
+    Scenario("upgrade-format-all", UPGRADE, ("Upgrade a studio", FORMAT_SECTION), ordinal=2),
     Scenario(
         "showcase-export", "docs/showcase.md", ("Surge showcase", "Instrument and reproduction")
     ),
@@ -133,6 +136,14 @@ EXCEPTIONS = (
         "Where-Object { $_.Extension -in '.yaml', '.yml', '.py' } "
         "| ForEach-Object { uv run read-song $_.FullName > $null }\n",
         "Recursive song loading uses each shell's loop and null sink; CI checks two broken songs.",
+    ),
+    ExceptionRule(
+        _BY_ID["upgrade-format-all"],
+        "find songs \\( -name '*.yaml' -o -name '*.yml' \\) -exec uv run upgrade-song {} \\;\n",
+        "Get-ChildItem songs -Recurse -File | "
+        "Where-Object { $_.Extension -in '.yaml', '.yml' } "
+        "| ForEach-Object { uv run upgrade-song $_.FullName }\n",
+        "Recursive upgrading uses each shell's loop; CI runs it on the studio's current demo song.",
     ),
     ExceptionRule(
         _BY_ID["search-devices"],

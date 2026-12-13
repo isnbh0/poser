@@ -7,6 +7,7 @@ from typing import cast
 
 import pytest
 
+from poser.core.automation import NO_AUTOMATION, Lane, Point, Target
 from poser.core.graph import EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import check_effect_recipes
 from poser.core.meter import NO_METER, Meter, MeterSpan
@@ -14,7 +15,6 @@ from poser.core.music import chord, notes, pitch, scale, swing
 from poser.core.names import Identifier, TrackName
 from poser.core.regions import NO_REGIONS, Region, Regions
 from poser.core.song import (
-    ControlChange,
     Note,
     NoteData,
     Song,
@@ -257,140 +257,149 @@ def test_song_to_data_is_the_song_format() -> None:
     ] * 2
 
 
-# Controller changes
+# Automation
 
 
-def cc_song(*changes: object) -> dict[str, object]:
+def automation_song(automation: object) -> dict[str, object]:
     song = valid_song()
-    first_track(song)["cc"] = list(changes)
+    first_track(song)["automation"] = automation
     return song
 
 
-def cc_problems(*changes: object) -> list[str]:
-    song = cc_song(*changes)
-    set_bpm(song, -1)  # Another problem, so controller problems are reported alongside it.
+def automation_problems(automation: object) -> list[str]:
+    song = automation_song(automation)
+    set_bpm(song, -1)  # Another problem, so automation problems are reported alongside it.
     with pytest.raises(SongError) as error:
         parse_song(song)
     assert "bpm: must be a positive number, got -1" in error.value.problems
     return [p for p in error.value.problems if not p.startswith("bpm")]
 
 
-def test_controller_changes_parse_in_listed_order_with_step_by_default() -> None:
+NOT_A_TARGET = "must be a target, cc:<n> with n from 0 to 119, got"
+
+
+def good_point(**changes: object) -> dict[str, object]:
+    return {"at": 0, "value": 0, **changes}
+
+
+def test_automation_parses_lanes_in_listed_order_with_step_by_default() -> None:
     song = parse_song(
-        cc_song(
-            {"beat": 0, "control": 1, "value": 0, "shape": "linear"},
-            {"beat": 2, "control": 74, "value": 90},
-            {"beat": 2, "control": 1, "value": 127},
+        automation_song(
+            {
+                "cc:1": [good_point(shape="linear"), good_point(at=2, value=127)],
+                "cc:74": [good_point(at=2, value=90)],
+            }
         )
     )
 
-    assert song.tracks[0].cc == (
-        ControlChange(0, 1, 0, "linear"),
-        ControlChange(2, 74, 90, "step"),
-        ControlChange(2, 1, 127, "step"),
+    assert list(song.tracks[0].automation) == [Target(1), Target(74)]
+    assert song.tracks[0].automation[Target(1)] == Lane(
+        [Point(0, 0, "linear"), Point(2, 127, "step")]
     )
+    assert song.tracks[0].automation[Target(74)] == Lane([Point(2, 90)])
 
 
-def test_empty_cc_equals_no_cc() -> None:
-    assert parse_song(cc_song()).tracks[0].cc == ()
-    assert parse_song(cc_song()) == parse_song(valid_song())
-
-
-def good_cc(**changes: object) -> dict[str, object]:
-    return {"beat": 0, "control": 1, "value": 0, **changes}
+def test_empty_automation_equals_no_automation() -> None:
+    assert parse_song(automation_song({})).tracks[0].automation == NO_AUTOMATION
+    assert parse_song(automation_song({})) == parse_song(valid_song())
 
 
 @pytest.mark.parametrize(
-    ("changes", "message"),
+    ("automation", "message"),
     [
-        (["x"], "tracks[0].cc[0]: must be a mapping, got 'x'"),
-        ([good_cc(depth=1)], "tracks[0].cc[0]: unknown key 'depth'"),
-        ([{"beat": 0, "control": 1}], "tracks[0].cc[0]: missing key 'value'"),
-        ([good_cc(beat=-1)], "tracks[0].cc[0].beat: must be a number that is not negative, got -1"),
+        ({"cc:1": ["x"]}, "tracks[0].automation.cc:1[0]: must be a mapping, got 'x'"),
+        ({"cc:1": [good_point(depth=1)]}, "tracks[0].automation.cc:1[0]: unknown key 'depth'"),
+        ({"cc:1": [{"at": 0}]}, "tracks[0].automation.cc:1[0]: missing key 'value'"),
+        ({"cc:1": []}, "tracks[0].automation.cc:1: must list at least one point, got []"),
+        ({"cc:1": "x"}, "tracks[0].automation.cc:1: must list at least one point, got 'x'"),
         (
-            [good_cc(beat="1")],
-            "tracks[0].cc[0].beat: must be a number that is not negative, got '1'",
+            {"cc:1": [good_point(value=-1)]},
+            "tracks[0].automation.cc:1[0].value: must be an integer from 0 to 127, got -1",
         ),
         (
-            [good_cc(beat=4), good_cc(beat=2)],
-            "tracks[0].cc[1].beat: must not be earlier than the previous change at beat 4, got 2",
+            {"cc:1": [good_point(value=128)]},
+            "tracks[0].automation.cc:1[0].value: must be an integer from 0 to 127, got 128",
         ),
         (
-            [good_cc(control=-1)],
-            "tracks[0].cc[0].control: must be an integer from 0 to 119, got -1",
+            {"cc:1": [good_point(value=1.0)]},
+            "tracks[0].automation.cc:1[0].value: must be an integer from 0 to 127, got 1.0",
         ),
         (
-            [good_cc(control=120)],
-            "tracks[0].cc[0].control: must be an integer from 0 to 119, got 120",
+            {"cc:1": [good_point(shape="curve")]},
+            "tracks[0].automation.cc:1[0].shape: must be step or linear, got 'curve'",
         ),
         (
-            [good_cc(control=1.0)],
-            "tracks[0].cc[0].control: must be an integer from 0 to 119, got 1.0",
+            {"cc:120": [good_point()]},
+            f"tracks[0].automation.cc:120: {NOT_A_TARGET} 'cc:120'",
         ),
         (
-            [good_cc(control=True)],
-            "tracks[0].cc[0].control: must be an integer from 0 to 119, got True",
-        ),
-        ([good_cc(value=-1)], "tracks[0].cc[0].value: must be an integer from 0 to 127, got -1"),
-        ([good_cc(value=128)], "tracks[0].cc[0].value: must be an integer from 0 to 127, got 128"),
-        ([good_cc(value=1.0)], "tracks[0].cc[0].value: must be an integer from 0 to 127, got 1.0"),
-        ([good_cc(shape="curve")], "tracks[0].cc[0].shape: must be step or linear, got 'curve'"),
-        (
-            [good_cc(shape="linear"), good_cc(beat=1, control=74)],
-            "tracks[0].cc[0].shape: linear needs a later change to control 1",
-        ),
-        (
-            [good_cc(shape="linear"), good_cc(value=9)],
-            "tracks[0].cc[0].shape: linear needs a later change to control 1",
+            {"pan": [good_point()]},
+            f"tracks[0].automation.pan: {NOT_A_TARGET} 'pan'",
         ),
     ],
 )
-def test_bad_controller_change_is_reported_with_other_problems(
-    changes: list[object], message: str
+def test_bad_automation_is_reported_with_other_problems(
+    automation: dict[str, object], message: str
 ) -> None:
-    assert cc_problems(*changes) == [message]
+    assert automation_problems(automation) == [message]
 
 
-def test_cc_that_is_not_a_list_is_reported_with_other_problems() -> None:
-    song = valid_song()
-    first_track(song)["cc"] = "x"
+@pytest.mark.parametrize(
+    ("points", "message"),
+    [
+        (
+            [good_point(at=4), good_point(at=2)],
+            "tracks[0].automation.cc:1[1].at: must be after the previous point at 4, got 2",
+        ),
+        (
+            [good_point(at=1), good_point(at=1, value=5)],
+            "tracks[0].automation.cc:1[1].at: must be after the previous point at 1, got 1",
+        ),
+        (
+            [good_point(shape="linear")],
+            "tracks[0].automation.cc:1[0].shape: linear needs a later point to ramp to",
+        ),
+    ],
+)
+def test_a_lane_must_run_forward_and_end_on_a_step(points: list[object], message: str) -> None:
+    with pytest.raises(SongError) as error:
+        parse_song(automation_song({"cc:1": points}))
+
+    assert error.value.problems == [message]
+
+
+def test_automation_that_is_not_a_mapping_is_reported_with_other_problems() -> None:
+    song = automation_song("x")
     set_bpm(song, -1)
     with pytest.raises(SongError) as error:
         parse_song(song)
     assert error.value.problems == [
         "bpm: must be a positive number, got -1",
-        "tracks[0].cc: must be a list of controller changes, got 'x'",
+        "tracks[0].automation: must be a mapping of targets to lists of points, got 'x'",
     ]
 
 
-def test_bad_ramp_target_reports_only_its_own_problem() -> None:
-    problems = cc_problems(good_cc(shape="linear"), good_cc(beat=1, value=200))
-
-    assert problems == ["tracks[0].cc[1].value: must be an integer from 0 to 127, got 200"]
-
-
-def cc_track_song() -> Song:
+def automation_track_song() -> Song:
     note = Note(0, 60, 1, 100)
-    changes = (ControlChange(0, 1, 0, "linear"), ControlChange(2, 1, 127))
+    lanes = {"cc:1": [Point(0, 0, "linear"), Point(2, 127)]}
     return Song(
         120,
         (
-            Track("lead", "serum", (note,), gain=-6.0, cc=changes),
+            Track("lead", "serum", (note,), gain=-6.0, automation=lanes),
             Track("bass", "serum", (note,)),
         ),
     )
 
 
-def test_song_to_data_writes_cc_after_notes_and_shape_only_for_linear() -> None:
-    data = song_to_data(cc_track_song())
+def test_song_to_data_writes_automation_after_notes_and_shape_only_for_linear() -> None:
+    data = song_to_data(automation_track_song())
 
     lead, bass = data["tracks"]
-    assert list(lead) == ["name", "sound", "gain", "notes", "cc"]
+    assert list(lead) == ["name", "sound", "gain", "notes", "automation"]
     assert list(bass) == ["name", "sound", "notes"]
-    assert lead.get("cc") == [
-        {"beat": 0, "control": 1, "value": 0, "shape": "linear"},
-        {"beat": 2, "control": 1, "value": 127},
-    ]
+    assert lead.get("automation") == {
+        "cc:1": [{"at": 0, "value": 0, "shape": "linear"}, {"at": 2, "value": 127}],
+    }
 
 
 def construct[T](cls: type[T], **values: object) -> T:
@@ -408,15 +417,15 @@ def make_track(**changes: object) -> Track:
 
 
 NOTE: dict[str, object] = {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
-CHANGE: dict[str, object] = {"beat": 0, "control": 1, "value": 0}
+POINT: dict[str, object] = {"at": 0, "value": 0}
 
 
 def make_note(**changes: object) -> Note:
     return construct(Note, **(NOTE | changes))
 
 
-def make_change(**changes: object) -> ControlChange:
-    return construct(ControlChange, **(CHANGE | changes))
+def make_point(**changes: object) -> Point:
+    return construct(Point, **(POINT | changes))
 
 
 def make_song(bpm: object, tracks: object) -> Song:
@@ -433,10 +442,9 @@ def make_song(bpm: object, tracks: object) -> Song:
         (lambda: make_note(length=0), "Note.length:"),
         (lambda: make_note(velocity=0), "Note.velocity:"),
         (lambda: make_note(velocity=True), "Note.velocity:"),
-        (lambda: make_change(beat=-0.5), "ControlChange.beat:"),
-        (lambda: make_change(control=120), "ControlChange.control:"),
-        (lambda: make_change(value=128), "ControlChange.value:"),
-        (lambda: make_change(shape="curve"), "ControlChange.shape:"),
+        (lambda: make_point(at=float("nan")), "Point.at:"),
+        (lambda: make_point(value="1"), "Point.value:"),
+        (lambda: make_point(shape="curve"), "Point.shape:"),
         (lambda: make_track(name="../victim"), "Track.name:"),
         (lambda: make_track(name=""), "Track.name:"),
         (lambda: make_track(sound="bad name"), "Track.sound:"),
@@ -446,13 +454,14 @@ def make_song(bpm: object, tracks: object) -> Song:
         (lambda: make_track(notes=()), "Track.notes:"),
         (lambda: make_track(notes=None), "Track.notes:"),
         (lambda: make_track(notes=((0, 60, 1, 100),)), "Track.notes[0]:"),
-        (lambda: make_track(cc=None), "Track.cc:"),
-        (lambda: make_track(cc=({"beat": 0},)), "Track.cc[0]:"),
+        (lambda: make_track(automation=None), "Track.automation:"),
+        (lambda: make_track(automation={"cc:1": ({"at": 0},)}), "Track.automation.cc:1[0]:"),
+        (lambda: make_track(automation={"cc:1": ()}), "Track.automation.cc:1:"),
+        (lambda: make_track(automation={"cc:120": (Point(0, 1),)}), "Track.automation.cc:120:"),
         (
-            lambda: make_track(cc=(ControlChange(2, 1, 0), ControlChange(1, 1, 0))),
-            "Track.cc[1].beat:",
+            lambda: make_track(automation={"cc:1": (Point(0, 128),)}),
+            "Track.automation.cc:1[0].value:",
         ),
-        (lambda: make_track(cc=(ControlChange(0, 1, 0, "linear"),)), "Track.cc[0].shape:"),
         (lambda: make_song(0, (make_track(),)), "Song.bpm:"),
         (lambda: make_song(120, ()), "Song.tracks:"),
         (lambda: make_song(120, None), "Song.tracks:"),
@@ -580,21 +589,25 @@ def test_track_names_differing_in_case_are_duplicates() -> None:
     assert error.value.problems == ["Song.tracks: duplicate track name 'Lead'"]
 
 
-def test_linear_change_without_a_later_target_is_a_song_error() -> None:
-    with pytest.raises(SongError) as error:
-        make_track(cc=(ControlChange(0, 1, 0, "linear"),))
+def test_ordering_laws_apply_to_a_song_not_a_track() -> None:
+    track = make_track(automation={"cc:1": (Point(0, 1, "linear"),)})
 
-    assert error.value.problems == ["Track.cc[0].shape: linear needs a later change to control 1"]
+    with pytest.raises(SongError) as error:
+        Song(120, (track,))
+
+    assert error.value.problems == [
+        "Song.tracks[0].automation.cc:1[0].shape: linear needs a later point to ramp to"
+    ]
 
 
 def test_lists_are_stored_as_tuples_and_gain_as_a_float() -> None:
     note = Note(0, 60, 1, 100)
-    from_lists = make_track(notes=[note], cc=[])
-    from_tuples = make_track(notes=(note,), cc=())
+    from_lists = make_track(notes=[note], automation={"cc:1": [Point(0, 1)]})
+    from_tuples = make_track(notes=(note,), automation={"cc:1": (Point(0, 1),)})
 
     assert from_lists == from_tuples
     assert isinstance(from_lists.notes, tuple)
-    assert isinstance(from_lists.cc, tuple)
+    assert isinstance(from_lists.automation[Target(1)].points, tuple)
     gain = make_track(gain=-3).gain
     assert gain == -3.0
     assert isinstance(gain, float)

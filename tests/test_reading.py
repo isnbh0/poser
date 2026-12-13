@@ -11,6 +11,7 @@ from typing import cast
 import pytest
 from fakes import adapter_context
 from generated_songs import random_song
+from lanes import Change, lanes
 
 from poser.adapters.tonal import create_tonal
 from poser.core.graph import EffectNode, Graph, InstrumentNode, Wire
@@ -40,8 +41,9 @@ from poser.core.reading import (
     regions_to_data,
 )
 from poser.core.regions import BeatRegion, Region, Regions
-from poser.core.rules import ControlChange, Note, SongError
+from poser.core.rules import Note, SongError
 from poser.core.song import Song, Track
+from poser.core.timeline import Window
 
 
 @dataclass(frozen=True)
@@ -188,10 +190,34 @@ def test_the_default_request_reads_every_pitched_track_in_order() -> None:
 
 def test_a_request_ends_at_the_song_s_last_beat() -> None:
     assert ScoreRequest.default(song(KEYS, BASS).graph()).end == 8
-    late = Track("keys", "synth", (NOTE,), cc=(ControlChange(10, 1, 64),))
+    late = Track("keys", "synth", (NOTE,), automation=lanes(Change(10, 1, 64)))
     assert ScoreRequest.default(song(late).graph()).end == 10
     # Every track counts, including one the request does not read.
     assert ScoreRequest(song(KEYS, BASS).graph(), (NodeName("keys"),)).end == 8
+
+
+def test_score_notes_leave_out_what_lies_before_beat_0() -> None:
+    track = Track("keys", "synth", (Note(-4, 60, 2, 100), Note(-1, 62, 3, 90), Note(1, 64, 1, 80)))
+    request = ScoreRequest.default(song(track).graph())
+
+    notes = request.notes()
+
+    assert [(note.start, note.end, note.pitch) for note in notes] == [(0, 2, 62), (1, 2, 64)]
+
+
+def test_score_notes_are_clipped_at_the_window_end() -> None:
+    track = Track("keys", "synth", (Note(0, 60, 8, 100), Note(3, 62, 4, 90), Note(3.5, 64, 1, 80)))
+    cut = Song(120, (track,), window=Window(0, 4))
+    request = ScoreRequest.default(cut.graph())
+
+    notes = request.notes()
+
+    assert request.end == 4
+    assert [(note.start, note.end, note.pitch) for note in notes] == [
+        (0, 4, 60),
+        (3, 4, 62),
+        (3.5, 4, 64),
+    ]
 
 
 # read_song

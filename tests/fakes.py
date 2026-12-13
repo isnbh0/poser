@@ -19,7 +19,7 @@ from poser.core.audio import Audio, AudioProblem, read_raw_audio, write_raw_audi
 from poser.core.graph import BUFFER_SIZE, Graph, instantaneous_order
 from poser.core.jsonvalue import Json, JsonValue, json_object
 from poser.core.names import Identifier, SongId, Suffix
-from poser.core.performance import NoteOff, PitchSupport
+from poser.core.performance import NoteOff, NoteOn, PitchSupport
 from poser.core.ports import (
     AdapterContext,
     AudioFileError,
@@ -88,6 +88,9 @@ class FakeSound:
     late_attempts: int = 0
     # Every render is silent for this many frames from the start, as a sound that starts quietly.
     quiet_frames: int = 0
+    # Every render sounds only while a note is held, from its note-on to its note-off or, with no
+    # note-off, to the render's end.
+    gated: bool = False
     # Every render sleeps this long first, as a plugin's load or a slow render does.
     delay_s: float = 0.0
 
@@ -191,6 +194,18 @@ class FakeInstrument:
         self._render_counts[name] = count + 1
         amplitude = sound.amplitude + count * sound.drift
         write_constant(request.audio_path, request.performance.samples, amplitude, sound.bad_output)
+        if sound.gated:
+            samples = np.load(request.audio_path)
+            held = np.zeros(samples.shape[1], dtype=bool)
+            began: dict[float, int] = {}
+            for event in request.performance.events:
+                if isinstance(event, NoteOn):
+                    began[event.pitch] = event.sample
+                elif isinstance(event, NoteOff):
+                    held[began.pop(event.pitch) : event.sample] = True
+            for start in began.values():
+                held[start:] = True
+            write_raw_audio(request.audio_path, np.where(held, samples, 0.0).astype(np.float32))
         silent = sound.quiet_frames
         if request.attempt <= sound.late_attempts:
             first_off = next(e.sample for e in request.performance.events if isinstance(e, NoteOff))
@@ -808,7 +823,8 @@ class FakeMixer:
 
 
 class FakeMeasurer:
-    """Returns fixed levels, and no loudness for digital silence."""
+    """Returns fixed levels, and no loudness for digital silence or for audio shorter than the
+    400 ms a loudness reading needs."""
 
     def __init__(self, levels: Levels = FAKE_LEVELS) -> None:
         self.levels = levels
@@ -818,7 +834,7 @@ class FakeMeasurer:
         return {"name": "fake", "versions": {"pyloudnorm": "fixed"}}
 
     def measure(self, audio: Audio) -> Levels:
-        if not np.any(audio.samples):
+        if not np.any(audio.samples) or audio.frames < 19_200:
             return Levels(None, self.levels.bands_db)
         return self.levels
 

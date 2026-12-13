@@ -4,18 +4,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
+from poser.core.automation import CONTROL_MAX, Point, Target, Timed
 from poser.core.graph import Graph
 from poser.core.jsonvalue import JsonValue, json_object
-from poser.core.rules import (
-    CONTROL_MAX,
-    ControlChange,
-    Timed,
-    is_int,
-    is_number,
-    is_pitch,
-    normal_pitch,
-)
-from poser.core.timeline import Beats, Timeline, position_text
+from poser.core.rules import is_int, is_number, is_pitch, normal_pitch
+from poser.core.timeline import Position, Timeline, position_text
 
 
 class PitchSupport(StrEnum):
@@ -114,50 +107,52 @@ class Performance:
             previous = order
 
 
-def _control_sample(timeline: Timeline, beat: float) -> int:
+def _control_sample(timeline: Timeline, position: Position) -> int:
     """Return the sample of a controller event, held at the render's first sample when it falls
     before it. An event past the render's end is dropped by `_control_events`."""
-    return max(timeline.sample(Beats(beat)), 0)
+    return max(timeline.sample(position), 0)
 
 
-def _ramp_events(timeline: Timeline, start: ControlChange, end: ControlChange) -> list[Control]:
-    """Return one event per value along a linear segment, at the beat where the line rounds to it.
+def _ramp_events(timeline: Timeline, target: Target, start: Point, end: Point) -> list[Control]:
+    """Return one event per value along a linear segment, at the point where the line rounds to it.
 
-    The segment's start value is the start entry's own event, so values run from one past it.
+    The segment's start value is the start point's own event, so values run from one past it.
     """
     span = abs(end.value - start.value)
     direction = 1 if end.value > start.value else -1
     return [
         Control(
-            _control_sample(timeline, start.beat + (step - 0.5) / span * (end.beat - start.beat)),
-            start.control,
-            start.value + direction * step,
+            _control_sample(timeline, timeline.interpolate(start.at, end.at, (step - 0.5) / span)),
+            target.number,
+            int(start.value) + direction * step,
         )
-        for step in range(1, span + 1)
+        for step in range(1, int(span) + 1)
     ]
 
 
 def _control_events(timeline: Timeline, timed: Timed) -> list[Control]:
-    """Return a member's controller changes as events in time order.
+    """Return a member's automation as controller events in time order.
 
-    Each controller holds its first value from the start of the song, as automation does in a
-    DAW, so a change at a note's start is already in place when the note begins. Linear segments
-    expand to one event per value. Per controller, only the last event at a sample is kept, and an
-    event that repeats the controller's current value is dropped.
+    Each lane holds its first value from the render start, as automation does in a DAW, so a
+    change at a note's start is already in place when the note begins. A point before the render
+    start, and a ramp's values before it, land on its first sample, where the last per controller
+    wins, so a lane starts at its value there. Linear segments expand to one event per value. Per
+    controller, only the last event at a sample is kept, and an event that repeats the
+    controller's current value is dropped. Events at one sample run in controller order.
     """
     events: list[Control] = []
-    seen: set[int] = set()
-    for index, change in enumerate(timed.cc):
-        events.append(Control(_control_sample(timeline, change.beat), change.control, change.value))
-        if change.control not in seen:
-            seen.add(change.control)
-            events.append(Control(0, change.control, change.value))
-        if change.shape == "linear":
-            # The constructor guarantees a later change to the same controller.
-            target = next(c for c in timed.cc[index + 1 :] if c.control == change.control)
-            events.extend(_ramp_events(timeline, change, target))
+    for target, lane in timed.automation.pairs:
+        points = lane.points
+        for index, point in enumerate(points):
+            value = int(point.value)
+            events.append(Control(_control_sample(timeline, point.at), target.number, value))
+            if index == 0:
+                events.append(Control(0, target.number, value))
+            if point.shape == "linear":
+                # The timing laws guarantee a later point.
+                events.extend(_ramp_events(timeline, target, point, points[index + 1]))
     events = [event for event in events if event.sample < timeline.frames]
-    events.sort(key=lambda event: event.sample)
+    events.sort(key=lambda event: (event.sample, event.control))
 
     last_at_sample = {
         (event.sample, event.control): position for position, event in enumerate(events)

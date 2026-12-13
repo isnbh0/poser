@@ -10,6 +10,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+from lanes import Change, lanes
 from matplotlib import image
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
@@ -19,7 +20,7 @@ from poser.adapters import piano_roll
 from poser.core.graph import DelayNode, EffectNode, Graph, Wire
 from poser.core.meter import Meter, MeterSpan
 from poser.core.piano_roll import PianoRoll, PianoRollPanel, project_piano_roll
-from poser.core.rules import BeatNote, ControlChange, Note
+from poser.core.rules import BeatNote, Note
 from poser.core.song import Song, Track
 
 
@@ -50,7 +51,7 @@ def test_projection_preserves_authored_events_without_compiling() -> None:
     changed = replace(
         source,
         tracks=tuple(
-            replace(t, sound="different", gain=-12, cc=(ControlChange(0, 1, 100),), effects=())
+            replace(t, sound="different", gain=-12, automation=lanes(Change(0, 1, 100)), effects=())
             for t in source.tracks
         ),
     )

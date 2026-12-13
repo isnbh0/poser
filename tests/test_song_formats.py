@@ -11,7 +11,7 @@ from beats import start_of
 from contracts import check_record_writer_contract, check_song_format_contract
 from helpers import SURGE_DIR, assert_mode
 from test_song import (
-    cc_track_song,
+    automation_track_song,
     gain_song,
     helper_song,
     metered_song,
@@ -29,8 +29,9 @@ from poser.adapters.song_formats import (
 from poser.core.graph import DelayNode, EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import load_song
 from poser.core.meter import NO_METER, Meter, MeterSpan
+from poser.core.ports import UPGRADING_URL
 from poser.core.regions import Region, Regions
-from poser.core.song import Note, Song, SongError, Track
+from poser.core.song import OLD_FORMAT_GUIDE_URL, OLD_FORMAT_LINE, Note, Song, SongError, Track
 
 
 def loaded(path: Path) -> Song:
@@ -237,12 +238,12 @@ def test_song_with_gains_round_trips(tmp_path: Path) -> None:
 
 def test_song_with_controller_changes_round_trips(tmp_path: Path) -> None:
     path = tmp_path / "song.yaml"
-    write_yaml_song(cc_track_song(), path)
+    write_yaml_song(automation_track_song(), path)
 
-    assert load_song(path, SONG_FORMATS).source == cc_track_song()
+    assert load_song(path, SONG_FORMATS).source == automation_track_song()
 
 
-SCRIPT_HEADER = """from poser import ControlChange, Note, Song, Track
+SCRIPT_HEADER = """from poser import EffectNode, Graph, Note, Point, Song, Track, Wire
 """
 
 
@@ -439,8 +440,8 @@ def build():
         """
 def build():
     notes = (Note(0, 60, 1, 100),)
-    ramp = (ControlChange(0, 1, 0, "linear"),)
-    return Song(120, (Track("lead", "serum", notes, cc=ramp),))
+    ramp = {"cc:1": [Point(0, 0, "linear")]}
+    return Song(120, (Track("lead", "serum", notes, automation=ramp),))
 """,
         "ramp.py",
     )
@@ -453,9 +454,8 @@ def build():
     assert pitch_error.value.problems == [
         f"{pitch_path}: Note.pitch: must be a number from 0 to 127, got 200"
     ]
-    assert ramp_error.value.problems == [
-        f"{ramp_path}: Track.cc[0].shape: linear needs a later change to control 1"
-    ]
+    ramp_problem = "Song.tracks[0].automation.cc:1[0].shape: linear needs a later point to ramp to"
+    assert ramp_error.value.problems == [f"{ramp_path}: {ramp_problem}"]
 
 
 def test_script_and_yaml_with_one_stem_both_load(tmp_path: Path) -> None:
@@ -512,7 +512,7 @@ def test_both_formats_meet_the_song_format_contract(tmp_path: Path) -> None:
 
 
 def test_yaml_format_meets_the_record_writer_contract() -> None:
-    for song in (helper_song(), gain_song(), cc_track_song()):
+    for song in (helper_song(), gain_song(), automation_track_song()):
         check_record_writer_contract(YamlSongFormat(), song)
 
 
@@ -566,7 +566,7 @@ def test_two_formats_claiming_one_suffix_raise(tmp_path: Path) -> None:
 
 def test_yaml_format_loads_its_own_dump(tmp_path: Path) -> None:
     fmt = YamlSongFormat()
-    for song in (helper_song(), gain_song(), cc_track_song()):
+    for song in (helper_song(), gain_song(), automation_track_song()):
         path = tmp_path / f"song{fmt.suffix}"
         path.write_text(fmt.dump(song), encoding="utf-8", newline="\n")
         assert fmt.load(path) == song
@@ -755,6 +755,55 @@ def test_only_a_failed_import_from_poser_points_to_the_upgrade_guide(tmp_path: P
         load_song(path, SONG_FORMATS)
 
     assert "earlier poser" not in error.value.problems[0]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Song(120, (Track('lead', 'serum', (Note(beat=0, pitch=60, length=1, velocity=100),)),))",
+        "Song(120, (Track('lead', 'serum', (Note(0, 60, 1, 100),), cc=()),))",
+        "Song(120, (Track('lead', 'serum', (Note(0, 60, 1, 100),)),), marks={})",
+        "Graph(120, (EffectNode('a', effect='drive'),), (Wire('a', 'a', 'audio', gain_db=-3),))",
+    ],
+    ids=["note beat", "track cc", "song marks", "wire gain_db"],
+)
+def test_a_script_built_with_a_removed_keyword_fails_with_the_upgrade_line(
+    tmp_path: Path, body: str
+) -> None:
+    path = write_script(tmp_path, f"def build():\n    return {body}\n")
+
+    with pytest.raises(SongError) as error:
+        load_song(path, SONG_FORMATS)
+
+    assert error.value.problems[-1] == OLD_FORMAT_LINE
+    assert "uv run upgrade-song" in OLD_FORMAT_LINE
+    assert f"follow {OLD_FORMAT_GUIDE_URL}" in OLD_FORMAT_LINE
+    assert OLD_FORMAT_GUIDE_URL.startswith(UPGRADING_URL)
+
+
+@pytest.mark.parametrize("name", ["TrackNode", "Mark", "Marks", "ControlChange"])
+def test_a_script_importing_a_removed_name_fails_with_the_upgrade_line(
+    tmp_path: Path, name: str
+) -> None:
+    path = write_script(tmp_path, f"from poser import {name}\n")
+
+    with pytest.raises(SongError) as error:
+        load_song(path, SONG_FORMATS)
+
+    assert error.value.problems[-1] == OLD_FORMAT_LINE
+    assert "earlier poser" not in error.value.problems[0]
+
+
+def test_a_yaml_song_in_the_old_format_fails_with_the_upgrade_line(tmp_path: Path) -> None:
+    data = valid_song()
+    data["marks"] = {}
+    path = tmp_path / "old.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+
+    with pytest.raises(SongError) as error:
+        load_song(path, SONG_FORMATS)
+
+    assert error.value.problems[-1] == OLD_FORMAT_LINE
 
 
 # Meter: records keep their text without a meter and carry it when the song declares one.

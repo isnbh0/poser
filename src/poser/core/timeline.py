@@ -24,6 +24,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
+from itertools import pairwise
 from typing import cast, override
 
 from poser.core.errors import SongError
@@ -417,6 +418,16 @@ class Span:
     end: Position
 
 
+@dataclass(frozen=True)
+class Step:
+    """One point of a series that must run forward, such as an automation lane's points, with the
+    location a problem names. A step that `ramps` runs to the next point of its series."""
+
+    where: str
+    at: Position
+    ramps: bool = False
+
+
 def _path(where: str, name: str) -> str:
     return f"{where}.{name}" if where else name
 
@@ -552,7 +563,7 @@ def timeline_problems(
             f"but its render span is {length:.0f} seconds"
         )
         return [message]
-    window_frames = _abs_sample(_seconds(bpm, span.window_end)) - _abs_sample(
+    window_frames = abs_sample(_seconds(bpm, span.window_end)) - abs_sample(
         _seconds(bpm, span.window_start)
     )
     if window_frames < 1:
@@ -560,7 +571,8 @@ def timeline_problems(
     return []
 
 
-def _abs_sample(seconds: float) -> int:
+def abs_sample(seconds: float) -> int:
+    """Return the index on the absolute grid of a time in seconds from timeline 0."""
     return round(seconds * SAMPLE_RATE)
 
 
@@ -613,9 +625,9 @@ class Timeline:
         object.__setattr__(self, "render_start_s", span.render_start_s)
         object.__setattr__(self, "window_start_s", window_start_s)
         object.__setattr__(self, "window_end_s", window_end_s)
-        object.__setattr__(self, "render_start", self.abs_sample(span.render_start_s))
-        object.__setattr__(self, "window_start", self.abs_sample(window_start_s))
-        object.__setattr__(self, "window_end", self.abs_sample(window_end_s))
+        object.__setattr__(self, "render_start", abs_sample(span.render_start_s))
+        object.__setattr__(self, "window_start", abs_sample(window_start_s))
+        object.__setattr__(self, "window_end", abs_sample(window_end_s))
         object.__setattr__(self, "_window_start_at", span.window_start)
         object.__setattr__(self, "_window_end_at", span.window_end)
         object.__setattr__(self, "_last_end", span.last_end)
@@ -659,13 +671,9 @@ class Timeline:
 
     # The absolute sample grid
 
-    def abs_sample(self, seconds: float) -> int:
-        """Return the index on the absolute grid of a time in seconds from timeline 0."""
-        return _abs_sample(seconds)
-
     def sample(self, position: Position) -> int:
         """Return the sample a position falls on, relative to the render start."""
-        return self.abs_sample(self.seconds(position)) - self.render_start
+        return abs_sample(self.seconds(position)) - self.render_start
 
     @property
     def frames(self) -> int:
@@ -696,9 +704,7 @@ class Timeline:
         """The beat the music ends at: the latest event end, or the window's end when that comes
         first, and at least 0."""
         end = self._last_end
-        if self._window_end_at is not end and _seconds(self.bpm, self._window_end_at) < _seconds(
-            self.bpm, end
-        ):
+        if _seconds(self.bpm, self._window_end_at) < _seconds(self.bpm, end):
             end = self._window_end_at
         beats = end.value if isinstance(end, Beats) else end.value * self.bpm / 60
         return max(beats, 0.0)
@@ -708,15 +714,27 @@ def placement_problems(
     timeline: Timeline,
     extents: Sequence[Extent],
     layers: Sequence[tuple[str, Sequence[Span]]] = (),
+    series: Sequence[Sequence[Step]] = (),
 ) -> list[str]:
-    """Check what needs a built timeline: where the notes start, and the regions' order.
+    """Check what needs a built timeline: where the notes start, the series' order, and the
+    regions' order.
 
-    Rejects a note that starts before the render start or at or after the window's end, a region
-    that ends at or before its start, and regions that overlap within one layer. `layers` pairs
-    each layer's location with its spans. A note's `length` marks its extent as a note. Points such
-    as controller changes may lie anywhere.
+    Rejects a note that starts before the render start or at or after the window's end; a series
+    whose points do not strictly increase, or whose last point ramps; a region that ends at or
+    before its start; and regions that overlap within one layer. `layers` pairs each layer's
+    location with its spans. A note's `length` marks its extent as a note. Points such as
+    automation points may lie anywhere.
     """
     problems: list[str] = []
+    for steps in series:
+        for previous, step in pairwise(steps):
+            if timeline.order(step.at, previous.at) <= 0:
+                problems.append(
+                    f"{step.where}.at: must be after the previous point at "
+                    f"{position_to_data(previous.at)!r}, got {position_to_data(step.at)!r}"
+                )
+        if steps and steps[-1].ramps:
+            problems.append(f"{steps[-1].where}.shape: linear needs a later point to ramp to")
     for extent in extents:
         if extent.length is None:
             continue
@@ -769,9 +787,11 @@ def timing_problems(
     extents: Sequence[Extent],
     layers: Sequence[tuple[str, Sequence[Span]]],
     where: str,
+    series: Sequence[Sequence[Step]] = (),
 ) -> list[str]:
     """Check a song's or graph's timing laws: `timeline_problems` first, and `placement_problems`
-    once a timeline can be built. `layers` pairs each region layer's location with its spans."""
+    once a timeline can be built. `layers` pairs each region layer's location with its spans, and
+    `series` holds the automation lanes' points."""
     positions = [
         (f"{span.where}.{name}", position)
         for _, spans in layers
@@ -782,4 +802,4 @@ def timing_problems(
     if problems:
         return problems
     timeline = Timeline(bpm, markers, window, preroll, tuple(extents))
-    return placement_problems(timeline, extents, layers)
+    return placement_problems(timeline, extents, layers, series)

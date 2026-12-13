@@ -4,17 +4,14 @@ plain-data form those timed values share, so song and graph records write them a
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import pairwise
-from typing import Literal, NotRequired, Protocol, TypedDict, TypeGuard, cast
+from typing import Protocol, TypedDict, TypeGuard, cast
 
 from poser.core.errors import SongError
 from poser.core.names import Identifier, TrackName
 from poser.core.sounds import parse_sound_ref
 from poser.core.timeline import (
-    Beats,
     Duration,
     DurationLike,
-    Extent,
     Position,
     PositionLike,
     Timeline,
@@ -28,12 +25,6 @@ from poser.core.timeline import (
 
 # A track's level in decibels, applied at mixdown.
 GAIN_MIN_DB, GAIN_MAX_DB = -60, 12
-
-# MIDI controllers 120 to 127 are channel mode messages, such as All Notes Off, not controls.
-CONTROL_MAX = 119
-# `step` holds a value until the next change of its controller; `linear` ramps to that change.
-type Shape = Literal["step", "linear"]
-SHAPES: tuple[Shape, ...] = ("step", "linear")
 
 
 # Every song object is valid: its constructor raises `SongError` listing every problem.
@@ -82,34 +73,6 @@ def beat_note(timeline: Timeline, note: Note) -> BeatNote:
         note.pitch,
         note.velocity,
     )
-
-
-@dataclass(frozen=True)
-class ControlChange:
-    beat: float
-    control: int
-    value: int
-    shape: Shape = "step"
-
-    def __post_init__(self) -> None:
-        values = {
-            "beat": self.beat,
-            "control": self.control,
-            "value": self.value,
-            "shape": self.shape,
-        }
-        if problems := control_change_problems(values, "ControlChange"):
-            raise SongError(problems)
-
-
-class Timed(Protocol):
-    """A song's or graph's member that carries notes and controller changes on the beat grid."""
-
-    @property
-    def notes(self) -> tuple[Note, ...]: ...
-
-    @property
-    def cc(self) -> tuple[ControlChange, ...]: ...
 
 
 class Named(Protocol):
@@ -220,27 +183,6 @@ def line_problems(text: object, where: str) -> list[str]:
     return []
 
 
-def is_shape(value: object) -> TypeGuard[Shape]:
-    return value in SHAPES
-
-
-def control_change_problems(values: Mapping[str, object], where: str) -> list[str]:
-    beat, control = values.get("beat"), values.get("control")
-    cc_value, shape = values.get("value"), values.get("shape")
-    problems: list[str] = []
-    if "beat" in values and not (is_number(beat) and beat >= 0):
-        problems.append(f"{where}.beat: must be a number that is not negative, got {beat!r}")
-    if "control" in values and not _is_int_in_range(control, 0, CONTROL_MAX):
-        problems.append(
-            f"{where}.control: must be an integer from 0 to {CONTROL_MAX}, got {control!r}"
-        )
-    if "value" in values and not _is_int_in_range(cc_value, 0, 127):
-        problems.append(f"{where}.value: must be an integer from 0 to 127, got {cc_value!r}")
-    if "shape" in values and not is_shape(shape):
-        problems.append(f"{where}.shape: must be step or linear, got {shape!r}")
-    return problems
-
-
 def track_field_problems(values: Mapping[str, object], where: str) -> list[str]:
     """Check a track's name, sound, gain, and `pitched`. `track_problems` checks the rest."""
     name, sound, gain = values.get("name"), values.get("sound"), values.get("gain")
@@ -293,43 +235,9 @@ def notes_problems(notes: object, where: str) -> list[str]:
     return []
 
 
-def cc_problems(cc: object, where: str) -> list[str]:
-    """Check that a track's controller changes are a list, not the changes themselves."""
-    if not isinstance(cc, list | tuple):
-        return [f"{where}.cc: must be a list of controller changes, got {cc!r}"]
-    return []
-
-
-def cc_order_problems(
-    changes: Sequence[tuple[int, ControlChange]], where: str, *, complete: bool
-) -> list[str]:
-    """Check that controller changes are in time order and that each ramp has a target.
-
-    `changes` pairs each valid change with its index. When `complete` is false, some entries were
-    invalid and any of them could be a ramp's target, so ramps are not checked.
-    """
-    problems: list[str] = []
-    for (_, previous), (index, change) in pairwise(changes):
-        if change.beat < previous.beat:
-            problems.append(
-                f"{where}.cc[{index}].beat: must not be earlier than the previous change at beat "
-                f"{previous.beat}, got {change.beat}"
-            )
-    for position, (index, change) in enumerate(changes if complete else []):
-        if change.shape != "linear":
-            continue
-        following = (c for _, c in changes[position + 1 :] if c.control == change.control)
-        target = next(following, None)
-        if target is None or target.beat <= change.beat:
-            problems.append(
-                f"{where}.cc[{index}].shape: linear needs a later change to control "
-                f"{change.control}"
-            )
-    return problems
-
-
 def track_problems(values: Mapping[str, object], where: str) -> list[str]:
-    """Check every field of a track built in code, whose notes and changes are objects."""
+    """Check every field of a track built in code, whose notes are objects. Automation is checked
+    where it is built, by `automation_problems`."""
     problems = track_field_problems(values, where)
     notes = values["notes"]
     problems += notes_problems(notes, where)
@@ -343,17 +251,6 @@ def track_problems(values: Mapping[str, object], where: str) -> list[str]:
         if values.get("pitched") is False:
             valid = [(i, note) for i, note in enumerate(items) if isinstance(note, Note)]
             problems += unpitched_problems(valid, where)
-    cc = values["cc"]
-    problems += cc_problems(cc, where)
-    if isinstance(cc, list | tuple):
-        items = cast("Sequence[object]", cc)
-        problems += [
-            f"{where}.cc[{index}]: must be a ControlChange, got {change!r}"
-            for index, change in enumerate(items)
-            if not isinstance(change, ControlChange)
-        ]
-        changes = [(i, c) for i, c in enumerate(items) if isinstance(c, ControlChange)]
-        problems += cc_order_problems(changes, where, complete=len(changes) == len(items))
     if "effects" in values:
         problems += effects_problems(values["effects"], where)
     return problems
@@ -396,22 +293,6 @@ def duplicate_name_problems(
     return problems
 
 
-def timed_extents(members: Sequence[tuple[str, Timed]]) -> list[Extent]:
-    """Return the extents of members' notes and controller changes, each located below the
-    member's own location, such as `tracks[0]`. The members' values must be valid."""
-    extents: list[Extent] = []
-    for prefix, member in members:
-        extents += [
-            Extent(f"{prefix}.notes[{index}].at", note.at, note.length)
-            for index, note in enumerate(member.notes)
-        ]
-        extents += [
-            Extent(f"{prefix}.cc[{index}].beat", Beats(change.beat))
-            for index, change in enumerate(member.cc)
-        ]
-    return extents
-
-
 # The plain-data form of the timed values, shared by the song and graph records so both write a
 # note in one shape and one spelling of its numbers.
 
@@ -423,15 +304,6 @@ class NoteData(TypedDict):
     pitch: float
     length: float | str
     velocity: int
-
-
-class ControlData(TypedDict):
-    """A controller change's plain-data form; `shape` is present only when it is not `step`."""
-
-    beat: float
-    control: int
-    value: int
-    shape: NotRequired[Shape]
 
 
 def plain_number(value: float) -> float:
@@ -448,15 +320,3 @@ def note_to_data(note: Note) -> NoteData:
         "length": duration_to_data(note.length),
         "velocity": note.velocity,
     }
-
-
-def control_to_data(change: ControlChange) -> ControlData:
-    data: ControlData = {
-        "beat": plain_number(change.beat),
-        "control": change.control,
-        "value": change.value,
-        "shape": change.shape,
-    }
-    if change.shape == "step":
-        del data["shape"]
-    return data

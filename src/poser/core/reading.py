@@ -196,7 +196,8 @@ class ScoreRequest:
 
     @property
     def end(self) -> float:
-        """The song's last beat: its latest note end or controller change, over every track."""
+        """The song's last beat: its latest note end or controller change, over every track,
+        capped at the window's end."""
         return float(self.song.timeline.end_beat)
 
     def notes(self) -> tuple[BeatNote, ...]:

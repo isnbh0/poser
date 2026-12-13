@@ -5,6 +5,25 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import NotRequired, TypedDict, cast
 
+from poser.core.automation import (
+    NO_AUTOMATION,
+    Automation,
+    AutomationLike,
+    Lane,
+    Point,
+    PointData,
+    Shape,
+    Target,
+    automation_problems,
+    automation_to_data,
+    is_shape,
+    lane_value_problems,
+    parse_target,
+    point_problems,
+    target_problem,
+    timed_extents,
+    timed_steps,
+)
 from poser.core.graph import EffectNode, Graph, GraphNode, InstrumentNode, Wire
 from poser.core.meter import (
     NO_METER,
@@ -31,27 +50,19 @@ from poser.core.regions import (
     regions_field_problems,
 )
 from poser.core.rules import (
-    ControlChange,
-    ControlData,
     Note,
     NoteData,
     SongError,
-    cc_order_problems,
-    cc_problems,
-    control_change_problems,
-    control_to_data,
     duplicate_name_problems,
     effects_problems,
     field_path,
     is_int,
     is_number,
-    is_shape,
     note_problems,
     note_to_data,
     notes_problems,
     plain_number,
     song_field_problems,
-    timed_extents,
     track_field_problems,
     track_problems,
     unpitched_problems,
@@ -63,6 +74,7 @@ from poser.core.timeline import (
     Extent,
     Markers,
     Position,
+    PositionLike,
     Timeline,
     Window,
     duration_to_data,
@@ -83,41 +95,67 @@ OPTIONAL_METER_KEYS = {"end"}
 REGION_KEYS = {"start", "end", "text"}
 OPTIONAL_REGION_KEYS = {"deliberate"}
 TRACK_KEYS = {"name", "sound", "notes"}
-OPTIONAL_TRACK_KEYS = {"gain", "cc", "effects", "pitched"}
+OPTIONAL_TRACK_KEYS = {"gain", "automation", "effects", "pitched"}
 NOTE_KEYS = {"at", "pitch", "length", "velocity"}
-CC_KEYS = {"beat", "control", "value"}
-OPTIONAL_CC_KEYS = {"shape"}
+POINT_KEYS = {"at", "value"}
+OPTIONAL_POINT_KEYS = {"shape"}
+
+# The last line of every error about a song written for the format before markers and
+# automation, so the way to upgrade is found where the failure is.
+OLD_FORMAT_GUIDE_URL = (
+    "https://github.com/isnbh0/poser/blob/main/docs/upgrading.md"
+    "#song-format-positions-markers-regions-automation"
+)
+OLD_FORMAT_LINE = (
+    "This song uses the format before markers and automation. Run `uv run upgrade-song <file>` "
+    f"for YAML songs; for Python songs, follow {OLD_FORMAT_GUIDE_URL}"
+)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Track:
     name: str
     sound: str
     notes: tuple[Note, ...]
-    gain: float = 0.0
-    cc: tuple[ControlChange, ...] = ()
-    effects: tuple[str, ...] = ()
+    gain: float
+    # The track's automation lanes; the constructor reads a mapping such as
+    # `{"cc:74": [Point(0, 20), Point(4, 100)]}` into one.
+    automation: Automation
+    effects: tuple[str, ...]
     # False when the track's pitches select keys of its sound, such as drums in a kit, rather
     # than frequencies; its pitches are then whole.
-    pitched: bool = True
+    pitched: bool
 
-    def __post_init__(self) -> None:
+    def __init__(
+        self,
+        name: str,
+        sound: str,
+        notes: Sequence[Note],
+        gain: float = 0.0,
+        automation: AutomationLike = NO_AUTOMATION,
+        effects: Sequence[str] = (),
+        pitched: bool = True,  # noqa: FBT001, FBT002
+    ) -> None:
         values = {
-            "name": self.name,
-            "sound": self.sound,
-            "gain": self.gain,
-            "notes": self.notes,
-            "cc": self.cc,
-            "effects": self.effects,
-            "pitched": self.pitched,
+            "name": name,
+            "sound": sound,
+            "gain": gain,
+            "notes": notes,
+            "effects": effects,
+            "pitched": pitched,
         }
-        if problems := track_problems(values, "Track"):
+        problems = track_problems(values, "Track")
+        problems += automation_problems(automation, "Track.automation")
+        if problems:
             raise SongError(problems)
         # A list becomes a tuple, so a track built from lists equals one loaded from YAML.
-        object.__setattr__(self, "notes", tuple(self.notes))
-        object.__setattr__(self, "cc", tuple(self.cc))
-        object.__setattr__(self, "effects", tuple(self.effects))
-        object.__setattr__(self, "gain", float(self.gain))
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "sound", sound)
+        object.__setattr__(self, "notes", tuple(notes))
+        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "automation", Automation(automation))
+        object.__setattr__(self, "effects", tuple(effects))
+        object.__setattr__(self, "pitched", pitched)
 
     @property
     def sound_ref(self) -> SoundRef:
@@ -185,7 +223,7 @@ class Song:
                     gain=0.0 if track.effects else track.gain,
                     sound=track.sound,
                     notes=track.notes,
-                    cc=track.cc,
+                    automation=track.automation,
                     pitched=track.pitched,
                 )
             )
@@ -221,9 +259,11 @@ class Song:
 
 def _song_extents(tracks: Sequence[Track], where: str = "Song") -> list[Extent]:
     """Return the extents of the tracks' events, located at `<where>.tracks[<index>]`."""
-    return timed_extents(
-        [(field_path(where, f"tracks[{index}]"), track) for index, track in enumerate(tracks)]
-    )
+    return timed_extents(_members(tracks, where))
+
+
+def _members(tracks: Sequence[Track], where: str) -> list[tuple[str, Track]]:
+    return [(field_path(where, f"tracks[{index}]"), track) for index, track in enumerate(tracks)]
 
 
 def _leaf_flags(recipes: Sequence[str]) -> Sequence[tuple[bool, str]]:
@@ -250,7 +290,7 @@ class TrackData(TypedDict):
     effects: NotRequired[list[str]]
     gain: NotRequired[float]
     notes: list[NoteData]
-    cc: NotRequired[list[ControlData]]
+    automation: NotRequired[dict[str, list[PointData]]]
     pitched: NotRequired[bool]
 
 
@@ -297,6 +337,7 @@ def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
                 _song_extents(cast("Sequence[Track]", items), where),
                 region_layers(regions, where),
                 where,
+                timed_steps(_members(cast("Sequence[Track]", items), where)),
             )
     return problems
 
@@ -351,38 +392,54 @@ def _parse_note(value: object, where: str, problems: list[str]) -> Note | None:
     )
 
 
-def _parse_control_change(value: object, where: str, problems: list[str]) -> ControlChange | None:
+def _parse_point(value: object, where: str, problems: list[str]) -> Point | None:
     data = _mapping(value)
     if data is None:
         problems.append(f"{where}: must be a mapping, got {value!r}")
         return None
-    _check_keys(data, CC_KEYS, where, problems, OPTIONAL_CC_KEYS)
+    _check_keys(data, POINT_KEYS, where, problems, OPTIONAL_POINT_KEYS)
 
-    field_problems = control_change_problems(_present(data, CC_KEYS | OPTIONAL_CC_KEYS), where)
+    field_problems = point_problems(_present(data, POINT_KEYS | OPTIONAL_POINT_KEYS), where)
     problems += field_problems
-    beat, control, cc_value = data.get("beat"), data.get("control"), data.get("value")
-    shape = data.get("shape", "step")
+    at, point_value, shape = data.get("at"), data.get("value"), data.get("shape", "step")
     # These fail only when a problem was reported. A missing key reads as None.
-    if field_problems or not (
-        is_number(beat) and is_int(control) and is_int(cc_value) and is_shape(shape)
-    ):
+    if field_problems or at is None or not is_number(point_value) or not is_shape(shape):
         return None
-    return ControlChange(beat=beat, control=control, value=cc_value, shape=shape)
+    return Point(at=cast("PositionLike", at), value=point_value, shape=cast("Shape", shape))
 
 
-def _parse_cc(value: object, where: str, problems: list[str]) -> tuple[ControlChange, ...]:
-    """Parse a track's controller changes, which must be in time order."""
-    container_problems = cc_problems(value, where)
-    problems += container_problems
-    if container_problems or not isinstance(value, list):
-        return ()
-    parsed = [
-        (index, _parse_control_change(item, f"{where}.cc[{index}]", problems))
-        for index, item in enumerate(value)
-    ]
-    changes = [(index, change) for index, change in parsed if change is not None]
-    problems += cc_order_problems(changes, where, complete=len(changes) == len(value))
-    return tuple(change for _, change in changes)
+def _parse_lane(value: object, where: str, problems: list[str]) -> Lane | None:
+    if not isinstance(value, list) or not value:
+        problems.append(f"{where}: must list at least one point, got {value!r}")
+        return None
+    items = cast("list[object]", value)
+    points = [_parse_point(item, f"{where}[{index}]", problems) for index, item in enumerate(items)]
+    if any(point is None for point in points):
+        return None
+    lane = Lane([point for point in points if point is not None])
+    value_problems = lane_value_problems(lane, where)
+    problems += value_problems
+    return None if value_problems else lane
+
+
+def _parse_automation(value: object, where: str, problems: list[str]) -> Automation:
+    """Parse a track's automation, reporting every problem at its path, such as
+    `tracks[0].automation.cc:74[1].value`."""
+    data = _mapping(value)
+    if data is None:
+        problems.append(f"{where}: must be a mapping of targets to lists of points, got {value!r}")
+        return NO_AUTOMATION
+    before = len(problems)
+    lanes: dict[Target, Lane] = {}
+    for key, raw in data.items():
+        location = f"{where}.{key}"
+        if (problem := target_problem(key, location)) is not None:
+            problems.append(problem)
+            continue
+        target = parse_target(key, location)
+        if (lane := _parse_lane(raw, location, problems)) is not None:
+            lanes[target] = lane
+    return NO_AUTOMATION if len(problems) > before else Automation(lanes)
 
 
 def _parse_track(value: object, where: str, problems: list[str]) -> Track | None:
@@ -408,7 +465,11 @@ def _parse_track(value: object, where: str, problems: list[str]) -> Track | None
                 for index, note in enumerate(raw_notes)
             ]
 
-    cc = _parse_cc(data["cc"], where, problems) if "cc" in data else ()
+    automation = (
+        _parse_automation(data["automation"], f"{where}.automation", problems)
+        if "automation" in data
+        else NO_AUTOMATION
+    )
 
     pitched = data.get("pitched", True)
     if pitched is False:
@@ -429,7 +490,7 @@ def _parse_track(value: object, where: str, problems: list[str]) -> Track | None
         sound=sound,
         notes=tuple(n for n in notes if n is not None),
         gain=gain,
-        cc=cc,
+        automation=automation,
         effects=effects,
         pitched=pitched,
     )
@@ -564,11 +625,53 @@ def _parse_preroll(value: object, problems: list[str]) -> Duration | None:
         return None
 
 
+def _old_format_problems(data: Mapping[object, object]) -> list[str]:
+    """Return one problem per old-format key in loaded song data, then the upgrade line; none
+    when the song uses no old key. Keys: `marks` on the song, `cc` on a track, `beat`
+    on a note, and `beat` on a region."""
+    problems: list[str] = []
+    if "marks" in data:
+        problems.append("marks: a key of the old format; the song format has regions")
+    tracks = data.get("tracks")
+    for index, track in enumerate(tracks if isinstance(tracks, list) else []):
+        fields = _mapping(track)
+        if fields is None:
+            continue
+        where = f"tracks[{index}]"
+        if "cc" in fields:
+            problems.append(f"{where}.cc: a key of the old format")
+        notes = fields.get("notes")
+        old = [
+            note_index
+            for note_index, note in enumerate(notes if isinstance(notes, list) else [])
+            if (fields_of_note := _mapping(note)) is not None and "beat" in fields_of_note
+        ]
+        if old:
+            more = f" and {len(old) - 1} more" if len(old) > 1 else ""
+            problems.append(f"{where}.notes[{old[0]}].beat{more}: a key of the old format")
+    regions = data.get("regions")
+    for layer, entries in (_mapping(regions) or {}).items():
+        old = [
+            region_index
+            for region_index, region in enumerate(entries if isinstance(entries, list) else [])
+            if (fields_of_region := _mapping(region)) is not None and "beat" in fields_of_region
+        ]
+        if old:
+            more = f" and {len(old) - 1} more" if len(old) > 1 else ""
+            problems.append(f"regions.{layer}[{old[0]}].beat{more}: a key of the old format")
+    return [*problems, OLD_FORMAT_LINE] if problems else []
+
+
 def parse_song(value: object) -> Song:
-    """Validate loaded song data, reporting every problem found rather than only the first."""
+    """Validate loaded song data, reporting every problem found rather than only the first.
+
+    A song with a key of the old format fails with `OLD_FORMAT_LINE` as its last problem.
+    """
     data = _mapping(value)
     if data is None:
         raise SongError([f"song must be a mapping, got {value!r}"])
+    if old_format := _old_format_problems(data):
+        raise SongError(old_format)
 
     problems: list[str] = []
     _check_keys(data, SONG_KEYS, "", problems, OPTIONAL_SONG_KEYS)
@@ -601,6 +704,7 @@ def parse_song(value: object) -> Song:
         _song_extents(tracks, ""),
         region_layers(regions, ""),
         "",
+        timed_steps(_members(tracks, "")),
     ):
         raise SongError(problems)
     return Song(
@@ -621,16 +725,16 @@ def _track_to_data(track: Track) -> TrackData:
         "effects": list(track.effects),
         "gain": track.gain,
         "notes": [note_to_data(note) for note in track.notes],
-        "cc": [control_to_data(change) for change in track.cc],
+        "automation": automation_to_data(track.automation),
         "pitched": track.pitched,
     }
-    # Defaults are left out, so a song without gains or controller changes keeps its old text.
+    # Defaults are left out, so a song without gains or automation keeps its record text.
     if not track.effects:
         del data["effects"]
     if track.gain == 0:
         del data["gain"]
-    if not track.cc:
-        del data["cc"]
+    if not track.automation:
+        del data["automation"]
     if track.pitched:
         del data["pitched"]
     return data

@@ -8,11 +8,18 @@ instrument notes. `update-guide` generates the studio's `POSER.md` from the core
 (`src/poser/scaffold/guide.md`), those instrument notes, and adapter reference, plus packaged
 advice when `[guidance] advice` is enabled.
 
+A studio whose songs predate a song-format change follows `docs/upgrading.md`; the old-format
+error names it and `uv run upgrade-song`.
+
 ## Layout
 
 - `src/poser/core/`: the models, the ports (`core/ports.py`), and the use cases, such as
   `loading`, `rendering`, `checking`, `capturing`, `analysis`, `delivery`, and `piano_roll`. The
   core imports only the standard library, numpy, and itself.
+- `src/poser/core/timeline.py`: positions (beats, seconds, marker-relative), markers, window,
+  preroll, and the absolute sample grid; the only code that turns a position into seconds or
+  samples. `automation.py` holds automation lanes and their targets, `regions.py` the authored
+  labels, and `upgrading.py` the transform that `upgrade-song` applies to a YAML song.
 - `src/poser/adapters/`: the adapters behind the ports, such as the Pedalboard instrument in
   `adapters/pedalboard/`, the file render store, and the analysis adapters.
 - `src/poser/compose.py`: the composition root. It reads `poser.toml` and builds the adapters it

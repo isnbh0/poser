@@ -23,12 +23,14 @@ from fakes import (
     TempScratch,
 )
 
+from poser.adapters.measuring import StandardMeasurer
 from poser.core.analysis import (
     AnalysisTools,
     _mix_key_of,
     analyze_song,
     measure,
     report_json,
+    windowed,
 )
 from poser.core.audio import (
     SAMPLE_RATE,
@@ -39,7 +41,7 @@ from poser.core.audio import (
 from poser.core.graph import DelayNode, EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import LoadedSong
 from poser.core.meter import Meter, MeterSpan
-from poser.core.timeline import Beats, Window
+from poser.core.timeline import Beats, Seconds, Window
 
 if TYPE_CHECKING:
     from poser.core.jsonvalue import JsonValue
@@ -997,3 +999,119 @@ def test_the_window_enters_the_mix_key() -> None:
     cut = _mix_key_of(windowed_song(Window(0, 1)).graph(), keys)
     shifted = _mix_key_of(windowed_song(Window(1, 2)).graph(), keys)
     assert len({wide, cut, shifted}) == 3
+
+
+def test_the_mix_opens_on_the_leaf_stem_at_the_window_offset(tmp_path: Path) -> None:
+    song = Song(
+        bpm=120,
+        tracks=(Track("lead", "fake", (Note(at="0.5s", pitch=60, length=2, velocity=100),)),),
+        window=Window("1s", "2s"),
+        preroll=Seconds(0.75),
+    )
+    line = song.graph().timeline
+    setup = Setup(tmp_path, song=song)
+
+    setup.analyze_complete(song)
+
+    stem = setup.audio_files.read(setup.stored_stem(song, 0), line.frames).samples
+    mix = setup.audio_files.read(setup.mix_path(), line.window_frames).samples
+    assert (line.window_offset, mix.shape[1]) == (round(0.75 * 48000), line.window_frames)
+    assert np.array_equal(
+        mix, stem[:, line.window_offset : line.window_offset + line.window_frames]
+    )
+
+
+def test_a_note_cut_at_the_window_end_renders_the_whole_render_span(tmp_path: Path) -> None:
+    song = Song(
+        bpm=120,
+        tracks=(Track("lead", "fake", (Note(at=0, pitch=60, length=4, velocity=100),)),),
+        window=Window(0, "1s"),
+    )
+    line = song.graph().timeline
+    setup = Setup(tmp_path, song=song)
+
+    assert setup.audio_files.read(setup.stored_stem(song, 0), line.frames).frames == line.frames
+
+
+def gated_instrument() -> FakeInstrument:
+    """An instrument that sounds only while a note is held."""
+    return FakeInstrument("fake", {None: FakeSound(amplitude=0.5, gated=True)})
+
+
+def test_windowed_takes_the_window_out_of_a_render_span_ramp() -> None:
+    song = Song(
+        bpm=120,
+        tracks=(Track("lead", "fake", (Note(at="0.5s", pitch=60, length=2, velocity=100),)),),
+        window=Window("1s", "2s"),
+        preroll=Seconds(0.75),
+    )
+    line = song.graph().timeline
+    ramp = np.tile(np.arange(line.frames, dtype=np.float32), (2, 1))
+
+    cut = windowed(Audio(ramp), line)
+
+    assert cut.frames == line.window_frames
+    assert np.array_equal(cut.samples, ramp[:, 36000 : 36000 + 48000])
+    assert cut.samples[0, 0] == line.window_offset
+
+
+def test_a_track_sounding_only_in_the_preroll_measures_at_the_floor(tmp_path: Path) -> None:
+    song = Song(
+        bpm=120,
+        tracks=(
+            Track("early", "fake", (Note(at=-1, pitch=60, length=1, velocity=100),)),
+            Track("late", "fake", (Note(at=0, pitch=60, length=2, velocity=100),)),
+        ),
+    )
+    line = song.graph().timeline
+    setup = Setup(tmp_path, song=song, instrument=gated_instrument())
+    assert line.window_offset == SAMPLE_RATE // 2
+
+    report = setup.analyze_complete(song)
+
+    early = setup.audio_files.read(setup.stored_stem(song, 0), line.frames).samples
+    late = setup.audio_files.read(setup.stored_stem(song, 1), line.frames).samples
+    assert np.any(early[:, : line.window_offset] != 0)
+    assert not np.any(early[:, line.window_offset :])
+    assert set(report.nodes[0].measurements.span_dbfs) == {LEVEL_FLOOR_DBFS}
+    assert report.nodes[0].defects == (Defect.SILENT,)
+    mix = setup.audio_files.read(setup.mix_path(), line.window_frames).samples
+    assert np.array_equal(mix, late[:, line.window_offset :])
+
+
+def test_a_note_cut_at_the_window_end_sounds_to_the_last_frame_and_one_before_it_stops(
+    tmp_path: Path,
+) -> None:
+    song = Song(
+        bpm=120,
+        tracks=(
+            Track("cut", "fake", (Note(at=0, pitch=60, length=4, velocity=100),)),
+            Track("short", "fake", (Note(at=0, pitch=60, length=1, velocity=100),)),
+        ),
+        window=Window(0, "1s"),
+    )
+    line = song.graph().timeline
+    setup = Setup(tmp_path, song=song, instrument=gated_instrument())
+
+    cut = setup.audio_files.read(setup.stored_stem(song, 0), line.frames).samples
+    short = setup.audio_files.read(setup.stored_stem(song, 1), line.frames).samples
+
+    assert line.frames == SAMPLE_RATE
+    assert np.all(cut == 0.5)
+    assert np.all(short[:, : SAMPLE_RATE // 2] == 0.5)
+    assert not np.any(short[:, SAMPLE_RATE // 2 :])
+
+
+def test_a_window_of_a_tenth_of_a_second_analyzes_without_loudness(tmp_path: Path) -> None:
+    song = Song(
+        bpm=120,
+        tracks=(Track("lead", "fake", (Note(at=0, pitch=60, length="50ms", velocity=100),)),),
+        window=Window(0, "0.1s"),
+    )
+    setup = Setup(tmp_path, song=song)
+    setup.tools = dataclasses.replace(setup.tools, measurer=StandardMeasurer())
+
+    report = setup.analyze_complete(song)
+
+    assert report.mix.measurements.integrated_lufs is None
+    assert report.nodes[0].measurements.integrated_lufs is None

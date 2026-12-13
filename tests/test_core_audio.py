@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from lanes import Change, lanes
 from numpy.lib.format import write_array_header_1_0
 
 from poser.core.audio import (
@@ -19,7 +20,7 @@ from poser.core.audio import (
     read_raw_audio,
     write_raw_audio,
 )
-from poser.core.song import ControlChange, Note, Song, Track
+from poser.core.song import Note, Song, Track
 from poser.core.timeline import TAIL_S, Beats
 
 FRAMES = 1000
@@ -35,8 +36,10 @@ def _forbid_np_load(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(np, "load", fail)
 
 
-def song_of(bpm: float, notes: tuple[Note, ...], cc: tuple[ControlChange, ...] = ()) -> Song:
-    return Song(bpm=bpm, tracks=(Track(name="a", sound="Serum", notes=notes, cc=cc),))
+def song_of(bpm: float, notes: tuple[Note, ...], cc: tuple[Change, ...] = ()) -> Song:
+    return Song(
+        bpm=bpm, tracks=(Track(name="a", sound="Serum", notes=notes, automation=lanes(*cc)),)
+    )
 
 
 @pytest.mark.parametrize(
@@ -47,7 +50,7 @@ def song_of(bpm: float, notes: tuple[Note, ...], cc: tuple[ControlChange, ...] =
         song_of(
             87.3,
             (Note(1, 60, 2, 100),),
-            (ControlChange(0, 1, 0, "linear"), ControlChange(9, 1, 127)),
+            (Change(0, 1, 0, "linear"), Change(9, 1, 127)),
         ),
     ],
 )

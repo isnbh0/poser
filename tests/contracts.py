@@ -543,10 +543,15 @@ def check_measurer_contract(measurer: object) -> None:
         assert set(levels.bands_db) == set(BANDS), f"measured bands {sorted(levels.bands_db)}"
     assert measurer.measure(constant_audio(0.0)).integrated_lufs is None
     # The precondition is one frame: a short audio measures, and loudness may read None.
-    for frames in (1, 100, SAMPLE_RATE // 10):
+    for frames in (1, 100, SAMPLE_RATE // 10, 19_199):
         levels = measurer.measure(constant_audio(0.1, frames))
         assert set(levels.bands_db) == set(BANDS), (
             f"{frames} frames measured {sorted(levels.bands_db)}"
+        )
+    # Under 400 ms there is no integrated loudness to read.
+    for frames in (1, 19_199):
+        assert measurer.measure(constant_audio(0.1, frames)).integrated_lufs is None, (
+            f"{frames} frames read a loudness"
         )
 
 
@@ -559,7 +564,7 @@ def check_visualizer_contract(visualizer: object, tmp_path: Path) -> None:
     assert path.is_file(), "draw wrote no file"
     assert path.stat().st_size > 0, "draw wrote an empty file"
     # The precondition is one frame, fewer than a transform window.
-    for frames in (1, 100):
+    for frames in (1, 100, 19_199):
         short = tmp_path / f"short-{frames}{visualizer.suffix}"
         visualizer.draw(constant_audio(0.1, frames), short, "contract")
         assert short.stat().st_size > 0, f"draw wrote an empty file for {frames} frames"

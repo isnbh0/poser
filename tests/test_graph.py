@@ -10,8 +10,10 @@ from typing import cast
 import pytest
 import yaml
 from helpers import SURGE_DIR
+from lanes import Change, lanes
 
 import poser
+from poser.core.automation import Point
 from poser.core.graph import (
     ACCEPTS_WIRES,
     BUFFER_SIZE,
@@ -26,7 +28,7 @@ from poser.core.graph import (
 )
 from poser.core.meter import NO_METER, Meter, MeterSpan
 from poser.core.regions import Region, Regions
-from poser.core.song import ControlChange, Note, Song, Track, parse_song
+from poser.core.song import Note, Song, Track, parse_song
 from poser.core.timeline import Beats
 
 
@@ -45,7 +47,7 @@ def make_node(**changes: object) -> InstrumentNode:
         "gain": 0.0,
         "sound": "serum",
         "notes": NOTE,
-        "cc": (),
+        "automation": {},
     }
     return construct(InstrumentNode, **(values | changes))
 
@@ -334,12 +336,12 @@ def test_to_data_separates_graphs_that_differ_and_joins_equal_ones() -> None:
         (lambda: make_node(sound="bad name"), "Node.sound:"),
         (lambda: make_node(notes=()), "Node.notes:"),
         (lambda: make_node(notes=("note",)), "Node.notes[0]:"),
-        (lambda: make_node(cc=None), "Node.cc:"),
+        (lambda: make_node(automation=None), "Node.automation:"),
+        (lambda: make_node(automation={"pan": [Point(0, 1)]}), "Node.automation.pan:"),
         (
-            lambda: make_node(cc=(ControlChange(2, 1, 0), ControlChange(1, 1, 0))),
-            "Node.cc[1].beat:",
+            lambda: make_node(automation={"cc:1": [Point(0, 128)]}),
+            "Node.automation.cc:1[0].value:",
         ),
-        (lambda: make_node(cc=(ControlChange(0, 1, 0, "linear"),)), "Node.cc[0].shape:"),
         (lambda: construct(EffectNode, name="wet", effect=""), "Node.effect:"),
         (lambda: construct(EffectNode, name="wet", effect=None), "Node.effect:"),
         (lambda: construct(EffectNode, name="wet", effect="drive", gain=13), "Node.gain:"),
@@ -439,7 +441,7 @@ def two_track_song() -> Song:
     return Song(
         120,
         (
-            Track("lead", "serum", (note,), gain=-6, cc=(ControlChange(0, 1, 40),)),
+            Track("lead", "serum", (note,), gain=-6, automation=lanes(Change(0, 1, 40))),
             Track("bass", "surge", (Note(2, 45, 2, 90),), gain=2.5),
         ),
     )
@@ -460,7 +462,7 @@ def test_song_graph_is_one_isolated_node_per_track(song: Song) -> None:
         assert node.gain == track.gain
         assert node.sound == track.sound
         assert node.notes == track.notes
-        assert node.cc == track.cc
+        assert node.automation == track.automation
 
 
 # The feedback regime (C19, C20, B3): a declared mode whose cycles pass a delay.
@@ -748,7 +750,7 @@ def test_a_graph_of_each_node_type_keeps_its_plain_data() -> None:
                 "lead",
                 sound="synth",
                 notes=(Note(0, 60.5, 1, 100),),
-                cc=(ControlChange(0, 1, 64),),
+                automation={"cc:1": [Point(0, 64)]},
                 gain=-3,
             ),
             InstrumentNode("kit", sound="kit", notes=(Note(0, 36, 1, 90),), pitched=False),
@@ -772,7 +774,7 @@ def test_a_graph_of_each_node_type_keeps_its_plain_data() -> None:
                 "gain": -3,
                 "sound": "synth",
                 "notes": [{"at": 0, "pitch": 60.5, "length": 1, "velocity": 100}],
-                "cc": [{"beat": 0, "control": 1, "value": 64}],
+                "automation": {"cc:1": [{"at": 0, "value": 64}]},
             },
             {
                 "name": "kit",

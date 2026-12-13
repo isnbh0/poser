@@ -1,5 +1,6 @@
 """Song formats: YAML song files and Python song scripts."""
 
+import re
 import runpy
 from collections.abc import Mapping
 from pathlib import Path
@@ -13,7 +14,7 @@ from poser.core.graph import Graph, GraphError
 from poser.core.jsonvalue import JsonValue
 from poser.core.names import Suffix
 from poser.core.ports import UPGRADING_URL, AdapterContext, SongFormat
-from poser.core.song import Song, SongError, parse_song, song_to_data
+from poser.core.song import OLD_FORMAT_LINE, Song, SongError, parse_song, song_to_data
 from poser.core.text import AUTHORED_ENCODING
 
 
@@ -65,6 +66,12 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
+def read_song_yaml(text: str) -> object:
+    """Return the data of a YAML song's text as the song loader reads it: PyYAML's safe loader,
+    refusing a repeated key. Raises `yaml.YAMLError` for text that is not such YAML."""
+    return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506
+
+
 class YamlSongFormat:
     """Song data as YAML. It also writes a song or graph into analysis records."""
 
@@ -78,7 +85,7 @@ class YamlSongFormat:
 
     def load(self, path: Path) -> Song:
         try:
-            data = yaml.load(path.read_text(encoding=AUTHORED_ENCODING), Loader=_UniqueKeyLoader)  # noqa: S506
+            data = read_song_yaml(path.read_text(encoding=AUTHORED_ENCODING))
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
             raise SongError([f"cannot read {path}: {error}"]) from error
         return parse_song(data)
@@ -106,6 +113,8 @@ class ScriptSongFormat:
             raise _in_script(path, error) from error
         except (Exception, SystemExit) as error:
             message = f"cannot run {path}: {type(error).__name__}: {error}"
+            if _is_old_format(error):
+                raise SongError([message, OLD_FORMAT_LINE]) from error
             if isinstance(error, ImportError) and (error.name or "").split(".")[0] == "poser":
                 message += f"; if the song was written for an earlier poser, see {UPGRADING_URL}"
             raise SongError([message]) from error
@@ -118,12 +127,31 @@ class ScriptSongFormat:
         except (SongError, GraphError) as error:
             raise _in_script(path, error) from error
         except (Exception, SystemExit) as error:
-            raise SongError([f"{path}: build() raised {type(error).__name__}: {error}"]) from error
+            problems = [f"{path}: build() raised {type(error).__name__}: {error}"]
+            raise SongError(
+                [*problems, OLD_FORMAT_LINE] if _is_old_format(error) else problems
+            ) from error
         if not isinstance(song, Song | Graph):
             raise SongError(
                 [f"{path}: build() must return a Song or a Graph, got {type(song).__name__}"]
             )
         return song
+
+
+_OLD_KEYWORD = re.compile(r"unexpected keyword argument '(beat|cc|marks|gain_db)'")
+_OLD_NAMES = frozenset({"TrackNode", "Mark", "Marks", "ControlChange"})
+_OLD_MODULES = frozenset({"poser.core.marks"})
+
+
+def _is_old_format(error: BaseException) -> bool:
+    """Return whether a script failed through the format before markers and automation: a
+    constructor given a removed keyword, or an import of a removed name or module."""
+    if isinstance(error, TypeError):
+        return _OLD_KEYWORD.search(str(error)) is not None
+    if isinstance(error, ImportError):
+        named = re.search(r"cannot import name '(\w+)'", str(error))
+        return error.name in _OLD_MODULES or (named is not None and named.group(1) in _OLD_NAMES)
+    return False
 
 
 def _in_script(path: Path, error: SongError | GraphError) -> SongError:

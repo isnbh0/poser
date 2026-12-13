@@ -170,7 +170,7 @@ def edited_song(song: Song) -> Song:
         first.sound,
         notes,
         gain=first.gain,
-        cc=first.cc,
+        automation=first.automation,
         effects=first.effects,
         pitched=first.pitched,
     )

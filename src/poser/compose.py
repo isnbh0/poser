@@ -59,6 +59,7 @@ from poser.core.ports import (
     RenderStore,
     Scratch,
     SongFormat,
+    SongTextEditor,
     UnsupportedPlatformError,
     Visualizer,
     Vocabulary,
@@ -94,6 +95,11 @@ def workspace_initializer(directory: Path) -> WorkspaceInitializer:
 def file_writer() -> FileWriter:
     """Build the writer that publishes one file whole, without performing filesystem work."""
     return _poser_part("poser.adapters.filesystem:create_file_writer", FileWriter)
+
+
+def song_text_editor() -> SongTextEditor:
+    """Build the editor of a YAML song's text, without performing any work."""
+    return _poser_part("poser.adapters.yaml_roundtrip:create", SongTextEditor)
 
 
 INSTRUMENT = "instrument"

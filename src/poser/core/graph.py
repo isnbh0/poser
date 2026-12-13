@@ -6,6 +6,16 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import ClassVar, Literal, NotRequired, TypedDict
 
+from poser.core.automation import (
+    NO_AUTOMATION,
+    Automation,
+    AutomationLike,
+    PointData,
+    automation_problems,
+    automation_to_data,
+    timed_extents,
+    timed_steps,
+)
 from poser.core.meter import NO_METER, Meter, MeterData, meter_field_problems, meter_to_data
 from poser.core.names import NodeName
 from poser.core.regions import (
@@ -19,18 +29,14 @@ from poser.core.regions import (
 from poser.core.rules import (
     GAIN_MAX_DB,
     GAIN_MIN_DB,
-    ControlChange,
-    ControlData,
     Note,
     NoteData,
-    control_to_data,
     duplicate_name_problems,
     is_int,
     is_number,
     note_to_data,
     plain_number,
     song_field_problems,
-    timed_extents,
     track_problems,
 )
 from poser.core.timeline import (
@@ -96,31 +102,43 @@ def _node_problems(name: object, gain: object) -> list[str]:
     return problems + _gain_problems(gain, "Node.gain")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class InstrumentNode:
-    """A source node: an instrument's sound playing notes and controller changes."""
+    """A source node: an instrument's sound playing notes, steered by automation lanes."""
 
     kind: ClassVar[NodeKind] = "instrument_track"
     name: str
     sound: str
     notes: tuple[Note, ...]
-    gain: float = 0.0
-    cc: tuple[ControlChange, ...] = ()
+    gain: float
+    automation: Automation
     # Compiled from its track: False when the pitches select keys of the sound, such as drums.
-    pitched: bool = True
+    pitched: bool
 
-    def __post_init__(self) -> None:
-        problems = _node_problems(self.name, self.gain)
+    def __init__(
+        self,
+        name: str,
+        sound: str,
+        notes: Sequence[Note],
+        gain: float = 0.0,
+        automation: AutomationLike = NO_AUTOMATION,
+        pitched: bool = True,  # noqa: FBT001, FBT002
+    ) -> None:
+        problems = _node_problems(name, gain)
         problems += track_problems(
-            {"sound": self.sound, "notes": self.notes, "cc": self.cc, "pitched": self.pitched},
+            {"sound": sound, "notes": notes, "pitched": pitched},
             "Node",
         )
+        problems += automation_problems(automation, "Node.automation")
         if problems:
             raise GraphError(problems)
         # A list becomes a tuple, so a node built from lists equals one compiled from a song.
-        object.__setattr__(self, "notes", tuple(self.notes))
-        object.__setattr__(self, "cc", tuple(self.cc))
-        object.__setattr__(self, "gain", float(self.gain))
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "sound", sound)
+        object.__setattr__(self, "notes", tuple(notes))
+        object.__setattr__(self, "gain", float(gain))
+        object.__setattr__(self, "automation", Automation(automation))
+        object.__setattr__(self, "pitched", pitched)
 
 
 @dataclass(frozen=True)
@@ -376,6 +394,7 @@ def _graph_problems(graph: Graph) -> list[str]:
             _graph_extents(nodes),
             region_layers(graph.regions, "Graph"),
             "Graph",
+            timed_steps(_graph_members(nodes)),
         )
     wire_items = _listed(graph.wires)
     problems += [
@@ -398,13 +417,15 @@ def _graph_problems(graph: Graph) -> list[str]:
 
 def _graph_extents(nodes: Sequence[GraphNode]) -> list[Extent]:
     """Return the extents of the instrument nodes' events, located at `Graph.nodes[<index>]`."""
-    return timed_extents(
-        [
-            (f"Graph.nodes[{index}]", node)
-            for index, node in enumerate(nodes)
-            if isinstance(node, InstrumentNode)
-        ]
-    )
+    return timed_extents(_graph_members(nodes))
+
+
+def _graph_members(nodes: Sequence[GraphNode]) -> list[tuple[str, InstrumentNode]]:
+    return [
+        (f"Graph.nodes[{index}]", node)
+        for index, node in enumerate(nodes)
+        if isinstance(node, InstrumentNode)
+    ]
 
 
 def _endpoint_problems(wires: Sequence[Wire], nodes: Sequence[GraphNode]) -> list[str]:
@@ -467,8 +488,8 @@ def _node_to_data(node: GraphNode) -> "NodeData":
         case InstrumentNode():
             data["sound"] = node.sound
             data["notes"] = [note_to_data(note) for note in node.notes]
-            if node.cc:
-                data["cc"] = [control_to_data(change) for change in node.cc]
+            if node.automation:
+                data["automation"] = automation_to_data(node.automation)
             if not node.pitched:
                 data["pitched"] = False
         case EffectNode():
@@ -486,7 +507,7 @@ class NodeData(TypedDict):
     gain: float
     sound: NotRequired[str]
     notes: NotRequired[list[NoteData]]
-    cc: NotRequired[list[ControlData]]
+    automation: NotRequired[dict[str, list[PointData]]]
     pitched: NotRequired[bool]
     effect: NotRequired[str]
     delay_samples: NotRequired[int]

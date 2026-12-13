@@ -46,20 +46,26 @@ MUSIC_HELPERS = (
     "transpose_degrees",
 )
 COMPOSER_API = [
-    "ControlChange",
+    "Beats",
     "DelayNode",
     "EffectNode",
+    "FromMarker",
     "Graph",
     "GraphNode",
     "InstrumentNode",
+    "Lane",
+    "Markers",
     "Meter",
     "MeterSpan",
     "Note",
+    "Point",
     "Region",
     "Regions",
+    "Seconds",
     "Song",
     "SongError",
     "Track",
+    "Window",
     "Wire",
     "chord",
     "degree",
@@ -150,9 +156,16 @@ def test_graph_example_branches_into_several_mix_leaves(tmp_path: Path) -> None:
     )
 
 
+def yaml_examples(first: str = "surge") -> list[Song]:
+    """Parse the guide's YAML examples, with the first instrument's name filled in."""
+    return [
+        parse_song(yaml.safe_load(body.replace(FIRST_INSTRUMENT_PLACEHOLDER, f'"{first}"')))
+        for body in blocks("yaml")
+    ]
+
+
 def test_yaml_examples_parse() -> None:
-    for body in blocks("yaml"):
-        parse_song(yaml.safe_load(body))
+    assert yaml_examples()
 
 
 def test_commands_are_project_scripts() -> None:
@@ -375,8 +388,8 @@ def test_song_keys_match_the_code() -> None:
         | song.OPTIONAL_TRACK_KEYS
         | song.NOTE_KEYS
         | song.WINDOW_KEYS
-        | song.CC_KEYS
-        | song.OPTIONAL_CC_KEYS
+        | song.POINT_KEYS
+        | song.OPTIONAL_POINT_KEYS
     )
     names = first_column("Songs")
     assert len(names) == len(set(names))
@@ -386,12 +399,12 @@ def test_song_keys_match_the_code() -> None:
 def with_key(key: str, value: object) -> dict[str, object]:
     """Return a valid one-track song with `key` set to `value` wherever its key sets place it."""
     note: dict[str, object] = {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
-    cc: dict[str, object] = {"beat": 0, "control": 1, "value": 0}
+    point: dict[str, object] = {"at": 0, "value": 0}
     track: dict[str, object] = {
         "name": "lead",
         "sound": "serum",
         "notes": [note],
-        "cc": [cc],
+        "automation": {"cc:1": [point]},
     }
     region: dict[str, object] = {"start": 0, "end": 1, "text": "a"}
     span: dict[str, object] = {"beat": 0, "bar": 4}
@@ -401,15 +414,19 @@ def with_key(key: str, value: object) -> dict[str, object]:
     if key in (song.REGION_KEYS | song.OPTIONAL_REGION_KEYS):
         region[key] = value
         data["regions"] = {"parts": [region]}
-    if key in (song.METER_KEYS | song.OPTIONAL_METER_KEYS) - {"beat"}:
+    if key == "beat":
+        # A span's `beat` is placed on a second span, which the first ends at.
+        span["end"] = value
+        data["meter"] = [span, {"beat": value, "bar": 4}]
+    elif key in song.METER_KEYS | song.OPTIONAL_METER_KEYS:
         span[key] = value
         data["meter"] = [span]
     if key in song.TRACK_KEYS | song.OPTIONAL_TRACK_KEYS:
         track[key] = value
     if key in song.NOTE_KEYS:
         note[key] = value
-    if key in song.CC_KEYS | song.OPTIONAL_CC_KEYS:
-        cc[key] = value
+    if key in song.POINT_KEYS | song.OPTIONAL_POINT_KEYS:
+        point[key] = value
     return data
 
 
@@ -423,7 +440,7 @@ VALID_VALUES: dict[str, object] = {
     "effects": [],
     "notes": VALID_NOTES,
     "gain": -3,
-    "cc": [],
+    "automation": {},
     "pitched": True,
     "markers": {"slam": 4},
     "window": {"start": 0, "end": 8},
@@ -433,7 +450,6 @@ VALID_VALUES: dict[str, object] = {
     "pitch": 64,
     "length": 2,
     "velocity": 90,
-    "control": 7,
     "value": 64,
     "shape": "step",
     "start": 0.5,
@@ -561,7 +577,32 @@ def integer_ranges() -> list[tuple[str, int, int]]:
 
 def test_song_key_table_has_integer_ranges() -> None:
     names = {name for name, _, _ in integer_ranges()}
-    assert names == {"velocity", "gain", "control", "value"}
+    assert names == {"velocity", "gain"}
+
+
+def automation_with(target: str, value: object) -> dict[str, object]:
+    data = with_key("value", 0)
+    (track,) = cast("list[dict[str, object]]", data["tracks"])
+    track["automation"] = {target: [{"at": 0, "value": value}]}
+    return data
+
+
+def test_automation_row_states_the_target_and_value_ranges() -> None:
+    rows = {row[0]: row[1:] for row in table("Songs")}
+    assert (
+        rows["`automation`"][2] == "a target is `cc:<n>`, n from 0 to 119, on an instrument track"
+    )
+    assert rows["`value`"] == ["point", "integer", "0 to 127 for a `cc:<n>` target"]
+    for accepted in ("cc:0", "cc:119"):
+        parse_song(automation_with(accepted, 0))
+    for rejected in ("cc:120", "cc:-1", "cc:01x", "pan"):
+        with pytest.raises(SongError):
+            parse_song(automation_with(rejected, 0))
+    for accepted in (0, 127):
+        parse_song(automation_with("cc:1", accepted))
+    for rejected in (-1, 128, 1.0, True):
+        with pytest.raises(SongError):
+            parse_song(automation_with("cc:1", rejected))
 
 
 def test_pitch_row_is_a_number_and_matches_validation() -> None:
@@ -622,7 +663,8 @@ def test_sound_names_resolve(tmp_path: Path) -> None:
     spans = {
         span for text in texts for span in BACKTICKED.findall(text) if span.startswith(prefixes)
     }
-    songs = python_songs(tmp_path) + [parse_song(yaml.safe_load(b)) for b in blocks("yaml")]
+    first = read_config(SURGE_DIR / "poser.toml").instruments[0].name
+    songs = python_songs(tmp_path) + yaml_examples(first)
     songs.append(cast("SongValue", load_song(SURGE_DIR / "demo.yaml", SONG_FORMATS).source))
     sounds = {track.sound for example in songs for track in example.tracks}
     assert spans

@@ -29,7 +29,7 @@ USE_CASES = (
     "poser.core.interpreting",
 )
 DYNAMIC_IMPORT_LOADERS = {"poser.adapters.loading", "poser.adapters.isolation"}
-ADAPTER_LIBRARIES = ("pedalboard", "mido", "yaml", "matplotlib", "scipy", "pyloudnorm")
+ADAPTER_LIBRARIES = ("pedalboard", "mido", "yaml", "ruamel", "matplotlib", "scipy", "pyloudnorm")
 CLI = POSER / "cli"
 COMPOSE = POSER / "compose.py"
 PLUGIN_LOADERS = {"poser/adapters/pedalboard/worker.py"}
@@ -50,6 +50,7 @@ SCSYNTH = Path(__file__).resolve().parent.parent / "packages" / "poser-scsynth" 
 LIBRARY_HOMES = {
     "pyloudnorm": {"poser/adapters/measuring.py"},
     "scipy": {"poser/adapters/measuring.py"},
+    "ruamel": {"poser/adapters/yaml_roundtrip.py"},
     "matplotlib": {"poser/adapters/spectrogram.py", "poser/adapters/piano_roll.py"},
 }
 

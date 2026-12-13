@@ -31,6 +31,7 @@ from helpers import (
     write_pe,
 )
 from interpreter import start_python
+from lanes import Change
 from test_performance import cc_track, performed
 
 from poser.adapters.filesystem import native
@@ -107,7 +108,7 @@ from poser.core.ports import (
     UnsupportedPlatformError,
 )
 from poser.core.rendering import RENDER_ATTEMPTS
-from poser.core.song import ControlChange, Note
+from poser.core.song import Note
 from poser.core.sounds import SoundRef
 from poser.core.statuses import RenderFailureStatus, SoundFailureStatus
 from poser.core.watching import TimedOut, Watch, Watcher, timed_out_detail
@@ -1526,8 +1527,8 @@ def test_every_message_time_truncates_to_its_sample() -> None:
     # One beat at 120 bpm is 24000 samples, so beat k / 24000 lands on sample k.
     beats = [k / 24000 for k in (27, 49, 54, 61, 98, 12345)]
     notes = tuple(Note(beat, 60, 1e-9, 100) for beat in beats)
-    changes = (ControlChange(beat, 1, i + 1) for i, beat in enumerate(beats))
-    track = cc_track(ControlChange(0, 1, 0), *changes, notes=notes)
+    changes = (Change(beat, 1, i + 1) for i, beat in enumerate(beats))
+    track = cc_track(Change(0, 1, 0), *changes, notes=notes)
 
     messages = performance_messages(performed(track).events, 0)
     samples = {(m.dict()["type"], pedalboard_sample(m.dict()["time"])) for m in messages}

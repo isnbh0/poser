@@ -25,15 +25,17 @@ from fakes import (
 )
 
 from poser.adapters import measuring
-from poser.core.analysis import AnalysisTools, analysis_definition, analyze_song
-from poser.core.cache import mix_key, record_key
+from poser.core.analysis import AnalysisTools, _mix_key_of, analysis_definition, analyze_song
+from poser.core.cache import TrackInput, mix_key, record_key, unit_key
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
-from poser.core.names import Identifier, SongId
+from poser.core.names import Identifier, NodeName, SongId
+from poser.core.performance import perform
 from poser.core.ports import SongStore
 from poser.core.rendering import Rendered, render_song
 from poser.core.report import BANDS, CompleteReport, IncompleteReport
 from poser.core.song import Graph, Note, Song, Track
+from poser.core.timeline import Window
 
 SONG_ID = SongId("songs/demo.yaml")
 BAR = (Note(at=0, pitch=60, length=4, velocity=100),)
@@ -350,3 +352,50 @@ def test_the_record_assembly_takes_its_keys() -> None:
 def test_an_incomplete_report_has_no_mix_key() -> None:
     fields = {field.name for field in dataclasses.fields(IncompleteReport)}
     assert "mix_key" not in fields
+
+
+# The render span: what a window pins.
+
+
+def unit_keys_of(song: Song) -> dict[str, str]:
+    graph = song.graph()
+    return {
+        node.name: unit_key(TrackInput(KEY_A, perform(graph, node)))
+        for node in graph.instrument_nodes
+    }
+
+
+def two_tracks(last: float, window: Window | None, early: Note | None = None) -> Song:
+    a_notes = (Note(at=0, pitch=60, length=1, velocity=100),)
+    b_notes = (Note(at=last, pitch=64, length=1, velocity=100),)
+    return Song(
+        bpm=120,
+        tracks=(
+            Track("a", "fake", (early, *a_notes) if early else a_notes),
+            Track("b", "fake", b_notes),
+        ),
+        window=window,
+    )
+
+
+def test_with_a_window_moving_the_last_note_leaves_the_other_track_cached() -> None:
+    window = Window(0, 20)
+    before, after = unit_keys_of(two_tracks(4, window)), unit_keys_of(two_tracks(8, window))
+    assert before["a"] == after["a"]
+    assert before["b"] != after["b"]
+
+
+def test_without_a_window_moving_the_last_note_changes_the_other_track_key() -> None:
+    before, after = unit_keys_of(two_tracks(4, None)), unit_keys_of(two_tracks(8, None))
+    assert before["a"] != after["a"]
+
+
+def test_moving_the_window_start_keeps_unit_keys_and_changes_the_mix_key() -> None:
+    def song(start: str) -> Song:
+        early = Note(at="-1s", pitch=62, length=1, velocity=100)
+        return two_tracks(4, Window(start, "10s"), early)
+
+    first, second = song("0s"), song("0.5s")
+    assert unit_keys_of(first) == unit_keys_of(second)
+    keys = {NodeName("a"): KEY_A, NodeName("b"): "b" * 64}
+    assert _mix_key_of(first.graph(), keys) != _mix_key_of(second.graph(), keys)

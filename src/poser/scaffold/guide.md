@@ -29,9 +29,12 @@ guide. Mark a track `pitched: false` when its pitches pick drums or other mapped
 notes; its pitches must then be whole, and it is left out of readings but sounds the same.
 The song renders from its render start to the end of its window, which must take at most 3600
 seconds. Without `window`, the window runs from 0 seconds to two seconds after the last note end or
-controller change, and the render starts at the earlier of the window's start and the first event.
-With `preroll`, the render starts that long before the window. A note must start at or after the
-render start and before the window's end. Every delivered file holds the window only.
+automation point. Without `preroll`, the render starts at the earlier of the window's start and the
+earliest event, an automation point included. With `preroll`, the render starts that long before
+the window. A note must start at or after the render start and before the window's end. Every
+delivered file holds the window only. Without `preroll`, moving the earliest event before the
+window moves the render start and changes every track's render inputs, so declare a `preroll` (and
+a `window`) to pin the keys against that edit.
 
 When the script format is enabled, write song scripts that import `poser` directly and run in
 this project's environment; omit any PEP 723 header. Loading a Python song runs its `build()`
@@ -55,20 +58,19 @@ def build() -> Song:
 | `effects` | track, optional | list of recipe names | names from `poser.toml` `[effects]` |
 | `notes` | track | list of notes | |
 | `gain` | track, optional | decibels | -60 to 12 |
-| `cc` | track, optional | list of controller changes, in time order | |
+| `automation` | track, optional | target names to lists of points | a target is `cc:<n>`, n from 0 to 119, on an instrument track |
 | `pitched` | track, optional | true or false | false for drums and other key-mapped sounds |
-| `markers` | song, optional | marker names to beats or durations | names are lowercase letters, digits, `_`, `-`, starting with a letter |
+| `markers` | song, optional | marker names to positions | names are lowercase letters, digits, `_`, `-`, starting with a letter; a value is an absolute position, not another marker |
 | `window` | song, optional | mapping with `start` and `end` | `end` after `start` |
 | `preroll` | song, optional | beats or duration | 0 or more |
-| `at` | note | position | |
-| `beat` | controller change, meter span | number | 0 or later |
+| `at` | note; point | position | |
+| `beat` | meter span | number | 0 or later |
 | `start` | region; window | position | |
 | `pitch` | note | number | 0 to 127 |
 | `length` | note | beats or duration | above 0 |
 | `velocity` | note | integer | 1 to 127 |
-| `control` | controller change | integer | 0 to 119 |
-| `value` | controller change | integer | 0 to 127 |
-| `shape` | controller change, optional | `step` or `linear` | |
+| `value` | point | integer | 0 to 127 for a `cc:<n>` target |
+| `shape` | point, optional | `step` or `linear` | |
 | `regions` | song, optional | layer names to lists of regions | lowercase letters, digits, `_`, `-`, starting with a letter or digit |
 | `end` | region; window; meter span, optional | position; number for a meter span | after `start` or `beat` |
 | `text` | region | text | one line, no leading or trailing spaces |
@@ -76,9 +78,33 @@ def build() -> Song:
 | `meter` | song, optional | list of meter spans | in order without overlap |
 | `bar` | meter span | beats | at least 1 |
 
-A `step` holds until that controller's next change; `linear` ramps to it and needs a later one.
+Each `automation` lane lists points with strictly increasing `at`. A `step` point holds its value
+until the lane's next point; a `linear` point ramps to the next point and needs one. A lane holds
+its first value from the render start. In Python, write
+`automation={"cc:74": [Point(0, 20, "linear"), Point(8, 100)]}`.
 
-Regions are the author's labels over spans of beats, in layers named for what they describe, such as
+A marker, a `window`, a `preroll`, and an automation lane in YAML:
+
+```yaml
+bpm: 120
+markers: {drop: 16}
+window: {start: "drop - 4", end: "drop + 16"}
+preroll: 250ms
+tracks:
+  - name: lead
+    sound: "{first_instrument}"
+    notes:
+      - {at: drop, pitch: 60, length: 1, velocity: 100}
+    automation:
+      "cc:74":
+        - {at: "drop - 2", value: 20, shape: linear}
+        - {at: "drop + 4", value: 100}
+```
+
+In a position with an offset, `+` or `-` has a space on each side (`"slam - 69ms"`). A position may
+be negative, such as `-1` or `"-170ms"`, and a marker's value cannot refer to another marker.
+
+Regions are the author's labels over spans of the timeline, in layers named for what they describe, such as
 `chords`, `key`, or `parts`. Regions in a layer are in order and do not overlap, and a gap means
 nothing was said there. Regions may extend past the last note; anything reading them stops at the
 song's end. Regions never change audio or readings. In Python, write
@@ -123,12 +149,15 @@ listings. Repeat `--instrument <name>` for exact configured instrument names; `-
 
 ## Rendering
 
-Core audio is stereo (2 channels) at 48000 Hz. Rendering adds a fixed 2 seconds after the last
-note end or controller change, so longer releases may be cut off.
+Core audio is stereo (2 channels) at 48000 Hz. Without a `window`, rendering adds a fixed 2
+seconds after the last note end or automation point, so longer releases may be cut off; a
+declared `window` ends exactly where it says.
 
 `uv run render-song <song>` writes and prints a stem path per node, caching by inputs, so only
-changed nodes render. Inputs include tempo and total length, so lengthening the song re-renders
-every node; changing a track re-renders its chain; gain-only edits render nothing. A run that
+changed nodes render. Inputs include tempo and the render span, so with no `window` lengthening
+the song re-renders every node, while a declared `window` (with a `preroll`) keeps unchanged
+tracks cached when another track's last note moves; changing a track re-renders its chain;
+gain-only edits render nothing. A run that
 renders nothing also cleans nothing: it leaves the store as it finds it, so `latest` keeps
 naming the newest record. `--force` re-renders all nodes, and `--json` prints a
 machine-readable report.
@@ -226,10 +255,11 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | Field | Meaning |
 |---|---|
 | `record_key` | Digest addressing the record: the record schema version, the analysis definition, the mix key, and the song snapshot the record holds — its text digest and the song file's name — so a comment-only edit or a rename is a new record, and unchanged inputs reuse it |
-| `mix_key` | Digest of the mix's bytes: the leaf stems' unit keys in mix order and each leaf's `gain`; a complete report's only, since an incomplete analysis keeps no mix |
+| `mix_key` | Digest of the mix's bytes: the leaf stems' unit keys in mix order, each leaf's `gain`, and the window's offset and length; a complete report's only, since an incomplete analysis keeps no mix |
 | `song_sha256` | Digest of the loaded song as the record writer serializes it; it differs from a hash of the source file |
 | `node_key` | Digest of the node's render input: for a track, its sound and the samples and events it plays; for an effect or delay, its recipe or delay and the stems and gains fed into it; for a cycle group member, the whole group, including its members' names. Renaming a node outside a cycle group or changing its `gain` leaves it unchanged, nodes in one cycle group share it, and nodes with identical render inputs share it and render once |
 | `sound_key` | Digest of the sound or recipe itself; it changes when a preset, saved sound file, or effect parameters change. Null for a delay or a sound that does not resolve |
+| `kind` | `instrument_track`, `effect`, or `delay` |
 | `gain` | The node's terminal mix fader, in decibels |
 | `peak_dbfs` | Highest sample level, in dB relative to full scale |
 | `integrated_lufs` | Loudness over the whole song; null when the audio is too short to measure |
@@ -424,6 +454,10 @@ pins them.
   clipping results are informational.
 - `uv run update-guide`: rewrite `POSER.md` after `poser.toml` changes; `--check` compares it.
   To upgrade poser, follow https://github.com/isnbh0/poser/blob/main/docs/upgrading.md.
+- `uv run upgrade-song <file> [<file> ...]`: rewrite a YAML song in the current format, keeping its
+  comments; `--check` writes nothing and exits 1 when a file needs upgrading. A song that fails
+  to load with the upgrade message follows "Song format: positions, markers, regions, automation"
+  in that same upgrading guide, which also covers Python songs.
 - `uv run save-sound`: do not run it. It opens an instrument's window and waits for a person to
   close it, so it is for owners only, and only on instruments that support capture.
 

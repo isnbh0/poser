@@ -431,8 +431,16 @@ def test_humanize_shifts_in_the_unit_of_its_timing() -> None:
     (moved,) = humanize(placed, 3, timing="50ms")
     assert isinstance(moved.at, Seconds)
     assert abs(moved.at.value - 1.0) <= 0.05
-    with pytest.raises(ValueError, match=r"beats.*seconds|seconds.*beats"):
+    with pytest.raises(ValueError, match=r"(beats.*seconds|seconds.*beats).*note at '1\.0s'"):
         humanize(placed, 3, timing=0.05)
+
+
+def test_humanize_can_move_a_note_before_beat_0() -> None:
+    early = tuple(Note(at=0, pitch=60, length=1, velocity=64) for _ in range(20))
+
+    moved = humanize(early, 5, timing=0.5)
+
+    assert any(beat(note) < 0 for note in moved)
 
 
 def test_swing_refuses_notes_placed_in_seconds() -> None:

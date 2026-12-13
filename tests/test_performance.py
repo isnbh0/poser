@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable
 
 import pytest
+from lanes import Change, lanes
 
 from poser.core.audio import SAMPLE_RATE
 from poser.core.performance import (
@@ -19,7 +20,7 @@ from poser.core.performance import (
     performance_from_data,
     performance_to_data,
 )
-from poser.core.song import ControlChange, Note, Song, Track
+from poser.core.song import Note, Song, Track
 from poser.core.timeline import TAIL_S, Beats, Markers, Window
 
 
@@ -31,8 +32,8 @@ def make_track(name: str = "lead", *notes: Note) -> Track:
     return Track(name, "Serum", notes or (Note(0, 60, 1, 100),))
 
 
-def cc_track(*changes: ControlChange, notes: tuple[Note, ...] = (Note(0, 60, 1, 100),)) -> Track:
-    return Track("lead", "Serum", notes, cc=changes)
+def cc_track(*changes: Change, notes: tuple[Note, ...] = (Note(0, 60, 1, 100),)) -> Track:
+    return Track("lead", "Serum", notes, automation=lanes(*changes))
 
 
 def performed(track: Track, song: Song | None = None) -> Performance:
@@ -62,7 +63,7 @@ def event_fields(track: Track) -> list[tuple[str, float, int]]:
     return fields
 
 
-def events_for(*changes: ControlChange) -> list[tuple[int, int, int]]:
+def events_for(*changes: Change) -> list[tuple[int, int, int]]:
     """Return a track's controller events as (sample, control, value)."""
     return [
         (event.sample, event.control, event.value)
@@ -86,13 +87,13 @@ def test_scaled_beats_and_tempo_preserve_sample_timed_performance() -> None:
         "lead",
         "Serum",
         (Note(1, 60, 2, 100),),
-        cc=(ControlChange(0, 1, 0), ControlChange(2, 1, 64)),
+        automation=lanes(Change(0, 1, 0), Change(2, 1, 64)),
     )
     fast = Track(
         "lead",
         "Serum",
         (Note(2, 60, 4, 100),),
-        cc=(ControlChange(0, 1, 0), ControlChange(4, 1, 64)),
+        automation=lanes(Change(0, 1, 0), Change(4, 1, 64)),
     )
 
     performance = perform(make_song(slow, bpm=60).graph(), slow)
@@ -154,7 +155,7 @@ def test_note_shorter_than_a_sample_still_ends_after_it_starts() -> None:
 
 
 def test_perform_ends_a_song_whose_last_event_lands_on_its_last_beat() -> None:
-    track = cc_track(ControlChange(0, 1, 0), ControlChange(4, 1, 9))  # The note ends at beat 1.
+    track = cc_track(Change(0, 1, 0), Change(4, 1, 9))  # The note ends at beat 1.
     song = make_song(track)
 
     performance = perform(song.graph(), track)
@@ -167,68 +168,64 @@ def test_perform_ends_a_song_whose_last_event_lands_on_its_last_beat() -> None:
 
 
 def test_linear_change_sends_one_event_per_value_where_the_line_rounds_to_it() -> None:
-    rising = events_for(ControlChange(0, 1, 0, "linear"), ControlChange(1, 1, 4))
-    falling = events_for(ControlChange(0, 1, 4, "linear"), ControlChange(1, 1, 0))
+    rising = events_for(Change(0, 1, 0, "linear"), Change(1, 1, 4))
+    falling = events_for(Change(0, 1, 4, "linear"), Change(1, 1, 0))
 
     assert rising == [(0, 1, 0), (3000, 1, 1), (9000, 1, 2), (15000, 1, 3), (21000, 1, 4)]
     assert falling == [(0, 1, 4), (3000, 1, 3), (9000, 1, 2), (15000, 1, 1), (21000, 1, 0)]
 
 
 def test_full_ramp_sends_128_events_however_long_it_is() -> None:
-    short = events_for(ControlChange(0, 1, 0, "linear"), ControlChange(1, 1, 127))
-    long = events_for(ControlChange(0, 1, 0, "linear"), ControlChange(32, 1, 127))
+    short = events_for(Change(0, 1, 0, "linear"), Change(1, 1, 127))
+    long = events_for(Change(0, 1, 0, "linear"), Change(32, 1, 127))
 
     assert [value for _, _, value in short] == list(range(128))
     assert [value for _, _, value in long] == list(range(128))
 
 
 def test_linear_change_ramps_to_the_next_change_of_its_own_controller() -> None:
-    events = events_for(
-        ControlChange(0, 1, 0, "linear"), ControlChange(0.5, 74, 9), ControlChange(1, 1, 2)
-    )
+    events = events_for(Change(0, 1, 0, "linear"), Change(0.5, 74, 9), Change(1, 1, 2))
 
     assert events == [(0, 1, 0), (0, 74, 9), (6000, 1, 1), (18000, 1, 2)]
 
 
 def test_linear_change_can_ramp_into_another_linear_change() -> None:
-    events = events_for(
-        ControlChange(0, 1, 0, "linear"), ControlChange(1, 1, 2, "linear"), ControlChange(2, 1, 0)
-    )
+    events = events_for(Change(0, 1, 0, "linear"), Change(1, 1, 2, "linear"), Change(2, 1, 0))
 
     assert events == [(0, 1, 0), (6000, 1, 1), (18000, 1, 2), (30000, 1, 1), (42000, 1, 0)]
 
 
 def test_linear_first_change_holds_its_start_value_until_its_beat() -> None:
-    events = events_for(ControlChange(2, 1, 0, "linear"), ControlChange(3, 1, 2))
+    events = events_for(Change(2, 1, 0, "linear"), Change(3, 1, 2))
 
     assert events == [(0, 1, 0), (54000, 1, 1), (66000, 1, 2)]
 
 
 def test_first_change_holds_from_the_start_of_the_song() -> None:
-    assert events_for(ControlChange(2, 1, 64)) == [(0, 1, 64)]
-    assert events_for(ControlChange(2, 1, 64), ControlChange(3, 1, 0)) == [
+    assert events_for(Change(2, 1, 64)) == [(0, 1, 64)]
+    assert events_for(Change(2, 1, 64), Change(3, 1, 0)) == [
         (0, 1, 64),
         (72000, 1, 0),
     ]
 
 
-def test_last_change_at_a_sample_wins_and_other_controllers_keep_listed_order() -> None:
-    assert events_for(ControlChange(0, 1, 10), ControlChange(0, 1, 20)) == [(0, 1, 20)]
-    assert events_for(ControlChange(1, 74, 5), ControlChange(1, 1, 6)) == [
-        (0, 74, 5),
+def test_last_change_at_a_sample_wins_and_other_controllers_run_in_control_order() -> None:
+    assert events_for(Change(0, 1, 10), Change(1e-9, 1, 20)) == [(0, 1, 20)]
+    assert events_for(Change(1, 74, 5), Change(1, 1, 6)) == [
         (0, 1, 6),
+        (0, 74, 5),
     ]
 
 
 def test_a_ramp_shorter_than_a_sample_sends_one_event() -> None:
-    events = events_for(ControlChange(0, 1, 0, "linear"), ControlChange(1e-9, 1, 127))
+    events = events_for(Change(0, 1, 0, "linear"), Change(1e-9, 1, 127))
 
     assert events == [(0, 1, 127)]
 
 
 def test_controller_change_sorts_between_note_off_and_note_on_at_one_sample() -> None:
     notes = (Note(0, 60, 1, 100), Note(1, 62, 1, 100))
-    track = cc_track(ControlChange(0, 1, 0), ControlChange(1, 1, 90), notes=notes)
+    track = cc_track(Change(0, 1, 0), Change(1, 1, 90), notes=notes)
 
     assert event_fields(track) == [
         ("control_change", 1, 0),
@@ -241,13 +238,13 @@ def test_controller_change_sorts_between_note_off_and_note_on_at_one_sample() ->
 
 
 def test_controller_value_reaches_the_event() -> None:
-    (change, *_) = performed(cc_track(ControlChange(0, 74, 33))).events
+    (change, *_) = performed(cc_track(Change(0, 74, 33))).events
     assert change == Control(0, 74, 33)
 
 
 def test_performance_uses_a_controller_change_after_the_last_note() -> None:
-    late = cc_track(ControlChange(6, 1, 0))
-    early = cc_track(ControlChange(0.5, 1, 0))
+    late = cc_track(Change(6, 1, 0))
+    early = cc_track(Change(0.5, 1, 0))
     assert performed(late).samples == int((3.0 + TAIL_S) * SAMPLE_RATE)
     assert performed(early).samples == int((0.5 + TAIL_S) * SAMPLE_RATE)
 
@@ -349,8 +346,8 @@ def test_performance_round_trips_through_data_and_json() -> None:
 
 def test_performed_song_round_trips_through_data() -> None:
     track = cc_track(
-        ControlChange(0, 1, 0, "linear"),
-        ControlChange(2, 1, 127),
+        Change(0, 1, 0, "linear"),
+        Change(2, 1, 127),
         notes=(Note(0, 60, 1, 100), Note(1.5, 62, 0.5, 90)),
     )
     performance = performed(track)
@@ -435,7 +432,7 @@ def test_an_integer_performance_serializes_to_the_pinned_literal() -> None:
         "lead",
         "Serum",
         (Note(0, 60, 0.5, 100), Note(0.5, 62, 0.25, 90)),
-        cc=(ControlChange(0.25, 1, 10),),
+        automation=lanes(Change(0.25, 1, 10)),
     )
 
     data = performance_to_data(performed(track))
@@ -530,9 +527,9 @@ def test_a_note_ending_exactly_at_the_render_end_gets_no_note_off() -> None:
 
 def test_controller_events_outside_the_render_are_dropped() -> None:
     track = cc_track(
-        ControlChange(beat=0, control=1, value=1),
-        ControlChange(beat=1, control=1, value=2),
-        ControlChange(beat=5, control=1, value=3),
+        Change(beat=0, control=1, value=1),
+        Change(beat=1, control=1, value=2),
+        Change(beat=5, control=1, value=3),
     )
     song = Song(120, (track,), window=Window(0, 2))
     controls = [

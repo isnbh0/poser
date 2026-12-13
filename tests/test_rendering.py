@@ -23,6 +23,7 @@ from fakes import (
     NpyAudioFiles,
     TempScratch,
 )
+from lanes import Change, lanes
 
 from poser.core import cache, planning, rendering
 from poser.core.analysis import AnalysisTools, _analyze, analyze_song
@@ -84,7 +85,7 @@ from poser.core.rendering import (
 )
 from poser.core.report import CompleteReport, NodeRecord, Report
 from poser.core.session import song_session
-from poser.core.song import ControlChange, Note, Song, Track
+from poser.core.song import Note, Song, Track
 from poser.core.statuses import (
     CORE_RENDER_FAILURES,
     RenderFailureStatus,
@@ -1733,7 +1734,7 @@ def pinned_song() -> Song:
     return Song(
         bpm=100,
         tracks=(
-            Track("chord", "fake", chord, cc=(ControlChange(beat=1, control=74, value=64),)),
+            Track("chord", "fake", chord, automation=lanes(Change(beat=1, control=74, value=64))),
             Track("line", "fake", line),
         ),
     )

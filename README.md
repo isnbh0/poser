@@ -22,7 +22,9 @@ CI runs poser's tests on macOS and Windows x64, and its real-plugin and real-Sup
 Windows x64; on macOS those run locally. Windows on Arm is not supported, and poser refuses to run
 there even with x64 Python under emulation. Linux has the file-system support poser needs but is
 untested (see [Prerequisites](docs/setup.md#prerequisites)).
-To move an existing studio to a newer poser, follow [upgrading](docs/upgrading.md).
+To move an existing studio to a newer poser, follow [upgrading](docs/upgrading.md). It covers
+`upgrade-song`, which converts YAML songs to the current song format, and the steps for Python
+songs.
 
 Hear an example and get its source in the [showcase](docs/showcase.md).
 
@@ -47,6 +49,7 @@ to its record:
   "nodes": [
     {
       "name": "lead",
+      "kind": "instrument_track",
       "gain": -3.0,
       "status": "analyzed",
       "measurements": {

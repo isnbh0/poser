@@ -1,5 +1,6 @@
 """poser's composer API: what song scripts import to build a Song or a wired Graph."""
 
+from poser.core.automation import Lane, Point
 from poser.core.graph import DelayNode, EffectNode, Graph, GraphNode, InstrumentNode, Wire
 from poser.core.meter import Meter, MeterSpan
 from poser.core.music import (
@@ -14,23 +15,30 @@ from poser.core.music import (
     transpose_degrees,
 )
 from poser.core.regions import Region, Regions
-from poser.core.song import ControlChange, Note, Song, SongError, Track
+from poser.core.song import Note, Song, SongError, Track
+from poser.core.timeline import Beats, FromMarker, Markers, Seconds, Window
 
 __all__ = [
-    "ControlChange",
+    "Beats",
     "DelayNode",
     "EffectNode",
+    "FromMarker",
     "Graph",
     "GraphNode",
     "InstrumentNode",
+    "Lane",
+    "Markers",
     "Meter",
     "MeterSpan",
     "Note",
+    "Point",
     "Region",
     "Regions",
+    "Seconds",
     "Song",
     "SongError",
     "Track",
+    "Window",
     "Wire",
     "chord",
     "degree",
