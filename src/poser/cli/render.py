@@ -22,34 +22,41 @@ from poser.cli.workspace import WorkspaceError, fill_path_options, song_id
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import load_song
 from poser.core.ports import ConfigError, SongBusyError
-from poser.core.rendering import NodeResult, NotRendered, Rendered, render_song
+from poser.core.rendering import NotRendered, Removed, Rendered, SongResult, render_song
 from poser.core.report import (
     TruncationFinding,
     truncation_finding,
     truncation_text,
     truncation_to_data,
 )
+from poser.core.revisions import changes_text, changes_to_data
 from poser.core.song import SongError
 from poser.core.statuses import StemStatus
 
 PROG = "render-song"
 
 
-def result_to_data(result: NodeResult) -> dict[str, JsonValue]:
+def result_to_data(result: SongResult) -> dict[str, JsonValue]:
     findings: list[JsonValue] = []
+    changes: JsonValue = "removed"
     match result:
         case Rendered():
             peak, stem, detail, cached = result.peak_dbfs, str(result.stem), None, result.cached
             findings = [truncation_to_data(finding) for finding in _findings(result)]
+            changes = changes_to_data(result.changes)
         case NotRendered():
             peak, stem, detail, cached = None, None, result.detail, False
+            changes = changes_to_data(result.changes)
+        case Removed():
+            peak, stem, detail, cached = None, None, None, False
     return {
         "node": str(result.node),
-        "status": str(result.status),
+        "status": None if result.status is None else str(result.status),
         "peak_dbfs": peak,
         "stem": stem,
         "detail": detail,
         "cached": cached,
+        "changes": changes,
         "truncations": findings,
     }
 
@@ -58,33 +65,39 @@ def _findings(result: Rendered) -> list[TruncationFinding]:
     return [truncation_finding(str(result.node), cut) for cut in result.truncations]
 
 
-def exit_code(results: list[NodeResult]) -> int:
+def exit_code(results: list[SongResult]) -> int:
+    """A removed node is a record's, not the graph's, so it never fails a run."""
     all_rendered = all(
-        isinstance(result, Rendered) and result.status is StemStatus.RENDERED for result in results
+        isinstance(result, Rendered) and result.status is StemStatus.RENDERED
+        for result in results
+        if not isinstance(result, Removed)
     )
     return EXIT_ALL_PASS if all_rendered else EXIT_SOME_FAILED
 
 
-def format_table(results: list[NodeResult]) -> str:
-    rows = [("NODE", "STATUS", "CACHED", "PEAK DBFS", "STEM")]
+def format_table(results: list[SongResult]) -> str:
+    rows = [("NODE", "STATUS", "CHANGES", "PEAK DBFS", "STEM")]
     details = []
     for result in results:
         match result:
             case Rendered():
-                cached = "yes" if result.cached else "-"
                 rows.append(
                     (
                         result.node,
                         str(result.status),
-                        cached,
+                        changes_text(result.changes),
                         f"{result.peak_dbfs:.1f}",
                         str(result.stem),
                     )
                 )
                 details.extend(truncation_text(finding) for finding in _findings(result))
             case NotRendered():
-                rows.append((result.node, str(result.status), "-", "-", "-"))
+                rows.append(
+                    (result.node, str(result.status), changes_text(result.changes), "-", "-")
+                )
                 details.append(f"{result.node}: {result.detail}")
+            case Removed():
+                rows.append((result.node, "-", "removed", "-", "-"))
     return "\n".join([*align_rows(rows), *details])
 
 

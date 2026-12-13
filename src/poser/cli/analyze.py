@@ -22,7 +22,7 @@ from poser.cli.common import (
     progress,
 )
 from poser.cli.workspace import WorkspaceError, fill_path_options, song_id
-from poser.core.analysis import analyze_song, report_json
+from poser.core.analysis import Analysis, analysis_json, analyze_song
 from poser.core.automation import OFF
 from poser.core.loading import load_song
 from poser.core.ports import ConfigError, SongBusyError
@@ -40,6 +40,7 @@ from poser.core.report import (
     report_failed,
     truncation_text,
 )
+from poser.core.revisions import changes_text
 from poser.core.song import SongError
 
 PROG = "analyze-song"
@@ -49,7 +50,9 @@ def exit_code(report: Report) -> int:
     return EXIT_SOME_FAILED if report_failed(report) else EXIT_ALL_PASS
 
 
-def format_table(report: Report, record: str) -> str:
+def format_table(analysis: Analysis, record: str) -> str:
+    report = analysis.report
+
     def number(value: float | None) -> str:
         return "-" if value is None else f"{value:.1f}"
 
@@ -83,12 +86,14 @@ def format_table(report: Report, record: str) -> str:
                 details.append(f"{node.name}: {node.detail}")
     details.extend(truncation_text(finding) for finding in report.truncations)
     # Brackets cannot appear in a node name, so this row cannot be mistaken for a node.
+    summary: list[str] = []
     match report:
         case CompleteReport(mix=mix):
             rows.append(measured("[mix]", "written", "-", mix.measurements, mix.defects))
+            summary.append(f"mix changes: {changes_text(analysis.mix_changes)}")
         case IncompleteReport():
             rows.append(("[mix]", "not_written", "-", "-", "-", "-", "-"))
-    return "\n".join([*align_rows(rows), *details, f"record: {record}"])
+    return "\n".join([*align_rows(rows), *details, *summary, f"record: {record}"])
 
 
 @command
@@ -125,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         loaded = load_song(args.song, formats)
-        report = analyze_song(
+        analysis = analyze_song(
             loaded,
             Path(args.song).stem,
             renders,
@@ -145,15 +150,16 @@ def main(argv: list[str] | None = None) -> int:
     except SongBusyError as error:
         fail(PROG, error)
         return EXIT_SONG_BUSY
+    report = analysis.report
     if args.json:
-        print(report_json(report), end="")
+        print(analysis_json(analysis), end="")
     else:
         match report:
             case CompleteReport():
                 record = str(store.record_path(report.record_key))
             case IncompleteReport():
                 record = f"draft {report.record_key[:8]} (swept by the next analysis)"
-        print(format_table(report, record))
+        print(format_table(analysis, record))
         if isinstance(report, CompleteReport) and report.reused:
             print(f"analysis unchanged (record {report.record_key[:8]})")
     return exit_code(report)

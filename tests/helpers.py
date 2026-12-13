@@ -6,6 +6,7 @@ import stat
 import struct
 import sys
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -20,15 +21,16 @@ from poser.adapters.pedalboard.formats import PRESET_FORMATS
 from poser.adapters.pedalboard.instrument import PedalboardInstrument
 from poser.adapters.pedalboard.state import decode_state
 from poser.compose import Composition, InstrumentSpec, load
-from poser.core.analysis import analyze_song
+from poser.core.analysis import _mix_plan, analyze_song
 from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS, measure_peak_dbfs
 from poser.core.graph import Graph
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
-from poser.core.names import SongId
+from poser.core.names import NodeName, SongId
 from poser.core.ports import WorkerReport
-from poser.core.rendering import NodeResult, render_song
+from poser.core.rendering import SongResult, render_song
 from poser.core.report import Report
+from poser.core.revisions import Baseline
 from poser.core.song import Song, Track
 
 if TYPE_CHECKING:
@@ -109,7 +111,7 @@ def loaded_song(song: LoadedSong | Song | Graph) -> LoadedSong:
     return song if isinstance(song, LoadedSong) else LoadedSong(song)
 
 
-def real_render(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) -> list[NodeResult]:
+def real_render(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) -> list[SongResult]:
     """Render a song through the real composition, as `render-song` does."""
     composition = real_composition(tmp_path)
     return render_song(
@@ -141,7 +143,14 @@ def real_analyze(tmp_path: Path, song: LoadedSong | Song | Graph, song_id: str) 
         effects=composition.effects(),
         decoders=(),
         song_dir=Path(),
-    )
+    ).report
+
+
+def mix_key_of(graph: Graph, keys: Mapping[NodeName, str]) -> str:
+    """The mix key a graph makes from its leaves' stem keys."""
+    plan = _mix_plan(graph, keys, Baseline())
+    assert plan is not None
+    return plan.key
 
 
 REAL_FORMATS = {fmt.suffix: fmt for fmt in PRESET_FORMATS.values()}

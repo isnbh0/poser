@@ -48,6 +48,7 @@ from poser.core.report import (
     span_dbfs,
     truncation_text,
 )
+from poser.core.revisions import Cause
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
 from poser.core.timeline import Window
@@ -83,16 +84,40 @@ MEASUREMENTS_DATA = {
 }
 
 
+INPUTS = {Cause.SOUND: KEY, Cause.PERFORMANCE: SOUND}
+MIX_INPUTS = {Cause.FADER: KEY}
+INPUTS_DATA = {"sound": KEY, "performance": SOUND}
+
+
 def analyzed(**changes: object) -> AnalyzedNode:
     clean = AnalyzedNode(
-        "lead", "instrument_track", (), -3.0, KEY, SOUND, measurements(), (), "images/node-0.png"
+        "lead",
+        "instrument_track",
+        (),
+        -3.0,
+        KEY,
+        SOUND,
+        measurements(),
+        (),
+        "images/node-0.png",
+        inputs=INPUTS,
     )
     return replace(clean, **changes)
 
 
 def measured(**changes: object) -> MeasuredNode:
     return replace(
-        MeasuredNode("lead", "instrument_track", (), -3.0, KEY, SOUND, measurements(), ()),
+        MeasuredNode(
+            "lead",
+            "instrument_track",
+            (),
+            -3.0,
+            KEY,
+            SOUND,
+            measurements(),
+            (),
+            inputs=INPUTS,
+        ),
         **changes,
     )
 
@@ -107,6 +132,7 @@ def unrendered(**changes: object) -> UnrenderedNode:
         SOUND,
         UnrenderedStatus.NOT_RENDERED,
         "not rendered",
+        inputs=INPUTS,
     )
     return replace(clean, **changes)
 
@@ -119,7 +145,16 @@ def unplanned(**changes: object) -> UnplannedNode:
 
 
 def mix(**changes: object) -> MixReport:
-    clean = MixReport("audio/mix.wav", measurements(), "images/mix.png", (), (), (), ())
+    clean = MixReport(
+        "audio/mix.wav",
+        measurements(),
+        "images/mix.png",
+        (),
+        (),
+        (),
+        (),
+        inputs=MIX_INPUTS,
+    )
     return replace(clean, **changes)
 
 
@@ -184,6 +219,7 @@ def test_a_complete_report_is_json_in_the_documented_shape() -> None:
                 "measurements": MEASUREMENTS_DATA,
                 "defects": ["silent"],
                 "spectrogram": "images/node-0.png",
+                "inputs": INPUTS_DATA,
             }
         ],
         "mix": {
@@ -191,6 +227,7 @@ def test_a_complete_report_is_json_in_the_documented_shape() -> None:
             "measurements": MEASUREMENTS_DATA,
             "spectrogram": "images/mix.png",
             "defects": ["clipping"],
+            "inputs": {"fader": KEY},
             "region_levels": [
                 {
                     "layer": "parts",
@@ -254,6 +291,7 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
                 "sound_key": SOUND,
                 "measurements": MEASUREMENTS_DATA,
                 "defects": [],
+                "inputs": INPUTS_DATA,
             },
             {
                 "name": "pad",
@@ -264,6 +302,7 @@ def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
                 "node_key": KEY,
                 "sound_key": SOUND,
                 "detail": "cannot read",
+                "inputs": INPUTS_DATA,
             },
             {
                 "name": "echo",

@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
 
-from poser.core.analysis import REPORT_NAME, AnalysisTools, _analyze
+from poser.core.analysis import AnalysisTools, _analyze
 from poser.core.graph import AudioNode, Graph
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import load_song
@@ -37,7 +37,7 @@ from poser.core.rendering import (
     render_in_session,
     require_stem_format,
 )
-from poser.core.report import CompleteReport, report_failed, report_to_data
+from poser.core.report import REPORT_NAME, CompleteReport, report_failed, report_to_data
 from poser.core.session import song_session
 from poser.core.song import SongError
 from poser.core.statuses import StemStatus
@@ -477,7 +477,7 @@ def export_song(
                         for result in failed
                     )
                 )
-            report = _analyze(
+            analysis = _analyze(
                 loaded,
                 inputs.song.path.stem,
                 store,
@@ -491,6 +491,7 @@ def export_song(
                 workers_factory=workers_factory,
                 notify=notify,
             )
+            report = analysis.report
             if not isinstance(report, CompleteReport) or report_failed(report):
                 return AnalysisFailed(f"analysis record {report.record_key[:8]} failed")
             record = store.record_path(report.record_key)

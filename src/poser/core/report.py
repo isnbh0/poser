@@ -4,9 +4,10 @@ import json
 import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import accumulate, islice
+from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Literal, cast
 
@@ -19,6 +20,11 @@ from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.meter import Stretch
 from poser.core.performance import Truncation
 from poser.core.regions import Region, Regions
+from poser.core.revisions import (
+    Cause,
+    facets_from_data,
+    facets_to_data,
+)
 from poser.core.rules import plain_number, span_problems
 from poser.core.song import is_int, is_number
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
@@ -33,6 +39,8 @@ from poser.core.timeline import (
 )
 
 MIX_NAME = "mix"
+# The report's name in a record.
+REPORT_NAME = "report.json"
 
 # Mixing's usual frequency bands, in Hz, for comparing a track's balance between versions.
 BANDS: Mapping[str, tuple[float, float]] = MappingProxyType(
@@ -418,13 +426,14 @@ class _Measured(_Node):
     The keys are the ones a fresh stem of the node would carry, so two reports show which nodes
     changed between song versions. `node_key` is the key of the node's render unit, shared by a
     cycle group's members. `sound_key` digests its sound or recipe, and is None for a delay, which
-    has neither.
+    has neither. `inputs` holds the digest of each cause's part of the unit's render input.
     """
 
     node_key: str
     sound_key: str | None
     measurements: Measurements
     defects: tuple[Defect, ...]
+    inputs: Mapping[Cause, str] = field(default_factory=dict[Cause, str], kw_only=True)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -463,6 +472,7 @@ class UnrenderedNode(_Node):
     sound_key: str | None
     status: UnrenderedStatus
     detail: str
+    inputs: Mapping[Cause, str] = field(default_factory=dict[Cause, str], kw_only=True)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -508,6 +518,8 @@ ANALYSIS_STATUSES: tuple[str, ...] = tuple(
 
 @dataclass(frozen=True)
 class MixReport:
+    """The mix, with `inputs`, the digest of each cause's part of its key's payload."""
+
     path: str
     measurements: Measurements
     spectrogram: str
@@ -515,6 +527,7 @@ class MixReport:
     region_levels: tuple[RegionLevel, ...]
     marker_levels: tuple[MarkerLevel, ...]
     dropout_candidates: tuple[Dropout, ...]
+    inputs: Mapping[Cause, str] = field(default_factory=dict[Cause, str], kw_only=True)
 
     def __post_init__(self) -> None:
         _key("MixReport", "path", self.path)
@@ -763,13 +776,19 @@ def _node_to_data(node: NodeRecord) -> JsonValue:
             data.update(
                 node_key=node.node_key,
                 sound_key=node.sound_key,
+                inputs=facets_to_data(node.inputs),
                 measurements=measurements_to_data(node.measurements),
                 defects=[str(defect) for defect in node.defects],
             )
             if isinstance(node, AnalyzedNode):
                 data["spectrogram"] = node.spectrogram
         case UnrenderedNode():
-            data.update(node_key=node.node_key, sound_key=node.sound_key, detail=node.detail)
+            data.update(
+                node_key=node.node_key,
+                sound_key=node.sound_key,
+                inputs=facets_to_data(node.inputs),
+                detail=node.detail,
+            )
         case UnplannedNode():
             data.update(sound_key=node.sound_key, detail=node.detail)
     return data
@@ -824,6 +843,7 @@ def _mix_to_data(mix: MixReport) -> JsonValue:
         "region_levels": [region_level_to_data(level) for level in mix.region_levels],
         "marker_levels": [marker_level_to_data(level) for level in mix.marker_levels],
         "dropout_candidates": [dropout_to_data(dropout) for dropout in mix.dropout_candidates],
+        "inputs": facets_to_data(mix.inputs),
     }
 
 
@@ -896,6 +916,7 @@ MIX_KEYS = {
     "region_levels",
     "marker_levels",
     "dropout_candidates",
+    "inputs",
 }
 REGION_LEVEL_KEYS = {
     "layer",
@@ -913,12 +934,13 @@ _NODE_BASE_KEYS = {"name", "kind", "upstream", "gain", "status"}
 _ANALYZED_KEYS = _NODE_BASE_KEYS | {
     "node_key",
     "sound_key",
+    "inputs",
     "measurements",
     "defects",
     "spectrogram",
 }
-_MEASURED_KEYS = _NODE_BASE_KEYS | {"node_key", "sound_key", "measurements", "defects"}
-_UNRENDERED_KEYS = _NODE_BASE_KEYS | {"node_key", "sound_key", "detail"}
+_MEASURED_KEYS = _NODE_BASE_KEYS | {"node_key", "sound_key", "inputs", "measurements", "defects"}
+_UNRENDERED_KEYS = _NODE_BASE_KEYS | {"node_key", "sound_key", "inputs", "detail"}
 _UNPLANNED_KEYS = _NODE_BASE_KEYS | {"sound_key", "detail"}
 
 
@@ -971,6 +993,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
             _measurements_from_data(fields["measurements"]),
             tuple(Defect(defect) for defect in cast("list[str]", fields["defects"])),
             cast("str", fields["spectrogram"]),
+            inputs=facets_from_data(fields["inputs"]),
         )
     if status == "measured":
         fields = _exact_fields("node", data, _MEASURED_KEYS)
@@ -983,6 +1006,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
             cast("str | None", fields["sound_key"]),
             _measurements_from_data(fields["measurements"]),
             tuple(Defect(defect) for defect in cast("list[str]", fields["defects"])),
+            inputs=facets_from_data(fields["inputs"]),
         )
     if status in {str(value) for value in UnrenderedStatus}:
         fields = _exact_fields("node", data, _UNRENDERED_KEYS)
@@ -995,6 +1019,7 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
             cast("str | None", fields["sound_key"]),
             UnrenderedStatus(status),
             cast("str", fields["detail"]),
+            inputs=facets_from_data(fields["inputs"]),
         )
     if status in {str(value) for value in SoundFailureStatus}:
         fields = _exact_fields("node", data, _UNPLANNED_KEYS)
@@ -1090,6 +1115,7 @@ def _mix_from_data(data: JsonValue) -> MixReport:
             dropout_from_data(item)
             for item in _list_field("dropout_candidates", fields["dropout_candidates"])
         ),
+        inputs=facets_from_data(fields["inputs"]),
     )
 
 
@@ -1138,6 +1164,16 @@ def report_from_data(data: JsonValue) -> Report:
             _truncations_from_data(fields["truncations"]),
         )
     raise ValueError(f"a report's status must be complete or incomplete, got {status!r}")
+
+
+def read_report(record: Path) -> Report | None:
+    """Read the report in a record's directory, or None when the file is missing, unreadable,
+    or not a report of the current schema."""
+    try:
+        text = (record / REPORT_NAME).read_text(encoding="utf-8")
+        return report_from_data(json.loads(text))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)

@@ -23,12 +23,13 @@ from poser.core.ports import RenderStore, SongStore, WorkerPool
 class _Run:
     """One song session's run-owned state: its pooled-worker registry, and the `latest` record
     key the store named when the session opened, which a failed run that publishes nothing
-    restores."""
+    restores, and the revision baseline's key."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.workers: WorkerPool | None = None
         self.latest: str | None = None
+        self.baseline: str | None = None
         self.outer: _Run | None = None
 
 
@@ -105,6 +106,7 @@ def song_session(renders: RenderStore, song_id: SongId) -> Generator[SongStore]:
         run = _runs.push()
         try:
             run.latest = store.latest_key()
+            run.baseline = run.latest or store.newest_record_key()
             yield store
         finally:
             workers = run.workers
@@ -124,6 +126,18 @@ def captured_latest() -> str | None:
     """
     run = _runs.top()
     return None if run is None else run.latest
+
+
+def captured_baseline() -> str | None:
+    """The key of the record the run's revision accounting compares with, captured when the song
+    session opened: the record `latest` named then, or, when a render had cleared it, the most
+    recently written keyed record. None outside a session or when the song holds no record.
+
+    Captured at the open, before any use case writes a record, so it never names a record this
+    run publishes.
+    """
+    run = _runs.top()
+    return None if run is None else run.baseline
 
 
 def restore_latest(store: SongStore, notify: Callable[[str], None]) -> None:

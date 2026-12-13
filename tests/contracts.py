@@ -474,6 +474,9 @@ def check_render_store_contract(make: Callable[[Path], object], tmp_path: Path) 
     assert records.latest_key() == prune_keys[-1]
     records.clear_latest()
     assert sorted(records.record_keys()) == sorted([RECORD_A, *prune_keys])
+    # `newest_record_key` names the record `prune_records` would keep last, whatever `latest` says.
+    assert records.latest_key() is None
+    assert records.newest_record_key() == RECORD_A, "the newest record is the one written last"
     assert records.prune_records(1) == prune_keys, "prune kept more than the newest record"
     assert not any(records.record_path(key).is_dir() for key in prune_keys)
     assert records.record_path(RECORD_A).is_dir(), "prune deleted the newest record"

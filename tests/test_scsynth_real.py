@@ -32,7 +32,7 @@ from poser.core.loading import LoadedSong
 from poser.core.names import Identifier, SongId
 from poser.core.performance import Control, NoteOff, NoteOn, Performance
 from poser.core.ports import RenderRequest, ResolvedSound
-from poser.core.rendering import NodeResult, Rendered
+from poser.core.rendering import Rendered, SongResult
 from poser.core.report import CompleteReport
 from poser.core.rules import ExpressionPoint
 from poser.core.song import Note, Song, Track
@@ -442,7 +442,7 @@ def two_engine_song(plugin_instrument: str) -> Song:
     )
 
 
-def render(composition: Composition, song: Song, song_id: str, *, force: bool) -> list[NodeResult]:
+def render(composition: Composition, song: Song, song_id: str, *, force: bool) -> list[SongResult]:
     from poser.core.rendering import render_song
 
     return render_song(
@@ -533,9 +533,9 @@ def test_two_engine_mix_sums_the_leaves(tmp_path: Path) -> None:
         effects=composition.effects(),
         decoders=(),
         song_dir=Path(),
-    )
-    record = composition.render_store().song(song_id).record_path(report.record_key)
+    ).report
     assert isinstance(report, CompleteReport), report
+    record = composition.render_store().song(song_id).record_path(report.record_key)
     mix = composition.audio_files().read(record / report.mix.path, frames)
     assert isinstance(mix, Audio)
     gains = {str(track.name): float(cast("float", track.gain)) for track in song.tracks}

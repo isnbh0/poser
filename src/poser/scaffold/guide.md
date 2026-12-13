@@ -276,6 +276,16 @@ renders nothing also cleans nothing: it leaves the store as it finds it, so `lat
 naming the newest record. `--force` re-renders all nodes, and `--json` prints a
 machine-readable report.
 
+The table's columns are `NODE`, `STATUS`, `CHANGES`, `PEAK DBFS`, and `STEM`. `CHANGES` compares
+each node's inputs with the baseline record (see "Reading `changes`"): `-` for unchanged, `new`,
+`?` where there is nothing to compare with, or the causes joined by `+`, such as `performance` or
+`upstream`; a node of the baseline the song no longer has gets a row reading `removed`. `--json`
+gives each entry `changes` (the `changes` row below lists its values) and still gives `cached`,
+whether the stem was already in the store. A removed node's entry has `status` null, so a script
+that reads `status` as a string must allow it. `render-song` shows every node's changes in its
+table and `--json`; `analyze-song` prints the mix's changes under its table, and each node's are
+in `analyze-song --json`.
+
 Every render prints one summary line, `rendered N units (X.Xs audio) in Y.Ys (Z.Zx realtime)`: the
 N units it rendered this run (a unit whose stem the store already held is not counted), how long
 their audio lasts together, the render's wall time, and audio seconds per wall second. `--json`
@@ -357,12 +367,12 @@ The report's `status` is `complete` when every node analyzed, and only then does
 and images; otherwise it is `incomplete`, with no `mix` key. Every node has `name`, `kind`,
 `upstream`, `gain`, and `status`, and only the fields its status gives it:
 
-- `analyzed`: `node_key`, `sound_key`, `measurements`, `defects`, and `spectrogram`.
+- `analyzed`: `node_key`, `sound_key`, `inputs`, `measurements`, `defects`, and `spectrogram`.
 - `measured`, a readable node in an incomplete analysis, which draws no images: `node_key`,
-  `sound_key`, `measurements`, and `defects`.
+  `sound_key`, `inputs`, `measurements`, and `defects`.
 - `not_rendered`, a node with no stem for its current inputs; render again. `unreadable_stem`, a
   stem whose audio cannot be read; run `render-song --force`. Both have `node_key`, `sound_key`,
-  and `detail`.
+  `inputs`, and `detail`.
 - A plan failure, with the meaning `render-song` gives it: `unknown_sound`, `load_failed`,
   `unsupported_pitch`, `unsupported_expression`, or `upstream_failed`. It has `sound_key` and
   `detail`, and no `node_key`.
@@ -390,12 +400,29 @@ from their names:
 | `marker_levels` | The mix's RMS level over 0.25 s either side of each marker, clipped to the window: `name` and `rms_dbfs` in dBFS, rounded to 0.01. Digital silence reads -120, not null; null means the marker's span lies wholly outside the window |
 | `dropout_candidates` | Stretches of the mix, per channel, that are silent where no `deliberate` region says they should be: `channel`, a 0-based index; `start_s` and `end_s`, seconds on the song's timeline; and `start_beat` and `end_beat`, numbers of beats. A candidate is a run of 10 ms RMS windows, at a 1 ms hop, all below -60 dBFS, that lasts at least 50 ms and does not include the window's first or last 10 ms window, since that is leading or trailing quiet. A `deliberate` region in any layer silences findings inside it, and a leftover piece of a run shorter than 50 ms is dropped. A candidate is a finding for a listener to audition, never a defect, and never fails the analysis. The thresholds are the `dropouts` and `markers` keys of the analysis definition, and changing one re-keys analysis |
 | `truncations` | The report's top-level list of notes the plan ended early because a later note of the same pitch starts first, on an instrument that sounds one voice per pitch. Each finding has `node`, `pitch`, `at` (where the earlier note starts: a number of beats, or a position text such as `"2.5s"`), `cut_at` (where the later note starts, in the same form; equal to `at` when the earlier note is dropped because both start together), `samples_removed` (the length of sound cut from the earlier note), and `expressions_removed` (the earlier note's expression events, its bend, pressure, and timbre changes, that fall after the cut and are dropped). A finding never fails the analysis |
+| `inputs` | A keyed node's or the mix's digests, one per cause, over the parts of its inputs that cause owns; a plan failure has none |
+| `changes` | What changed since the baseline, in a run's output only: `"unchanged"`, `"new"` (the baseline holds no node of this name), `"no_baseline"` (no readable baseline, or the node had no key then), a sorted list of causes, `"removed"` (`render-song --json` only: a node of the baseline the song lacks), or null for a node with no key. `report.json` holds `inputs` and no `changes`, because a record is reused whatever came before it |
 | `detail` | Why a node has no measurements |
 | `spectrogram` | The node's or the mix's spectrogram, as a path relative to the record directory |
 | `path` | The mix's audio file, as a path relative to the record directory |
 
 Node measurements are of that node's own output: the sound as played, or the effect's output
 before its `gain`; mix measurements include leaf faders.
+
+Reading `changes`: each cause names a part of the inputs that differs from the baseline. The
+baseline is the record `latest` names when the run opens or, when `latest` is absent because a
+render cleared it, the most recently written record; a render therefore does not hide what an
+earlier analysis recorded. The answer is `?` for the first run with no records, a baseline report
+of an older schema, or a node the baseline never planned. `performance` is the notes,
+controllers, and expressions a track plays, and `sound` the sound or recipe. `clips` is an audio
+track's clips, `delay` a delay's length, and `routing` a cycle group's member names, kinds, and
+wires. `upstream` means a stem feeding the node changed (its key or index), so a node downstream
+of an edit reads `upstream` while the edited node names its own cause, and `wire_gain` is the gain
+on a wire, number or lane. `span` is the stem length, the render window, or, for the mix, the
+window's cut. Without a `window`, the song's end sets every node's length, so moving its last
+note changes `span` on every node. `format` is the render format. `stems` and `fader` are the
+mix's: its leaf stems and the leaf faders. A node whose key is unchanged reads `unchanged` and
+need not be listened to again; a fader edit changes no node, only the mix's `fader`.
 
 The bands are `sub` 20–60 Hz, `bass` 60–250 Hz, `low_mid` 250–500 Hz, `mid` 500–2000 Hz,
 `high_mid` 2000–6000 Hz, and `high` 6000–20000 Hz.

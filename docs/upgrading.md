@@ -89,7 +89,15 @@ search error; the PowerShell pipeline instead succeeds with no output.
     that ends at the window's end now appears in `spans`, and it may be partial. A span that
     starts before the window starts at it.
 
-  Records carry schema version 5, which is part of every record key.
+  - `render-song`'s table shows `CHANGES` where it showed `CACHED`, and its `--json` entries gain
+    `changes` and keep `cached`. A removed node's entry has `status` null, which the guide's
+    "Rendering" section describes. The guide's "Reading `changes`" lists the values and what each
+    means.
+  - Every keyed node of a report, and its `mix`, holds a new `inputs` key, its digests per cause.
+    A report without `inputs` does not parse, so a record of an older schema is no baseline, and
+    the first run after upgrading reads `?`.
+
+  Records carry schema version 6, which is part of every record key.
 
   **Fix:** keep a voice map for the whole performance, not per call, and end the note its voice
   started:

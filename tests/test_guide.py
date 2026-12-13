@@ -30,6 +30,7 @@ from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
 from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
+from poser.core.revisions import Cause
 from poser.core.rules import ExpressionKind
 from poser.core.song import Song, SongError, Track, parse_song
 from poser.core.song import Song as SongValue
@@ -400,7 +401,9 @@ def test_report_fields_exist() -> None:
         for field in dataclasses.fields(cls)
     }
     names = set(first_column("Reading the analysis"))
-    assert names <= fields
+    # `changes` is run output, which no report dataclass holds.
+    assert names - {"changes"} <= fields
+    assert "changes" not in fields
     assert {
         "record_key",
         "mix_key",
@@ -414,7 +417,18 @@ def test_report_fields_exist() -> None:
         "marker_levels",
         "dropout_candidates",
         "truncations",
+        "inputs",
+        "changes",
     } <= names
+
+
+def test_the_guide_names_every_cause_and_the_changes_column() -> None:
+    reading = GUIDE.split("Reading `changes`:")[1].split("\n\n")[0].replace("\n", " ")
+    for cause in Cause:
+        assert f"`{cause}`" in reading, cause
+    assert "`NODE`, `STATUS`, `CHANGES`, `PEAK DBFS`, and `STEM`" in GUIDE
+    assert "`removed`" in GUIDE
+    assert '`"no_baseline"`' in GUIDE
 
 
 def test_the_dropout_row_states_the_policy_the_code_records() -> None:

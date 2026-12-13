@@ -1291,6 +1291,11 @@ class SongStore(Protocol):
         """Leave no latest record. Records themselves are kept."""
         ...
 
+    def newest_record_key(self) -> str | None:
+        """The key of the most recently written keyed record, ordered as `prune_records` orders
+        them (directory mtime, ties broken by key), or None when the song holds none."""
+        ...
+
     def prune_records(self, keep: int, protected: str | None = None) -> list[str]:
         """Delete all but the newest `keep` keyed records, oldest first, and return their keys.
 

@@ -24,12 +24,12 @@ from fakes import (
     NpyAudioFiles,
     TempScratch,
 )
+from helpers import mix_key_of
 
 from poser.adapters import measuring
 from poser.core.analysis import (
     AnalysisTools,
     _mix_definition,
-    _mix_key_of,
     analysis_definition,
     analyze_song,
 )
@@ -127,7 +127,7 @@ class Harness:
             self.tools,
             decoders=(),
             song_dir=Path(),
-        )
+        ).report
         assert isinstance(report, CompleteReport), report
         return report
 
@@ -414,7 +414,7 @@ def test_moving_the_window_start_keeps_unit_keys_and_changes_the_mix_key() -> No
     first, second = song("0s"), song("0.5s")
     assert unit_keys_of(first) == unit_keys_of(second)
     keys = {NodeName("a"): KEY_A, NodeName("b"): "b" * 64}
-    assert _mix_key_of(first.graph(), keys) != _mix_key_of(second.graph(), keys)
+    assert mix_key_of(first.graph(), keys) != mix_key_of(second.graph(), keys)
 
 
 # Gain lanes: a wire's lane keys the effect it feeds, by the samples the lane resolves to.

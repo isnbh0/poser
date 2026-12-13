@@ -29,7 +29,7 @@ RENDER_FORMAT = 3
 # Raise whenever analysis code changes what a record holds for the same inputs, so every existing
 # record key stops matching. The declared code input for records, as `adapter_version` is for
 # stems. poser's package version stays out of every key.
-RECORD_SCHEMA_VERSION = 5
+RECORD_SCHEMA_VERSION = 6
 
 _KEY = re.compile(r"[0-9a-f]{64}")
 
@@ -328,6 +328,14 @@ def unit_key(render_input: RenderInput) -> str:
     return digest(render_input.to_data())
 
 
+def mix_payload(mix_definition: JsonValue, stem_keys: Sequence[str]) -> JsonValue:
+    """Return the data a mix's key digests: its definition and its stems' keys, in mix order."""
+    keys: list[JsonValue] = list(stem_keys)
+    for index, key in enumerate(keys):
+        _check_key(f"mix_key stem {index}", key)
+    return {"kind": "mix", "format": _format(), "mix": mix_definition, "stems": keys}
+
+
 def mix_key(mix_definition: JsonValue, stem_keys: Sequence[str]) -> str:
     """Return a mix's key: the digest of its definition and its stems' unit keys, in mix order.
 
@@ -337,16 +345,7 @@ def mix_key(mix_definition: JsonValue, stem_keys: Sequence[str]) -> str:
     the audio and the definition the faders and the cut, so the key covers every byte the mix
     holds and nothing else: a node rename or a song comment changes no mix byte and no mix key.
     """
-    keys: list[JsonValue] = list(stem_keys)
-    for index, key in enumerate(keys):
-        _check_key(f"mix_key stem {index}", key)
-    payload: JsonValue = {
-        "kind": "mix",
-        "format": _format(),
-        "mix": mix_definition,
-        "stems": keys,
-    }
-    return digest(payload)
+    return digest(mix_payload(mix_definition, stem_keys))
 
 
 def record_key(

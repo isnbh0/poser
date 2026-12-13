@@ -23,11 +23,12 @@ from fakes import (
     NpyAudioFiles,
     TempScratch,
 )
+from helpers import mix_key_of
 
 from poser.adapters.measuring import StandardMeasurer
 from poser.core.analysis import (
+    Analysis,
     AnalysisTools,
-    _mix_key_of,
     analysis_definition,
     analyze_song,
     measure,
@@ -151,6 +152,9 @@ class Setup:
         return {self.instrument.name: self.instrument}
 
     def analyze(self, song: Song | Graph | None = None) -> Report:
+        return self.analysis(song).report
+
+    def analysis(self, song: Song | Graph | None = None) -> Analysis:
         return analyze_song(
             LoadedSong(song or make_song()),
             "demo",
@@ -1012,9 +1016,9 @@ def test_the_mix_holds_only_the_window(tmp_path: Path) -> None:
 
 def test_the_window_enters_the_mix_key() -> None:
     keys = {NodeName("lead"): "a" * 64}
-    wide = _mix_key_of(windowed_song(None).graph(), keys)
-    cut = _mix_key_of(windowed_song(Window(0, 1)).graph(), keys)
-    shifted = _mix_key_of(windowed_song(Window(1, 2)).graph(), keys)
+    wide = mix_key_of(windowed_song(None).graph(), keys)
+    cut = mix_key_of(windowed_song(Window(0, 1)).graph(), keys)
+    shifted = mix_key_of(windowed_song(Window(1, 2)).graph(), keys)
     assert len({wide, cut, shifted}) == 3
 
 
@@ -1157,7 +1161,7 @@ def test_a_fader_only_edit_changes_the_mix_key_and_no_unit_key(tmp_path: Path) -
     assert [node_key_of(lane, index, setup) for index in (0, 1)] == [
         node_key_of(static, index, setup) for index in (0, 1)
     ]
-    mix_keys = {_mix_key_of(song.graph(), keys) for song in (static, lane, other)}
+    mix_keys = {mix_key_of(song.graph(), keys) for song in (static, lane, other)}
     assert len(mix_keys) == 3
 
 

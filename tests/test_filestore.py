@@ -41,7 +41,7 @@ from poser.core.names import Identifier, SongId, Suffix
 from poser.core.paths import PathLimit, PathUnit, is_link
 from poser.core.planning import Unplanned, plan, resolve_all
 from poser.core.ports import Instrument, SongBusyError, StemMeta
-from poser.core.rendering import NodeResult, Rendered, render_song
+from poser.core.rendering import Rendered, SongResult, render_song
 from poser.core.report import CompleteReport, Report
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
@@ -539,7 +539,7 @@ class SongRunner:
     def instruments(self) -> dict[Identifier, Instrument]:
         return {self.instrument.name: self.instrument}
 
-    def render(self, song: Song, *, force: bool = False) -> list[NodeResult]:
+    def render(self, song: Song, *, force: bool = False) -> list[SongResult]:
         return render_song(
             LoadedSong(song),
             self.renders,
@@ -564,7 +564,7 @@ class SongRunner:
             self.tools,
             decoders=(),
             song_dir=Path(),
-        )
+        ).report
 
     def key(self, song: Song, name: str) -> str:
         """The key of the named node's unit in the song's plan."""

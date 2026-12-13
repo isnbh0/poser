@@ -83,7 +83,10 @@ from poser.core.ports import (
     _require,
     default_concurrency,
 )
+from poser.core.report import CompleteReport, UnplannedNode, read_report
+from poser.core.revisions import Baseline, Cause, Changes, Stored, facets
 from poser.core.session import (
+    captured_baseline,
     register_workers,
     restore_latest,
     run_workers,
@@ -166,6 +169,7 @@ class Rendered:
     stem: Path
     cached: bool = False
     truncations: tuple[Truncation, ...] = ()
+    changes: Changes | None = None
 
     def __post_init__(self) -> None:
         _require("Rendered", "node", self.node, NodeName)
@@ -182,6 +186,7 @@ class NotRendered:
     node: NodeName
     status: SoundFailureStatus | SkipStatus | RenderFailureStatus
     detail: str
+    changes: Changes | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.node, NodeName):
@@ -192,7 +197,67 @@ class NotRendered:
             raise ValueError(f"NotRendered.detail must be a non-empty str, got {self.detail!r}")
 
 
+@dataclass(frozen=True)
+class Removed:
+    """A node the baseline record holds that the song's graph no longer has. It has no status and
+    no stem, and `render_song` lists it after the graph's nodes."""
+
+    node: NodeName
+    status: None = None
+
+    def __post_init__(self) -> None:
+        _require("Removed", "node", self.node, NodeName)
+
+
 type NodeResult = Rendered | NotRendered
+type SongResult = NodeResult | Removed
+
+
+def read_baseline(store: SongStore) -> Baseline:
+    """Return what the revision baseline record holds of each node and the mix: the record
+    `latest` named when the song session opened, or, when a render had cleared it, the most
+    recently written one. Never a record this run writes.
+
+    The baseline is empty when the song holds no record, or when the record's report is
+    unreadable or of another schema. A node the record held without a key, or without stored
+    inputs, has none to compare.
+    """
+    key = captured_baseline()
+    report = None if key is None else read_report(store.record_path(key))
+    if report is None:
+        return Baseline()
+    nodes: dict[str, Stored | None] = {}
+    for node in report.nodes:
+        if isinstance(node, UnplannedNode) or not node.inputs:
+            nodes[node.name] = None
+        else:
+            nodes[node.name] = Stored(node.node_key, node.inputs)
+    mix = None
+    if isinstance(report, CompleteReport) and report.mix.inputs:
+        mix = Stored(report.mix_key, report.mix.inputs)
+    return Baseline(nodes, mix)
+
+
+@dataclass(frozen=True)
+class Revision:
+    """A keyed node's facets, and what changed in it since the baseline."""
+
+    facets: Mapping[Cause, str]
+    changes: Changes
+
+
+def unit_revisions(planned: Plan, baseline: Baseline) -> dict[NodeName, Revision]:
+    """Return each keyed node's facets and what changed in it since the baseline. A cycle group's
+    members share its unit's facets, so they share its changes. A node the plan cannot key has no
+    entry."""
+    found: dict[NodeName, Revision] = {}
+    for unit in planned.units:
+        if isinstance(unit, Unplanned):
+            continue
+        current = facets(unit.input.to_data())
+        for name in unit.nodes:
+            found[name] = Revision(current, baseline.node(name, unit.key, current))
+    return found
 
 
 def require_stem_format(renders: RenderStore, audio_files: AudioFiles) -> None:
@@ -295,7 +360,7 @@ def render_song(
     concurrency: int | None = None,
     workers: WorkerPool | None = None,
     workers_factory: Callable[[], WorkerPool] | None = None,
-) -> list[NodeResult]:
+) -> list[SongResult]:
     """Render each unit whose key the store does not hold, or every unit if forced.
 
     The run's renders are served through `workers`, the caller's own pool, when given; else
@@ -323,6 +388,9 @@ def render_song(
     an unknown effect recipe, SongBusyError when another run holds the song's lock, and
     ValueError when the store's stem suffix differs from the audio files' or a node's inputs do
     not sum to finite audio.
+
+    Each result's `changes` is against the revision baseline (`captured_baseline`). The results
+    end with a `Removed` for each node of the baseline the graph no longer has.
     """
     require_stem_format(renders, audio_files)
     with song_session(renders, song_id) as store:
@@ -341,9 +409,10 @@ def render_song(
             workers=workers,
             workers_factory=workers_factory,
         )
+        gone = read_baseline(store).removed(node.name for node in loaded.graph.nodes)
     if print_summary:
         print(render_summary(timing))
-    return results
+    return [*results, *(Removed(NodeName(name)) for name in gone)]
 
 
 def render_in_session(
@@ -364,9 +433,10 @@ def render_in_session(
 ) -> tuple[list[NodeResult], RenderTiming, Plan]:
     """Render inside a caller-owned song session; never acquire a second lock. Returns the
     results with the run's timing: the units it published, their audio's total length, and the
-    run's wall time, and the plan the run rendered, whose keys name the stems it wrote. A run
-    that raises, or reports failed nodes, and publishes nothing relinks `latest` to the record
-    the session opened with, so the store is left as it began."""
+    run's wall time, and the plan the run rendered, whose keys name the stems it wrote. Each
+    result's `changes` is against the session's revision baseline. A run that raises, or reports
+    failed nodes, and publishes nothing relinks `latest` to the record the session opened with,
+    so the store is left as it began."""
     if concurrency is None:
         concurrency = default_concurrency()
     if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
@@ -387,6 +457,7 @@ def render_in_session(
         graph, resolve_all(graph, instruments, effects, decoders=decoders, song_dir=song_dir)
     )
     store.sweep()
+    baseline = read_baseline(store)
     run = _RenderRun(planned, store, audio_files, force, notify, scratch, workers=pool)
     # Restat: a run whose every planned unit the store already holds whole is a no-op — it
     # publishes nothing and changes nothing, so the record `latest` names is still current and
@@ -426,6 +497,13 @@ def render_in_session(
     ordered = [
         replace(result, truncations=tuple(cut[result.node]))
         if isinstance(result, Rendered) and result.node in cut
+        else result
+        for result in ordered
+    ]
+    revisions = unit_revisions(planned, baseline)
+    ordered = [
+        replace(result, changes=revisions[result.node].changes)
+        if result.node in revisions
         else result
         for result in ordered
     ]

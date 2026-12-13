@@ -69,9 +69,9 @@ def test_render_prints_the_table(
     assert render.main([SONG]) == EXIT_ALL_PASS
 
     rows = [
-        ("NODE", "STATUS", "CACHED", "PEAK DBFS", "STEM"),
-        ("bass", "rendered", "-", "-6.0", str(stem(workspace, "bass"))),
-        ("lead", "rendered", "-", "-6.0", str(stem(workspace, "lead"))),
+        ("NODE", "STATUS", "CHANGES", "PEAK DBFS", "STEM"),
+        ("bass", "rendered", "?", "-6.0", str(stem(workspace, "bass"))),
+        ("lead", "rendered", "?", "-6.0", str(stem(workspace, "lead"))),
     ]
     lines = out(capsys).splitlines()
     assert re.fullmatch(
@@ -100,6 +100,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "stem": str(stem(workspace, "lead")),
             "detail": None,
             "cached": True,
+            "changes": "no_baseline",
             "truncations": [],
         },
         {
@@ -109,6 +110,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "stem": None,
             "detail": "no sound named 'nope'",
             "cached": False,
+            "changes": None,
             "truncations": [],
         },
         {
@@ -118,6 +120,7 @@ def test_render_json_holds_rendered_cached_and_failed_tracks(
             "stem": str(stem(workspace, "pad")),
             "detail": None,
             "cached": False,
+            "changes": "no_baseline",
             "truncations": [],
         },
     ]
@@ -131,7 +134,16 @@ def test_result_data_has_exactly_the_documented_keys(
     render.main([SONG, "--json"])
 
     (data,) = json.loads(out(capsys))
-    assert list(data) == ["node", "status", "peak_dbfs", "stem", "detail", "cached", "truncations"]
+    assert list(data) == [
+        "node",
+        "status",
+        "peak_dbfs",
+        "stem",
+        "detail",
+        "cached",
+        "changes",
+        "truncations",
+    ]
 
 
 def test_render_caches_then_force_renders_again(
@@ -142,7 +154,7 @@ def test_render_caches_then_force_renders_again(
     capsys.readouterr()
 
     assert render.main([SONG]) == EXIT_ALL_PASS
-    assert out(capsys).splitlines()[2].split()[:3] == ["lead", "rendered", "yes"]
+    assert out(capsys).splitlines()[2].split()[:3] == ["lead", "rendered", "?"]
     render.main([SONG, "--json"])
     assert [result["cached"] for result in json.loads(out(capsys))] == [True]
     render.main([SONG, "--json", "--force"])
@@ -170,7 +182,7 @@ def test_render_failure_exits_one_with_its_detail(
     assert render.main([SONG]) == EXIT_SOME_FAILED
 
     lines = out(capsys).splitlines()
-    assert lines[2].split() == ["lead", "crashed", "-", "-", "-"]
+    assert lines[2].split() == ["lead", "crashed", "?", "-", "-"]
     assert lines[3] == "lead: it crashed"
 
 
@@ -337,8 +349,9 @@ def test_analyze_table_has_a_mix_row(
     assert lines[1].split()[:3] == ["lead", "analyzed", "0.0"]
     assert lines[2].split()[:3] == ["[mix]", "written", "-"]
     (record,) = (workspace.renders / SONG / "records").iterdir()
-    assert lines[3] == f"record: {record}"
-    assert len(lines) == 4
+    assert lines[3] == "mix changes: ?"
+    assert lines[4] == f"record: {record}"
+    assert len(lines) == 5
 
 
 def test_analyze_table_shows_a_fader_lane_by_its_range(
@@ -376,7 +389,7 @@ def test_an_unchanged_song_prints_the_stored_report_unchanged(
     (record,) = (workspace.renders / SONG / "records").iterdir()
     assert lines[-2] == f"record: {record}"
     assert lines[-1] == f"analysis unchanged (record {record.name[:8]})"
-    assert len(lines) == 5
+    assert len(lines) == 6
 
 
 def test_an_unrendered_node_fails_the_analysis(

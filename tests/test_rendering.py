@@ -1,6 +1,7 @@
 """Rendering a song's tracks into stems, on fakes."""
 
 import dataclasses
+import json
 import math
 import shutil
 from collections.abc import Callable, Mapping, Sequence
@@ -27,7 +28,7 @@ from helpers import tracks_of
 from lanes import Change, lanes
 
 from poser.core import cache, planning, rendering
-from poser.core.analysis import AnalysisTools, _analyze, analyze_song
+from poser.core.analysis import Analysis, AnalysisTools, _analyze, analyze_song
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio
 from poser.core.automation import Lane, Point
 from poser.core.cache import sound_key
@@ -80,12 +81,15 @@ from poser.core.regions import Region, Regions
 from poser.core.rendering import (
     NodeResult,
     NotRendered,
+    Removed,
     Rendered,
+    SongResult,
     ignore_progress,
     render_in_session,
     render_song,
 )
 from poser.core.report import CompleteReport, NodeRecord, Report
+from poser.core.revisions import Cause, Changed, New, NoBaseline, Unchanged
 from poser.core.session import song_session
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import (
@@ -96,6 +100,7 @@ from poser.core.statuses import (
     StemStatus,
     UnrenderedStatus,
 )
+from poser.core.timeline import Window
 
 SONG_ID = SongId("songs/demo.yaml")
 
@@ -165,7 +170,7 @@ class Setup:
         force: bool = False,
         workers: WorkerPoolPort | None = None,
         workers_factory: Callable[[], WorkerPoolPort] | None = None,
-    ) -> list[NodeResult]:
+    ) -> list[SongResult]:
         self.song = song
         return render_song(
             LoadedSong(song),
@@ -230,6 +235,9 @@ class Setup:
         return latest / f"audio/mix{self.renders.stem_suffix}"
 
     def analyze(self, song: Song | Graph) -> Report:
+        return self.analysis(song).report
+
+    def analysis(self, song: Song | Graph) -> Analysis:
         tools = AnalysisTools(FakeMixer(), FakeMeasurer(), FakeVisualizer())
         return analyze_song(
             LoadedSong(song),
@@ -246,7 +254,7 @@ class Setup:
         )
 
 
-def statuses(results: list[NodeResult]) -> list[object]:
+def statuses(results: list[SongResult]) -> list[object]:
     """The results' statuses, which compare by identity, so a status of another family with the
     same value does not pass."""
     return [result.status for result in results]
@@ -256,18 +264,19 @@ def same(seen: list[object], expected: list[object]) -> bool:
     return len(seen) == len(expected) and all(a is b for a, b in zip(seen, expected, strict=True))
 
 
-def by_name(results: list[NodeResult]) -> dict[NodeName, NodeResult]:
-    """One render's results keyed by the node's name, so tests need no render order."""
-    return {result.node: result for result in results}
+def by_name(results: list[SongResult]) -> dict[NodeName, NodeResult]:
+    """One render's results keyed by the node's name, so tests need no render order. A removed
+    node has no stem or status, so it is left out."""
+    return {result.node: result for result in results if not isinstance(result, Removed)}
 
 
-def ok(result: NodeResult) -> Rendered:
+def ok(result: SongResult) -> Rendered:
     """The result, which must have a stem."""
     assert isinstance(result, Rendered), result
     return result
 
 
-def failed(result: NodeResult) -> NotRendered:
+def failed(result: SongResult) -> NotRendered:
     """The result, which must have no stem."""
     assert isinstance(result, NotRendered), result
     return result
@@ -522,7 +531,7 @@ def test_render_failure_passes_through_and_leaves_no_stem(
     lead, bass = results[LEAD], results[BASS]
 
     assert lead.status is StemStatus.RENDERED
-    assert bass == NotRendered(BASS, status, "the worker failed")
+    assert bass == NotRendered(BASS, status, "the worker failed", changes=NoBaseline())
     assert bass.status is status
     assert not setup.has_stem(BASS)
 
@@ -566,7 +575,8 @@ def test_unusable_output_is_crashed_and_leaves_no_stem(tmp_path: Path, bad: BadO
 def test_silent_render_writes_the_stem_and_reports_silent(tmp_path: Path) -> None:
     setup = Setup(tmp_path, make_instrument(quiet=FakeSound(identity="quiet", amplitude=0.0)))
 
-    (lead,) = setup.render(Song(bpm=120, tracks=(Track("lead", "fake:quiet", NOTE),)))
+    (result,) = setup.render(Song(bpm=120, tracks=(Track("lead", "fake:quiet", NOTE),)))
+    lead = ok(result)
 
     assert lead.status is StemStatus.SILENT
     assert lead.stem is not None
@@ -602,7 +612,8 @@ def test_a_late_start_renders_again_and_keeps_the_first_on_time_attempt(tmp_path
 def test_every_attempt_starting_late_is_late_start_and_leaves_no_stem(tmp_path: Path) -> None:
     setup = Setup(tmp_path, make_instrument(late=FakeSound(identity="late", late_attempts=3)))
 
-    (lead,) = setup.render(late_song())
+    (result,) = setup.render(late_song())
+    lead = failed(result)
 
     assert lead.status is RenderFailureStatus.LATE_START
     assert lead.detail == (
@@ -655,7 +666,8 @@ def test_a_late_start_tries_again_on_the_next_render(tmp_path: Path) -> None:
     setup.render(late_song())
     setup.instrument = make_instrument(late=FakeSound(identity="late"))
 
-    (lead,) = setup.render(late_song())
+    (result,) = setup.render(late_song())
+    lead = ok(result)
 
     assert lead.status is StemStatus.RENDERED
     assert not lead.cached
@@ -1073,7 +1085,7 @@ def test_render_order_is_topological_and_report_order_is_song_order(tmp_path: Pa
         tools,
         decoders=(),
         song_dir=Path(),
-    )
+    ).report
 
     graph = song.graph()
     assert [result.node for result in rendered] == [node.name for node in graph.topological()]
@@ -2160,3 +2172,242 @@ def test_a_wire_lane_into_a_cycle_group_scales_its_feed_and_keys_the_group(tmp_p
     expected = reference_loop(FRAMES, 0.5 * 10 ** (-6 / 20), 2.0, BUFFER_SIZE, return_gain=-12)
     stem = stem_of(setup, LOOP_SUM, FRAMES).samples[0]
     assert np.allclose(stem, expected["sum"], atol=1e-6)
+
+
+# Revision accounting: what changed in each node since the latest record.
+
+SEND = NodeName("send")
+FEED = NodeName("feed")
+OTHER = NodeName("other")
+BUS = NodeName("bus")
+LATER_NOTE = (Note(at=0, pitch=62, length=1, velocity=100),)
+
+
+def revision_graph(
+    *,
+    notes: tuple[Note, ...] = NOTE,
+    bus_gain: float = 0.0,
+    wire_gain: float = 0.0,
+    window: Window | None = None,
+) -> Graph:
+    """FEED and OTHER, two instrument tracks, with FEED sent into the bus."""
+    nodes = (
+        InstrumentNode("feed", sound="fake", notes=notes),
+        InstrumentNode("other", sound="fake:pad", notes=NOTE),
+        EffectNode("bus", effect="sum", gain=bus_gain),
+    )
+    return Graph(120, nodes, (Wire("feed", "bus", "audio", gain=wire_gain),), window=window)
+
+
+def settle(setup: Setup, graph: Graph) -> Report:
+    """Render the graph and analyze it, so the latest record holds it."""
+    setup.render(graph)
+    return setup.analyze(graph)
+
+
+def revision_setup(tmp_path: Path) -> Setup:
+    return Setup(tmp_path, effects=(FakeEffect("sum", identity="sum", amount=1.0),))
+
+
+def changes_of(results: list[SongResult]) -> dict[str, object]:
+    return {
+        str(result.node): result.changes for result in results if not isinstance(result, Removed)
+    }
+
+
+def causes(*names: Cause) -> Changed:
+    return Changed(frozenset(names))
+
+
+def test_a_render_with_no_record_has_no_baseline(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+
+    results = setup.render(revision_graph())
+
+    assert set(changes_of(results).values()) == {NoBaseline()}
+
+
+def test_a_note_edit_names_performance_and_leaves_the_rest_upstream_or_unchanged(
+    tmp_path: Path,
+) -> None:
+    setup = revision_setup(tmp_path)
+    assert isinstance(settle(setup, revision_graph()), CompleteReport)
+
+    results = setup.render(revision_graph(notes=LATER_NOTE))
+
+    assert changes_of(results) == {
+        "feed": causes(Cause.PERFORMANCE),
+        "other": Unchanged(),
+        "bus": causes(Cause.UPSTREAM),
+    }
+
+
+def test_a_fader_edit_changes_no_node_and_the_mix_names_the_fader(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    setup.render(revision_graph())
+    before = setup.analysis(revision_graph())
+
+    results = setup.render(revision_graph(bus_gain=-6.0))
+    after = setup.analysis(revision_graph(bus_gain=-6.0))
+
+    assert set(changes_of(results).values()) == {Unchanged()}
+    assert after.mix_changes == causes(Cause.FADER)
+    assert set(after.changes.values()) == {Unchanged()}
+    assert before.mix_changes == NoBaseline()
+
+
+def test_a_wire_gain_edit_names_wire_gain_on_the_bus(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+
+    results = setup.render(revision_graph(wire_gain=-6.0))
+
+    assert changes_of(results) == {
+        "feed": Unchanged(),
+        "other": Unchanged(),
+        "bus": causes(Cause.WIRE_GAIN),
+    }
+
+
+def test_extending_the_window_names_span_on_every_node_it_reaches(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph(window=Window(0, 2)))
+
+    results = setup.render(revision_graph(window=Window(0, 3)))
+
+    assert changes_of(results) == {
+        "feed": causes(Cause.SPAN),
+        "other": causes(Cause.SPAN),
+        "bus": causes(Cause.SPAN, Cause.UPSTREAM),
+    }
+
+
+def test_an_unchanged_song_reports_unchanged_against_its_record(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+
+    results = setup.render(revision_graph())
+
+    assert set(changes_of(results).values()) == {Unchanged()}
+
+
+def test_analyze_edit_analyze_shows_the_cause_and_analyze_again_shows_none(
+    tmp_path: Path,
+) -> None:
+    setup = revision_setup(tmp_path)
+    setup.render(revision_graph())
+    setup.analysis(revision_graph())
+
+    setup.render(revision_graph(notes=LATER_NOTE))
+    edited = setup.analysis(revision_graph(notes=LATER_NOTE))
+    again = setup.analysis(revision_graph(notes=LATER_NOTE))
+
+    assert edited.changes == {
+        "feed": causes(Cause.PERFORMANCE),
+        "other": Unchanged(),
+        "bus": causes(Cause.UPSTREAM),
+    }
+    assert edited.mix_changes == causes(Cause.STEMS)
+    assert isinstance(again.report, CompleteReport)
+    assert again.report.reused
+    assert set(again.changes.values()) == {Unchanged()}
+    assert again.mix_changes == Unchanged()
+
+
+def test_a_reused_record_holds_inputs_and_no_changes(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    first = settle(setup, revision_graph())
+    again = settle(setup, revision_graph())
+
+    assert isinstance(first, CompleteReport)
+    assert isinstance(again, CompleteReport)
+    assert again.reused
+    assert again == dataclasses.replace(first, reused=True)
+    stored = json.loads(
+        (setup.store.record_path(first.record_key) / "report.json").read_text(encoding="utf-8")
+    )
+    assert "changes" not in stored["mix"]
+    assert "inputs" in stored["mix"]
+    assert all("changes" not in node and "inputs" in node for node in stored["nodes"])
+
+
+def test_the_baseline_survives_a_render(tmp_path: Path) -> None:
+    """A render clears `latest`, so the analysis after it still compares with the record the
+    analysis before the edit wrote."""
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+
+    setup.render(revision_graph(notes=LATER_NOTE))
+    after = setup.analysis(revision_graph(notes=LATER_NOTE))
+
+    assert after.mix_changes == causes(Cause.STEMS)
+    assert after.changes["feed"] == causes(Cause.PERFORMANCE)
+
+
+def test_two_renders_after_one_analysis_compare_with_that_analysis(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+
+    first = setup.render(revision_graph(notes=LATER_NOTE))
+    second = setup.render(revision_graph(notes=LATER_NOTE))
+
+    assert changes_of(first) == changes_of(second)
+    assert changes_of(second)["feed"] == causes(Cause.PERFORMANCE)
+
+
+def test_a_window_change_after_a_render_names_span_and_stems_on_the_mix(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph(window=Window(0, 2)))
+
+    setup.render(revision_graph(window=Window(0, 3)))
+    after = setup.analysis(revision_graph(window=Window(0, 3)))
+
+    assert after.mix_changes == causes(Cause.SPAN, Cause.STEMS)
+
+
+def test_a_wire_gain_edit_gives_the_mix_stems(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+
+    setup.render(revision_graph(wire_gain=-6.0))
+    after = setup.analysis(revision_graph(wire_gain=-6.0))
+
+    assert after.mix_changes == causes(Cause.STEMS)
+    assert after.changes["bus"] == causes(Cause.WIRE_GAIN)
+
+
+def test_an_added_node_is_new_and_a_dropped_node_is_removed(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+    smaller = Graph(120, revision_graph().nodes[:2], ())
+
+    results = setup.render(smaller)
+
+    assert {str(r.node) for r in results if isinstance(r, Removed)} == {"bus"}
+    bigger = revision_graph()
+    settle(setup, smaller)
+    assert changes_of(setup.render(bigger))["bus"] == New()
+
+
+def test_an_unplanned_node_has_no_changes(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+    nodes = (*revision_graph().nodes[:1], InstrumentNode("bus", sound="fake:nope", notes=NOTE))
+    graph = Graph(120, nodes, ())
+
+    results = changes_of(setup.render(graph))
+
+    assert results["bus"] is None
+    assert results["feed"] == Unchanged()
+
+
+def test_a_baseline_report_of_another_schema_gives_no_baseline(tmp_path: Path) -> None:
+    setup = revision_setup(tmp_path)
+    settle(setup, revision_graph())
+    latest = setup.store.latest()
+    assert latest is not None
+    (latest / "report.json").write_text('{"status": "complete"}', encoding="utf-8", newline="\n")
+
+    results = setup.render(revision_graph())
+
+    assert set(changes_of(results).values()) == {NoBaseline()}

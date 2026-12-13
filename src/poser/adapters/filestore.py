@@ -737,14 +737,24 @@ class FileSongStore:
             raise ValueError(f"keep must be a whole number of at least one, got {keep!r}")
         if protected is not None:
             _check_key(protected)
-        records = self._directory / RECORDS_DIR
-        ordered = sorted(
-            (entry.stat().st_mtime_ns, entry.name) for entry in _keyed_records(records)
-        )
-        doomed = [key for _, key in ordered[: max(len(ordered) - keep, 0)] if key != protected]
+        ordered = self._records_oldest_first()
+        doomed = [key for key in ordered[: max(len(ordered) - keep, 0)] if key != protected]
         for key in doomed:
-            _remove_tree(self._fs, records / key)
+            _remove_tree(self._fs, self._directory / RECORDS_DIR / key)
         return doomed
+
+    def newest_record_key(self) -> str | None:
+        """The key of the most recently written keyed record, ordered as `prune_records` orders
+        them, or None when the song holds none."""
+        ordered = self._records_oldest_first()
+        return ordered[-1] if ordered else None
+
+    def _records_oldest_first(self) -> list[str]:
+        """The keyed records' keys by their directory's mtime, the key breaking ties."""
+        records = _keyed_records(self._directory / RECORDS_DIR)
+        return [
+            name for _, name in sorted((entry.stat().st_mtime_ns, entry.name) for entry in records)
+        ]
 
 
 class FileRenderStore:

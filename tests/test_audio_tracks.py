@@ -33,7 +33,7 @@ from poser.core.planning import (
     resolve_all,
 )
 from poser.core.ports import AudioDecoder, AudioInfo, DecodedAudio
-from poser.core.rendering import NodeResult, NotRendered, Rendered, render_song
+from poser.core.rendering import NotRendered, Rendered, SongResult, render_song
 from poser.core.report import CompleteReport, gain_record
 from poser.core.song import AudioTrack, Note, Song, Track
 from poser.core.statuses import RenderFailureStatus, SkipStatus, StemStatus
@@ -78,7 +78,7 @@ class Studio:
         resolved = resolve_all(graph, {}, self.effects, decoders=self.decoders, song_dir=self.dir)
         return plan(graph, resolved)
 
-    def render(self, song: Song | Graph) -> dict[NodeName, NodeResult]:
+    def render(self, song: Song | Graph) -> dict[NodeName, SongResult]:
         results = render_song(
             LoadedSong(song),
             self.renders,
@@ -403,7 +403,7 @@ def test_an_audio_tracks_fader_lane_scales_the_mix_and_keeps_the_stem(tmp_path: 
         effects=studio.effects,
         decoders=studio.decoders,
         song_dir=studio.dir,
-    )
+    ).report
 
     assert isinstance(report, CompleteReport)
     assert report.nodes[0].gain == gain_record(lane)

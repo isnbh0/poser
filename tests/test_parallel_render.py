@@ -45,7 +45,7 @@ from poser.core.ports import (
     RenderRequest,
     WorkerTarget,
 )
-from poser.core.rendering import NodeResult, Rendered, render_song
+from poser.core.rendering import Rendered, SongResult, render_song
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import StemStatus
 from poser.core.watching import Watch
@@ -159,7 +159,7 @@ def render(
     force: bool = False,
     effect: FakeEffect | None = None,
     workers_factory: Callable[[], WorkerPool] | None = None,
-) -> list[NodeResult]:
+) -> list[SongResult]:
     """Render the song once on the store, the way a command would."""
     effects = {} if effect is None else {Identifier("drive"): effect}
     return render_song(
@@ -179,7 +179,7 @@ def render(
     )
 
 
-def all_rendered(results: list[NodeResult]) -> bool:
+def all_rendered(results: list[SongResult]) -> bool:
     return all(
         isinstance(result, Rendered) and result.status is StemStatus.RENDERED for result in results
     )

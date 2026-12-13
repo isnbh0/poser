@@ -215,6 +215,20 @@ def test_bundle_hashes_portability_and_later_runs(harness: Harness) -> None:
     } == original
 
 
+def test_delivering_a_reused_record_passes_the_bundled_report_check(harness: Harness) -> None:
+    first = harness.run()
+    assert isinstance(first, PublishedDelivery)
+    harness.destination = harness.root / "again"
+
+    again = harness.run()
+
+    assert isinstance(again, PublishedDelivery)
+    assert again.report.reused
+    assert again.report.record_key == first.report.record_key
+    bundled = json.loads((harness.destination / "report.json").read_text(encoding="utf-8"))
+    assert "changes" not in bundled["mix"]
+
+
 def test_a_clip_file_is_bundled_and_listed(harness: Harness) -> None:
     clip = harness.use_clip()
     result = harness.run()

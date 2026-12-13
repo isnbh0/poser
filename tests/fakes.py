@@ -740,18 +740,29 @@ class FakeSongStore:
         does."""
         if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
             raise ValueError(f"keep must be a whole number of at least one, got {keep!r}")
+        ordered = self._records_oldest_first()
+        doomed = [key for key in ordered[: max(len(ordered) - keep, 0)] if key != protected]
+        for key in doomed:
+            shutil.rmtree(self.records() / key)
+        return doomed
+
+    def newest_record_key(self) -> str | None:
+        """The most recently written keyed record's key, ordered as `prune_records` orders."""
+        ordered = self._records_oldest_first()
+        return ordered[-1] if ordered else None
+
+    def _records_oldest_first(self) -> list[str]:
         records = self.records()
         if not records.is_dir():
             return []
-        ordered = sorted(
-            (entry.stat().st_mtime_ns, entry.name)
-            for entry in records.iterdir()
-            if not entry.name.startswith(".tmp-") and entry.is_dir()
-        )
-        doomed = [key for _, key in ordered[: max(len(ordered) - keep, 0)] if key != protected]
-        for key in doomed:
-            shutil.rmtree(records / key)
-        return doomed
+        return [
+            key
+            for _, key in sorted(
+                (entry.stat().st_mtime_ns, entry.name)
+                for entry in records.iterdir()
+                if not entry.name.startswith(".tmp-") and entry.is_dir()
+            )
+        ]
 
 
 class FakeRenderStore:

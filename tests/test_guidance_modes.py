@@ -20,7 +20,7 @@ from poser.core.guide import GENERATED, GuideBlock, compose_guide, observed_advi
 from poser.core.loading import load_song
 from poser.core.names import SongId
 from poser.core.ports import AdviceProvider, ConfigError, Guided
-from poser.core.rendering import NodeResult, Rendered, render_song
+from poser.core.rendering import Rendered, SongResult, render_song
 from poser.core.song import Song
 from poser.core.statuses import StemStatus
 
@@ -178,7 +178,7 @@ def test_guidance_toggle_preserves_rendered_bytes_keys_and_cache(
 
         def render(
             configured: Composition = configured, *, force: bool = False
-        ) -> list[NodeResult]:
+        ) -> list[SongResult]:
             return render_song(
                 song,
                 store,
