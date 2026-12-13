@@ -1,7 +1,6 @@
 """Revision accounting: every leaf of a render input or mix payload has one cause."""
 
 import copy
-import random
 
 import pytest
 
@@ -156,7 +155,7 @@ def perturbed(data: JsonValue, path: Path) -> JsonValue:
 
 
 def expected(kind: str, path: Path) -> Cause:
-    """The cause a leaf belongs to, written out by hand from the spec's table."""
+    """The cause a leaf belongs to, written out by hand: every leaf has exactly one."""
     head = path[0]
     if head == "format":
         return Cause.FORMAT
@@ -211,13 +210,6 @@ def check(kind: str, data: JsonValue, path: Path) -> None:
 def test_every_scalar_leaf_of_every_input_changes_exactly_its_cause() -> None:
     for kind, data, path in cases():
         check(kind, data, path)
-
-
-def test_two_hundred_seeded_perturbations_name_exactly_the_leafs_cause() -> None:
-    rng = random.Random(7)
-    pool = cases()
-    for _ in range(200):
-        check(*rng.choice(pool))
 
 
 def test_the_cases_reach_every_cause() -> None:

@@ -520,7 +520,7 @@ def test_the_timeline_keeps_the_pinned_performance_and_key() -> None:
     assert unit_key(TrackInput("a" * 64, performance)) == GOLDEN_UNIT_KEY
 
 
-# The spec's worked cases
+# Worked cases: a window's frame count and offset by hand
 
 
 @pytest.mark.parametrize(("preroll", "offset"), [(None, 0), (Seconds(0.17), 8160)])

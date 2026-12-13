@@ -929,7 +929,6 @@ REGION_LEVEL_KEYS = {
 }
 MARKER_LEVEL_KEYS = {"name", "rms_dbfs"}
 DROPOUT_KEYS = {"channel", "start_s", "end_s", "start_beat", "end_beat"}
-QUIET_REGION_KEYS = DROPOUT_KEYS | {"layer", "text"}
 _NODE_BASE_KEYS = {"name", "kind", "upstream", "gain", "status"}
 _ANALYZED_KEYS = _NODE_BASE_KEYS | {
     "node_key",
@@ -1079,20 +1078,6 @@ def dropout_from_data(data: JsonValue) -> Dropout:
         cast("float", fields["end_s"]),
         cast("float | None", fields["start_beat"]),
         cast("float | None", fields["end_beat"]),
-    )
-
-
-def quiet_region_from_data(data: JsonValue) -> QuietRegion:
-    """Parse a deliberate-quiet piece: the inverse of `quiet_region_to_data`."""
-    fields = _exact_fields("deliberate quiet", data, QUIET_REGION_KEYS)
-    return QuietRegion(
-        cast("int", fields["channel"]),
-        cast("float", fields["start_s"]),
-        cast("float", fields["end_s"]),
-        cast("float | None", fields["start_beat"]),
-        cast("float | None", fields["end_beat"]),
-        cast("str", fields["layer"]),
-        cast("str", fields["text"]),
     )
 
 

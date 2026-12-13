@@ -116,6 +116,7 @@ class NamedEffect(Effect, Protocol):
 LEAD = TrackName("lead")
 BASS = TrackName("bass")
 NOTE = (Note(at=0, pitch=60, length=1, velocity=100),)
+TIMELINE = Song(120, (Track("lead", "fake", NOTE),)).graph().timeline
 
 
 def make_song(lead: str = "fake", bass: str = "fake:pad", *, gain: float = 0.0) -> Song:
@@ -285,7 +286,7 @@ def failed(result: SongResult) -> NotRendered:
 
 def test_node_of_an_unconfigured_instrument_is_unknown_sound() -> None:
     node = InstrumentNode("lead", sound="other", notes=NOTE)
-    result = resolve_node(node, {Identifier("fake"): make_instrument()})
+    result = resolve_node(node, {Identifier("fake"): make_instrument()}, timeline=TIMELINE)
     assert result == SoundFailure(
         SoundFailureStatus.UNKNOWN_SOUND, "no instrument 'other' in poser.toml"
     )
@@ -295,7 +296,7 @@ def test_sound_failure_passes_through_resolve_node() -> None:
     failure = SoundFailure(SoundFailureStatus.LOAD_FAILED, "the preset is corrupt")
     instrument = make_instrument(broken=FakeSound(sound_failure=failure))
     node = InstrumentNode("lead", sound="fake:broken", notes=NOTE)
-    result = resolve_node(node, {instrument.name: instrument})
+    result = resolve_node(node, {instrument.name: instrument}, timeline=TIMELINE)
     assert result is failure
 
 
@@ -306,7 +307,7 @@ def test_sound_key_changes_with_adapter_id_version_and_identity() -> None:
         instrument = FakeInstrument(
             "fake", {None: FakeSound(identity=identity)}, version, adapter_id
         )
-        resolved = resolve_node(node, {instrument.name: instrument})
+        resolved = resolve_node(node, {instrument.name: instrument}, timeline=TIMELINE)
         assert isinstance(resolved, ResolvedInstrument)
         assert resolved.sound_key == sound_key(adapter_id, version, identity)
         return resolved.sound_key

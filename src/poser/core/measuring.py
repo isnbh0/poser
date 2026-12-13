@@ -44,7 +44,7 @@ MAX_CHANNELS = 2
 DEFAULT_TOLERANCE_LU = 0.5
 HASH_CHUNK = 1 << 20
 LISTENING = "not_auditioned"
-NOTES: tuple[str, ...] = ("encoder lag and timestamp continuity are not measured",)
+NOTES: tuple[str, ...] = ("encoder delay and timestamp continuity are not measured",)
 
 
 class FileRefusedError(Exception):

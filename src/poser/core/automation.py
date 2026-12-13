@@ -10,8 +10,7 @@ changes past the end are dropped. The timeline's laws (strictly increasing point
 needs the timeline.
 
 The automation targets are `cc:<n>`, a MIDI controller from 0 to 119, whose values are integers
-from 0 to 127. Pan, effect parameters, and named instrument parameters are the next targets. Each
-needs its port (Mixer, Effect, Instrument) to accept a lane.
+from 0 to 127.
 
 A gain is a number of decibels or a gain lane, whose point values are decibels or `"off"`, silence.
 It is written in a `gain` field, never in `automation`. `breakpoints` resolves a lane's points to
@@ -171,8 +170,8 @@ type AutomationLike = Mapping[str, Sequence[Point] | Lane] | Mapping[Target, Seq
 
 
 def lane_value_problems(lane: Lane, where: str) -> list[str]:
-    """Check that every value of a lane suits its target, which is `cc:<n>` for now: an integer
-    from 0 to 127. A later target takes the target as a parameter."""
+    """Check that every value of a lane suits its target, which is `cc:<n>`: an integer
+    from 0 to 127."""
     return [
         f"{where}[{index}].value: must be an integer from 0 to {CONTROL_VALUE_MAX}, "
         f"got {point.value!r}"

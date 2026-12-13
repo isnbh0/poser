@@ -438,8 +438,9 @@ in all, and `render-song` and `export-song` print a line for each retry. A track
 the same moment in all three renders is kept, as starting late by design; `late_start` means every
 attempt started late, not all by the same amount, so the track left no stem. `timed_out` means the
 render made no progress within its limits, or ran past its overall limit; the detail says where
-the render stopped. A hung plugin times out on any machine. On a slow machine, `[render] patience` in `poser.toml` multiplies every limit:
-`patience = 3` allows three times as long.
+the render stopped. A hung plugin times out on any machine. On a slow machine,
+`[render] patience` in `poser.toml` multiplies every limit: `patience = 3` allows three times as
+long.
 
 Defects fail the analysis: `silent`, for a node or the mix; `clipping`, for mix samples beyond
 full scale; and `headroom`, for a mix `true_peak_dbtp` above -1 dBTP.
@@ -508,7 +509,7 @@ the loudness is within 1 LU of -14 LUFS and the true peak is at or below -1 dBTP
 target passed, or none was given, whatever the findings; 1 means a target failed; 2 means the
 arguments, the configuration, the song, or the file could not be used.
 
-The report does not measure encoder lag or timestamp continuity; `notes` says so, and a non-WAV
+The report does not measure encoder delay or timestamp continuity; `notes` says so, and a non-WAV
 decoder's section in the adapter reference says how its format's length can differ from the
 source.
 

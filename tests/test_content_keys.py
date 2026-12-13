@@ -34,7 +34,7 @@ from poser.core.analysis import (
     analyze_song,
 )
 from poser.core.automation import Lane, Point
-from poser.core.cache import StemRef, TrackInput, mix_key, record_key, unit_key
+from poser.core.cache import StemRef, TrackInput, record_key, unit_key
 from poser.core.graph import EffectNode, InstrumentNode, Wire
 from poser.core.jsonvalue import JsonValue
 from poser.core.loading import LoadedSong
@@ -167,33 +167,6 @@ RECORD_INPUTS = tuple[int, JsonValue, str | None, str, str]
 
 
 @pytest.mark.parametrize(
-    ("stem_keys", "more"),
-    [
-        ([KEY_A], ["c" * 64]),
-        ([KEY_A, "b" * 64], [KEY_A, "c" * 64]),
-        ([KEY_A], [KEY_A, "b" * 64]),
-    ],
-    ids=["one-of-one", "one-of-two", "count"],
-)
-def test_a_stem_key_is_part_of_a_mix_key(stem_keys: list[str], more: list[str]) -> None:
-    assert mix_key([0.0 for _ in stem_keys], stem_keys) != mix_key([0.0 for _ in more], more)
-
-
-def test_a_gain_and_its_order_are_part_of_a_mix_key() -> None:
-    keys = [KEY_A, "b" * 64]
-    flat = mix_key([0.0, -3.0], keys)
-    assert mix_key([0.0, -6.0], keys) != flat
-    assert mix_key([-3.0, 0.0], keys) != flat
-    # The caller normalizes, as the analysis does with `float(gain)`.
-    assert mix_key([0.0, -3.0], keys) == mix_key([float(0), -3.0], keys)
-
-
-def test_unchanged_mix_inputs_reproduce_one_mix_key() -> None:
-    keys = [KEY_A, "b" * 64]
-    assert mix_key([-3.0, 0.0], keys) == mix_key([-3.0, 0.0], keys)
-
-
-@pytest.mark.parametrize(
     ("left", "right"),
     [
         ((1, {}, KEY_A, "s", "n"), (2, {}, KEY_A, "s", "n")),
@@ -229,8 +202,6 @@ def test_a_record_key_refuses_an_unsound_input() -> None:
         keys_of(1, {}, "nope", "s", "n")
     with pytest.raises(ValueError, match="song_name"):
         keys_of(1, {}, KEY_A, "s", "")
-    with pytest.raises(ValueError, match="stem 0"):
-        mix_key([0.0], ["nope"])
 
 
 # The analysis: what each editable dimension moves.
@@ -415,6 +386,23 @@ def test_moving_the_window_start_keeps_unit_keys_and_changes_the_mix_key() -> No
     assert unit_keys_of(first) == unit_keys_of(second)
     keys = {NodeName("a"): KEY_A, NodeName("b"): "b" * 64}
     assert mix_key_of(first.graph(), keys) != mix_key_of(second.graph(), keys)
+
+
+def test_a_track_gain_and_its_order_are_part_of_the_mix_key() -> None:
+    def mix_of(first_gain: float, second_gain: float) -> str:
+        song = Song(
+            120,
+            (
+                Track("a", "fake", BAR, gain=first_gain),
+                Track("b", "fake", BAR, gain=second_gain),
+            ),
+        )
+        return mix_key_of(song.graph(), {NodeName("a"): KEY_A, NodeName("b"): "b" * 64})
+
+    flat = mix_of(0.0, -3.0)
+    assert mix_of(0.0, -6.0) != flat
+    assert mix_of(-3.0, 0.0) != flat
+    assert mix_of(0.0, -3.0) == flat
 
 
 # Gain lanes: a wire's lane keys the effect it feeds, by the samples the lane resolves to.

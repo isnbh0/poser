@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
-from pedalboard.io import ReadableAudioFile
+from pedalboard.io import ReadableAudioFile, WriteableAudioFile
 
 from poser.adapters.pedalboard import worker as pedalboard_worker
 from poser.adapters.pedalboard.formats import PRESET_FORMATS
@@ -58,6 +58,15 @@ def assert_mode(path: Path, mode: int) -> None:
     if sys.platform == "win32":
         expected = 0o666 if mode & stat.S_IWUSR else 0o444
     assert stat.S_IMODE(path.stat().st_mode) == expected
+
+
+def write_wav(path: Path, audio: np.ndarray, rate: int = SAMPLE_RATE) -> Path:
+    """Write float32 `audio` (channels by frames) to `path` as a 32-bit float WAV."""
+    with WriteableAudioFile(  # ty: ignore[no-matching-overload]
+        str(path), samplerate=rate, num_channels=audio.shape[0], bit_depth=32
+    ) as output:
+        output.write(audio.astype(np.float32))
+    return path
 
 
 def set_instrument_guide(config: Path, instrument: str, note: str) -> None:

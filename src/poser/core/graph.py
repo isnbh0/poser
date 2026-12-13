@@ -331,12 +331,7 @@ def clip_timing_problems(
 
 @dataclass(frozen=True, init=False)
 class AudioNode:
-    """A source node: audio files placed on the timeline as clips. Overlapping clips sum.
-
-    A source that runs an author's generator command and re-renders when the generator's inputs
-    change belongs beside this node kind. Its key would cover the command, the generator's
-    declared inputs, and its version, instead of a file hash.
-    """
+    """A source node: audio files placed on the timeline as clips. Overlapping clips sum."""
 
     kind: ClassVar[NodeKind] = "audio_track"
     name: str

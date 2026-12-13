@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import yaml
-from pedalboard.io import WriteableAudioFile
+from helpers import write_wav
 from workspaces import INSTRUMENTS, CommandWorkspace, make_workspace
 
 from poser.adapters.measuring import StandardMeasurer
@@ -37,14 +37,6 @@ def silence(audio: np.ndarray, start_s: float, end_s: float, *channels: int) -> 
     for channel in channels or range(audio.shape[0]):
         audio[channel, round(start_s * rate) : round(end_s * rate)] = 0.0
     return audio
-
-
-def write_wav(path: Path, audio: np.ndarray, rate: int = SAMPLE_RATE) -> Path:
-    with WriteableAudioFile(  # ty: ignore[no-matching-overload]
-        str(path), samplerate=rate, num_channels=audio.shape[0], bit_depth=32
-    ) as output:
-        output.write(audio.astype(np.float32))
-    return path
 
 
 def song_graph(window: dict[str, object] | None = None, **regions: object) -> Graph:
@@ -256,7 +248,7 @@ def test_the_command_prints_a_summary_and_json(
     assert data["dropout_candidates"][0]["channel"] == 0
     assert data["targets"] == []
     assert data["length_mismatch"] is None
-    assert any("encoder lag" in note for note in data["notes"])
+    assert any("encoder delay" in note for note in data["notes"])
 
 
 def test_the_command_writes_a_report_and_refuses_an_existing_one(

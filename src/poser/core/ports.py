@@ -761,7 +761,7 @@ class GroupRenderRequest:
     the feedback buffers in the job, and writes each member's whole output.
 
     Wires inside a cycle carry a scalar gain. A gain lane on such a wire would need the block
-    pass to read an envelope per block; the graph rejects one until a later phase adds that.
+    pass to read an envelope per block; the graph rejects one.
     """
 
     frames: int  # Every member's input, control, and output hold exactly this many frames.

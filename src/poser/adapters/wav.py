@@ -1,5 +1,6 @@
 """WAV files in the stem format, read and written through Pedalboard."""
 
+import os
 import re
 from collections.abc import Mapping
 from importlib.metadata import version
@@ -37,6 +38,27 @@ except ImportError as error:
     raise UnsupportedPlatformError(refusal) from error
 
 
+# Every WAV file holds at least a RIFF header (12 bytes), a `fmt ` chunk (24) and a `data` chunk
+# header (8) before its audio data.
+WAV_HEADER_BYTES = 44
+
+
+def audio_offset(path: Path) -> int:
+    """Where a WAV file's audio data starts, just past its `data` chunk header, found by walking
+    the RIFF chunks. A file whose chunks cannot be walked to a `data` chunk gives the smallest
+    header, `WAV_HEADER_BYTES`, and the reader judges the rest. Raises OSError."""
+    with path.open("rb") as file:
+        head = file.read(12)
+        if len(head) < 12 or head[:4] not in (b"RIFF", b"RF64") or head[8:] != b"WAVE":
+            return WAV_HEADER_BYTES
+        while len(chunk := file.read(8)) == 8:
+            if chunk[:4] == b"data":
+                return file.tell()
+            size = int.from_bytes(chunk[4:], "little")
+            file.seek(size + size % 2, os.SEEK_CUR)
+    return WAV_HEADER_BYTES
+
+
 class WavAudioFiles:
     """Stem-format audio as 32-bit float WAV files, written through the file-system facility's
     `write_file`."""
@@ -53,9 +75,10 @@ class WavAudioFiles:
         # truncated file would otherwise pass as quieter audio.
         try:
             size = path.stat().st_size
+            start = audio_offset(path)
         except OSError as error:
             raise AudioFileError(f"cannot read stem: {error}") from error
-        if size < frames * NUM_CHANNELS * STEM_BIT_DEPTH // 8:
+        if size < start + frames * NUM_CHANNELS * STEM_BIT_DEPTH // 8:
             raise AudioFileError("stem file is shorter than its audio data")
         try:
             # Pedalboard's stubs mark `__new__` as a classmethod, which ty cannot match to any
@@ -128,15 +151,16 @@ class WavDecoder:
 
 
 def check_complete(path: Path, source: ReadableAudioFile) -> None:
-    """Refuse a file that holds fewer bytes than its header's frame count needs.
+    """Refuse a file that ends before the audio data its header's frame count needs.
 
     The reader takes the frame count from the header and pads missing data with zeros, so a
-    truncated file would otherwise pass as complete audio. Raises ValueError.
+    truncated file would otherwise pass as complete audio. Raises ValueError or OSError.
     """
     match = re.search(r"(\d+)$", str(source.file_dtype))
     if match is None:
         return
-    needed = source.frames * source.num_channels * int(match.group(1)) // 8
+    data_bytes = source.frames * source.num_channels * int(match.group(1)) // 8
+    needed = audio_offset(path) + data_bytes
     if path.stat().st_size < needed:
         raise ValueError("file is shorter than its audio data")
 

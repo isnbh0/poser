@@ -6,7 +6,7 @@ keyed node's facets and the mix's. Comparing the facets of a node's current inpu
 baseline's names what changed, and a changed key always changes some facet, because the tables
 below cover every leaf and `facets` raises on one they do not.
 
-Rename tracking is deferred: a renamed node reads as `New`, and its old name as removed.
+A renamed node reads as `New`, and its old name as removed.
 """
 
 from collections.abc import Iterable, Iterator, Mapping

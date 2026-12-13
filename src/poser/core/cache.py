@@ -336,18 +336,6 @@ def mix_payload(mix_definition: JsonValue, stem_keys: Sequence[str]) -> JsonValu
     return {"kind": "mix", "format": _format(), "mix": mix_definition, "stems": keys}
 
 
-def mix_key(mix_definition: JsonValue, stem_keys: Sequence[str]) -> str:
-    """Return a mix's key: the digest of its definition and its stems' unit keys, in mix order.
-
-    The definition holds what the mix applies to the stems beyond their bytes: `faders`, one gain
-    in decibels per stem in mix order, normalized like a `StemRef`'s so `1` and `1.0` give one key,
-    and the `window_offset` and `window_frames` that cut every stem before mixing. The keys cover
-    the audio and the definition the faders and the cut, so the key covers every byte the mix
-    holds and nothing else: a node rename or a song comment changes no mix byte and no mix key.
-    """
-    return digest(mix_payload(mix_definition, stem_keys))
-
-
 def record_key(
     schema_version: int,
     analysis_definition: JsonValue,

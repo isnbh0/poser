@@ -139,10 +139,10 @@ def resolve_node(
     *,
     decoders: Sequence[AudioDecoder] = (),
     song_dir: Path = Path(),
-    timeline: Timeline | None = None,
+    timeline: Timeline,
 ) -> Resolution:
     """Resolve a node's sound, recipe, declared delay, or clip files, or return why it cannot be
-    used. An audio track node needs the graph's `timeline`, which places its clips in samples."""
+    used. The graph's `timeline` places an audio track node's clips in samples."""
     match node:
         case DelayNode():
             return ResolvedDelay(node.delay_samples)
@@ -151,8 +151,6 @@ def resolve_node(
         case InstrumentNode():
             return _resolve_track(node, instruments)
         case AudioNode():
-            if timeline is None:
-                raise ValueError(f"audio track {node.name!r} needs the graph's timeline")
             return _resolve_audio(node, decoders, song_dir, timeline)
 
 
@@ -212,7 +210,6 @@ def _resolve_audio(
         except AudioFileError as error:
             return UnusableClip(f"{subject}: {error}")
         if info.sample_rate != SAMPLE_RATE:
-            # A resampling decoder option is the follow-up.
             return UnusableClip(
                 f"{subject}: sample rate {info.sample_rate} Hz, expected {SAMPLE_RATE} Hz"
             )

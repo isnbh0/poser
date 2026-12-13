@@ -114,13 +114,6 @@ def performance_messages(
     caller passes one map for the whole performance. The core truncates same-pitch overlaps
     before this adapter sees them, since a `per_pitch` sound has one voice per MIDI note.
     Expressions are ignored: the adapter declares none.
-
-    MPE (one MIDI member channel per voice, carrying pitch bend, channel pressure, and CC74 for
-    timbre) would let MPE-capable plugins declare `per_note` and all three expressions. The MPE
-    specification sends each voice's initial bend, pressure, and CC74 on its channel before its
-    note-on, so the adapter would emit a voice's expressions at its note-on sample first, though
-    the core sorts them after the note-on. It needs a per-sound `mpe` option in `poser.toml` and
-    a test against an MPE-capable plugin.
     """
     messages: list[mido.Message] = []
     for event in events:

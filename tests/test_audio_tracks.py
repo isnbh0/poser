@@ -15,7 +15,7 @@ from fakes import (
     NpyAudioFiles,
     TempScratch,
 )
-from pedalboard.io import WriteableAudioFile
+from helpers import write_wav
 
 from poser.adapters.wav import WavDecoder
 from poser.core.analysis import AnalysisTools, analyze_song
@@ -42,14 +42,6 @@ from poser.core.timeline import Seconds, Window
 
 SONG_ID = SongId("songs/demo.yaml")
 LOOPS = NodeName("loops")
-
-
-def write_wav(path: Path, audio: np.ndarray, rate: int = SAMPLE_RATE) -> Path:
-    with WriteableAudioFile(  # ty: ignore[no-matching-overload]
-        str(path), samplerate=rate, num_channels=audio.shape[0], bit_depth=32
-    ) as output:
-        output.write(audio.astype(np.float32))
-    return path
 
 
 def ramp(frames: int = SAMPLE_RATE, channels: int = 2) -> np.ndarray:

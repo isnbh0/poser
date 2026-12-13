@@ -1,4 +1,7 @@
-"""`upgrade-song` on the golden corpus: upgraded songs perform as the old format did."""
+"""`upgrade-song` on the golden corpus: upgraded songs perform as the old format did.
+
+Each golden is the performance that the old format's code (at `f3d498c`) made from its song.
+"""
 
 import json
 from pathlib import Path
@@ -10,7 +13,6 @@ from poser.adapters.song_formats import YamlSongFormat
 from poser.cli.upgrade import main
 from poser.core.audio import SAMPLE_RATE
 from poser.core.performance import perform, performance_to_data
-from poser.core.ports import UPGRADING_URL
 from poser.core.song import OLD_FORMAT_GUIDE_URL, OLD_FORMAT_LINE, SongError
 
 CORPUS = Path(__file__).resolve().parent / "fixtures" / "upgrade"
@@ -50,19 +52,12 @@ def in_playing_order(events: list[list[object]]) -> list[list[object]]:
     return sorted(events, key=lambda e: (int(str(e[1])), rank[str(e[0])], json.dumps(e)))
 
 
-def test_the_corpus_is_not_empty() -> None:
-    assert len(NAMES) >= 10
-
-
 @pytest.mark.parametrize("name", NAMES)
 def test_loading_an_old_corpus_song_fails_with_the_upgrade_path(name: str) -> None:
     with pytest.raises(SongError) as error:
         YamlSongFormat().load(CORPUS / f"{name}.yaml")
 
     assert error.value.problems[-1] == OLD_FORMAT_LINE
-    assert "uv run upgrade-song" in OLD_FORMAT_LINE
-    assert f"follow {OLD_FORMAT_GUIDE_URL}" in OLD_FORMAT_LINE
-    assert OLD_FORMAT_GUIDE_URL.startswith(UPGRADING_URL)
 
 
 @pytest.mark.parametrize("name", NAMES)

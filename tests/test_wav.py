@@ -1,6 +1,7 @@
 """Tests of the WAV adapter, which reads and writes stem-format audio."""
 
 import os
+import struct
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -8,23 +9,21 @@ from typing import cast
 import numpy as np
 import pytest
 from contracts import check_audio_files_contract
-from helpers import assert_mode
+from helpers import assert_mode, write_wav
 from pedalboard.io import WriteableAudioFile
 
 from poser.adapters.filesystem import native
-from poser.adapters.wav import WavAudioFiles, WavDecoder, create_decoder
+from poser.adapters.wav import (
+    WAV_HEADER_BYTES,
+    WavAudioFiles,
+    WavDecoder,
+    audio_offset,
+    create_decoder,
+)
 from poser.core.audio import SAMPLE_RATE
 from poser.core.ports import AdapterContext, AudioFileError, AudioInfo, ConfigError
 
 FRAMES = 4800
-
-
-def write_wav(path: Path, audio: np.ndarray, rate: int = SAMPLE_RATE) -> Path:
-    with WriteableAudioFile(  # ty: ignore[no-matching-overload]
-        str(path), samplerate=rate, num_channels=audio.shape[0], bit_depth=32
-    ) as output:
-        output.write(audio.astype(np.float32))
-    return path
 
 
 def constant(value: float, frames: int = FRAMES, channels: int = 2) -> np.ndarray:
@@ -174,12 +173,79 @@ def test_the_wav_decoder_refuses_unreadable_files(tmp_path: Path) -> None:
             decoder.decode(path)
 
 
-def write_pcm16(path: Path, audio: np.ndarray) -> Path:
+def write_pcm(path: Path, audio: np.ndarray, bit_depth: int) -> Path:
     with WriteableAudioFile(  # ty: ignore[no-matching-overload]
-        str(path), samplerate=SAMPLE_RATE, num_channels=audio.shape[0], bit_depth=16
+        str(path), samplerate=SAMPLE_RATE, num_channels=audio.shape[0], bit_depth=bit_depth
     ) as output:
         output.write(audio.astype(np.float32))
     return path
+
+
+def write_pcm16(path: Path, audio: np.ndarray) -> Path:
+    return write_pcm(path, audio, 16)
+
+
+def minimal_wav(path: Path, bits: int, cut: int = 0) -> Path:
+    """Write a stereo WAV with the smallest header, 44 bytes, minus `cut` bytes from the end."""
+    data = bytes(FRAMES * 2 * bits // 8)
+    fmt = struct.pack(
+        "<HHIIHH",
+        3 if bits == 32 else 1,
+        2,
+        SAMPLE_RATE,
+        SAMPLE_RATE * 2 * bits // 8,
+        2 * bits // 8,
+        bits,
+    )
+    body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt
+    body += b"data" + struct.pack("<I", len(data)) + data
+    whole = b"RIFF" + struct.pack("<I", len(body)) + body
+    path.write_bytes(whole[: len(whole) - cut])
+    return path
+
+
+def test_the_wav_decoder_refuses_a_file_cut_by_fewer_bytes_than_its_header(
+    tmp_path: Path,
+) -> None:
+    complete = minimal_wav(tmp_path / "complete.wav", 24)
+    cut = minimal_wav(tmp_path / "cut.wav", 24, cut=40)
+
+    assert WavDecoder().probe(complete) == AudioInfo(SAMPLE_RATE, 2, FRAMES)
+    with pytest.raises(AudioFileError, match="shorter than its audio data"):
+        WavDecoder().probe(cut)
+    with pytest.raises(AudioFileError, match="shorter than its audio data"):
+        WavDecoder().decode(cut)
+
+
+def test_a_stem_cut_by_fewer_bytes_than_its_header_is_refused(tmp_path: Path) -> None:
+    files = WavAudioFiles(native())
+    complete = minimal_wav(tmp_path / "complete.wav", 32)
+    cut = minimal_wav(tmp_path / "cut.wav", 32, cut=40)
+
+    assert files.read(complete, FRAMES).samples.shape == (2, FRAMES)
+    with pytest.raises(AudioFileError, match="shorter than its audio data"):
+        files.read(cut, FRAMES)
+
+
+def test_a_file_with_a_padded_header_cut_by_a_few_bytes_is_refused(tmp_path: Path) -> None:
+    # Pedalboard writes a junk chunk before the audio data, so the header is longer than 44 bytes.
+    path = write_wav(tmp_path / "stem.wav", constant(0.1))
+    assert audio_offset(path) > WAV_HEADER_BYTES
+    path.write_bytes(path.read_bytes()[:-4])
+
+    with pytest.raises(AudioFileError, match="shorter than its audio data"):
+        WavAudioFiles(native()).read(path, FRAMES)
+    with pytest.raises(AudioFileError, match="shorter than its audio data"):
+        WavDecoder().probe(path)
+
+
+def test_a_file_whose_chunks_cannot_be_walked_is_held_to_the_smallest_header(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "odd.wav"
+    path.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+
+    assert audio_offset(path) == WAV_HEADER_BYTES
 
 
 @pytest.mark.parametrize("pcm16", [False, True], ids=["float32", "pcm16"])

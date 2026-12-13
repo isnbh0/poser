@@ -37,7 +37,6 @@ from poser.core.report import (
     dropout_candidates,
     level_spans,
     mix_defects,
-    quiet_region_from_data,
     quiet_region_to_data,
     record_report,
     region_levels,
@@ -793,11 +792,10 @@ def test_dropouts_are_computed_at_the_audio_rate() -> None:
     assert 22050 + 3528 - 44 < run.end <= 22050 + 3528
 
 
-def test_a_deliberate_quiet_piece_round_trips_through_its_data() -> None:
-    piece = QuietRegion(0, 1.0, 1.2, 2.0, 2.4, "parts", "rest")
-    data = quiet_region_to_data(piece)
+def test_a_deliberate_quiet_piece_names_its_layer_and_text_in_its_data() -> None:
+    data = quiet_region_to_data(QuietRegion(0, 1.0, 1.2, 2.0, 2.4, "parts", "rest"))
     assert data["layer"] == "parts"
-    assert quiet_region_from_data(data) == piece
+    assert data["text"] == "rest"
 
 
 def test_a_quiet_region_is_no_dropout_and_a_finding_must_not_run_backwards() -> None:
