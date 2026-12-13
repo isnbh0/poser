@@ -137,8 +137,8 @@ it.
 
 ## Measure compressed audio (optional)
 
-`measure-audio` reads WAV files out of the box. To measure MP4, M4A, AAC, MP3, FLAC, Ogg, or Opus
-files too, install [ffmpeg](https://ffmpeg.org/download.html), which provides `ffmpeg` and
+`measure-audio` and audio-track clips read WAV files out of the box. To read MP4, M4A, AAC, MP3,
+FLAC, Ogg, or Opus files too, install [ffmpeg](https://ffmpeg.org/download.html), which provides `ffmpeg` and
 `ffprobe` (`brew install ffmpeg` on macOS; `winget install --id Gyan.FFmpeg -e` on Windows; open
 a new PowerShell window afterwards so it finds them), and name both executables by absolute path
 in `poser.toml`. To find the paths:

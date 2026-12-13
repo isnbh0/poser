@@ -48,84 +48,6 @@ case-sensitive and search `.` and `songs`, respectively. PowerShell's `-Force` i
 files and folders in these searches. When there are no matches, `grep` exits with status 1, not a
 search error; the PowerShell pipeline instead succeeds with no output.
 
-## Note voices and truncations
-
-- **Symptom:** an adapter that builds or reads performances fails with `TypeError:
-  NoteOn.__init__() missing 1 required positional argument: 'velocity'` or `AttributeError:
-  'NoteOff' object has no attribute 'pitch'`; a `Performance` raises `ValueError: ... ends voice
-  60, which has no note-on before it` or `... ends voice 0, which already has a note-off`; a
-  script reading `render-song --json` or `report.json` meets a new `truncations` list; a script
-  reading `measurements` with a fixed key set meets the new `true_peak_dbtp` key; a mix newly
-  fails `headroom` on the same audio, since true peak sits at or above sample peak; a scsynth
-  sound fails to load with a message about its `expressions` table; or the first
-  `analyze-song` after upgrading measures a song again.
-  **Cause:** events changed shape, and the scsynth sidecar's `expressions` key is now validated:
-  it maps only `pressure` or `timbre` to parameter names other than `freq` and `gate`, with no
-  parameter shared between the two or with `cc`.
-  - `NoteOn(sample, pitch, velocity)` is now `NoteOn(sample, voice, pitch, velocity)`. Each
-    note-on starts a voice, numbered from 0 in note-on order.
-  - `NoteOff(sample, pitch)` is now `NoteOff(sample, voice)`, and names the voice it ends. A voice
-    has at most one note-off, and may have none.
-  - `Expression(sample, voice, kind, value)` is new. `bend` is semitones relative to the
-    note-on's pitch, and `pressure` and `timbre` run from 0 to 1. Each kind of a note with that
-    expression gets an event at the note's start sample with its first value. A sound receives
-    an event only if its `ResolvedSound.expressions` declares the kind; a track with a note
-    using an undeclared kind is skipped as `unsupported_expression`, so an adapter that declares
-    nothing never receives one.
-  - `ResolvedSound.voices` defaults to `Voices.PER_PITCH` (import `Voices` from
-    `poser.core.ports`). An adapter that declares nothing gets same-pitch overlaps truncated
-    before rendering: the earlier note ends where the later one starts, or is dropped when both
-    start together. Declare `Voices.PER_NOTE` to receive overlaps unchanged.
-  - Each truncation is reported in `render-song --json`, where every node has a `truncations`
-    list, and in the report's `truncations`, a key that every report from this version holds.
-  - Every `measurements` object, a node's and the mix's, holds a new `true_peak_dbtp`, measured
-    per ITU-R BS.1770-5 Annex 2, and `headroom` fires when the mix's `true_peak_dbtp` is above -1
-    dBTP, not its `peak_dbfs`.
-  - `integrated_lufs` values shift: loudness is measured at the file's own sample rate, trimmed to
-    whole 100 ms blocks, with mono counted as one channel.
-  - The mix entry holds `region_levels`, `marker_levels`, and `dropout_candidates`, which every
-    report from this version carries; the guide's "Reading the analysis" table defines them.
-  - The report's `spans` run to the window's end instead of the song's last beat. A final span
-    that ends at the window's end now appears in `spans`, and it may be partial. A span that
-    starts before the window starts at it.
-
-  - `render-song`'s table shows `CHANGES` where it showed `CACHED`, and its `--json` entries gain
-    `changes` and keep `cached`. A removed node's entry has `status` null, which the guide's
-    "Rendering" section describes. The guide's "Reading `changes`" lists the values and what each
-    means.
-  - Every keyed node of a report, and its `mix`, holds a new `inputs` key, its digests per cause.
-    A report without `inputs` does not parse, so a record of an older schema is no baseline, and
-    the first run after upgrading reads `?`.
-
-  Records carry schema version 6, which is part of every record key.
-
-  **Fix:** keep a voice map for the whole performance, not per call, and end the note its voice
-  started:
-
-  ```python
-  voices: dict[int, float] = {}  # Voice to pitch, for the whole performance.
-  for event in performance.events:
-      match event:
-          case NoteOn():
-              voices[event.voice] = event.pitch
-              start(event.sample, event.pitch, event.velocity)
-          case NoteOff():
-              end(event.sample, voices[event.voice])
-  ```
-
-  Raise the adapter's version so cached stems render again. The re-measure happens once per song.
-  If a scsynth sound's JSON already holds an unrelated `expressions` key, rename or remove it.
-
-## Gain lanes in reports and records
-
-- **Symptom:** a script reading `report.json` fails on a node's `gain`, or the first
-  `analyze-song` after upgrading measures a song again.
-  **Cause:** a node's `gain` is a number of decibels, or an object `{"lane": [...]}` holding a gain
-  lane's points. Records carry schema version 3, which is part of every record key, so a record
-  written under an earlier version is never reused.
-  **Fix:** handle both a number and an object when reading `gain`. The re-measure happens once per
-  song, and older records stay in `history/` unread.
-
 ## Song format: positions, markers, regions, automation
 
 - **Symptom:** a song fails to load with `This song uses the format before markers and
@@ -177,6 +99,7 @@ search error; the PowerShell pipeline instead succeeds with no output.
   | Before | Now |
   |---|---|
   | `Note(beat=...)` | `Note(at=...)` |
+  | `n.at + 4` or `n.length * 2` on a note | `at` and `length` are `Beats`, `Seconds`, or `FromMarker` values, not numbers: for a note placed in beats, write `Beats(n.at.value + 4)` and `Beats(n.length.value * 2)` |
   | `ControlChange(...)` in `cc=[...]` | `Point(...)` in `automation={"cc:74": [...]}`, one list per controller |
   | `Mark(beat, end, text)`, `Marks(...)`, `marks=` | `Region(start, end, text)`, `Regions(...)`, `regions=` |
   | `TrackNode`, `Graph.track_nodes` | `InstrumentNode`, `Graph.instrument_nodes` |
@@ -186,18 +109,88 @@ search error; the PowerShell pipeline instead succeeds with no output.
 
   A position is a number of beats, a duration such as `"250ms"` or `"1.5s"`, or a marker such as
   `"slam + 2"`. A song may add `markers`, a `window`, and a `preroll`; none is required, and the
-  guide's Songs section describes them. `notes()` takes `at` where it took `beat`. `swing`
-  accepts only positions in beats, and `humanize` may move a note before beat 0.
-
-  Scripts that read poser's output change too. `read-song --json` has `"regions"` where it had
-  `"marks"`, and its text headings read `<layer> regions`. `render-song --json` names each node's
-  result `"node"` where it had `"track"`, and its table header reads `NODE`. The report's node
-  `gain_db` is `gain`, and the node kind `"track"` is `"instrument_track"`. Stems cover the render
-  span, which holds the window and any preroll, while the mix and every delivered file hold
-  exactly the window. Unit keys change once, so every track renders again.
+  guide's Songs section describes them. `notes()` takes `at` where it took `beat`, and `swing`
+  accepts only positions in beats.
 
   Check that every song loads with the song loop at the top of this guide, which runs `read-song`
   on each.
+
+### Reports and records
+
+- **Symptom:** the first `analyze-song` after upgrading measures each song again, and `CHANGES`
+  reads `?`.
+  **Cause:** a record's key holds its schema, so a keyed record of an older schema is no
+  baseline and is never reused. It stays in `records/` until `prune-records` deletes it;
+  `history/` holds only records from before records were keyed by content.
+  **Fix:** nothing; the re-measure happens once per song.
+
+### Adapter errors
+
+- **Symptom:** an adapter that builds or reads performances fails with `TypeError:
+  NoteOn.__init__() missing 1 required positional argument: 'velocity'` or `AttributeError:
+  'NoteOff' object has no attribute 'pitch'`; a `Performance` raises `ValueError: ... ends voice
+  60, which has no note-on before it` or `... ends voice 0, which already has a note-off`; or a
+  scsynth sound fails to load with a message about its `expressions` table.
+  **Cause:** events changed shape, as the list below describes, and the scsynth sidecar's
+  `expressions` key is validated; see the [scsynth
+  README](../packages/poser-scsynth/README.md) for what it accepts. A sound whose JSON already
+  holds an unrelated `expressions` key must rename or remove it.
+  **Fix:** keep a voice map for the whole performance, not per call, and end the note its voice
+  started:
+
+  ```python
+  voices: dict[int, float] = {}  # Voice to pitch, for the whole performance.
+  for event in performance.events:
+      match event:
+          case NoteOn():
+              voices[event.voice] = event.pitch
+              start(event.sample, event.pitch, event.velocity)
+          case NoteOff():
+              end(event.sample, voices[event.voice])
+  ```
+
+  Raise the adapter's version so cached stems render again.
+
+### Scripts and adapters
+
+- Events: `NoteOn(sample, pitch, velocity)` is `NoteOn(sample, voice, pitch, velocity)`, and each
+  note-on starts a voice, numbered from 0 in note-on order. `NoteOff(sample, pitch)` is
+  `NoteOff(sample, voice)`, naming the voice it ends; a voice has at most one note-off, and may
+  have none.
+- `Expression(sample, voice, kind, value)` is new. `bend` is semitones relative to the note-on's
+  pitch, and `pressure` and `timbre` run from 0 to 1. Each kind of a note with that expression
+  gets an event at the note's start sample with its first value. A sound receives an event only
+  if its `ResolvedSound.expressions` declares the kind; a track with a note using an undeclared
+  kind is skipped as `unsupported_expression`.
+- `ResolvedSound.voices` defaults to `Voices.PER_PITCH` (import `Voices` from
+  `poser.core.ports`). An adapter that declares nothing gets same-pitch overlaps truncated before
+  rendering: the earlier note ends where the later one starts, or is dropped when both start
+  together. Declare `Voices.PER_NOTE` to receive overlaps unchanged.
+- `truncations`: every node in `render-song --json` has a `truncations` list, and every report
+  holds a top-level `truncations`.
+- `gain`: a node's `gain` is a number of decibels, or an object `{"lane": [...]}` holding a gain
+  lane's points; handle both. `gain_db` is `gain`, and the node kind `"track"` is
+  `"instrument_track"`.
+- `true_peak_dbtp`: every `measurements` object, a node's and the mix's, holds it, measured per
+  ITU-R BS.1770-5 Annex 2. `headroom` fires when the mix's `true_peak_dbtp` is above -1 dBTP, not
+  its `peak_dbfs`, so a mix can newly fail it on the same audio.
+- `integrated_lufs` values shift: loudness is measured at the file's own sample rate, trimmed to
+  whole 100 ms blocks, with mono counted as one channel.
+- The mix entry holds `region_levels`, `marker_levels`, and `dropout_candidates`; the guide's
+  "Reading the analysis" table defines them.
+- `spans` run to the window's end instead of the song's last beat. A final span that ends at the
+  window's end appears in `spans`, and it may be partial. A span that starts before the window
+  starts at it.
+- `inputs`: every keyed node of a report, and its `mix`, holds its digests per cause. A report
+  without `inputs` does not parse.
+- `render-song`'s table shows `CHANGES` where it showed `CACHED`, and its `--json` entries gain
+  `changes` and keep `cached`. A removed node's entry has `status` null. The guide's "Rendering"
+  section and "Reading `changes`" describe them.
+- `render-song --json` names each node's result `"node"` where it had `"track"`, and its table
+  header reads `NODE`. `read-song --json` has `"regions"` where it had `"marks"`, and its text
+  headings read `<layer> regions`.
+- Stems cover the render span, which holds the window and any preroll, while the mix and every
+  delivered file hold exactly the window. Unit keys change once, so every track renders again.
 
 ## Python pin
 

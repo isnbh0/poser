@@ -8,9 +8,6 @@ instrument notes. `update-guide` generates the studio's `POSER.md` from the core
 (`src/poser/scaffold/guide.md`), those instrument notes, and adapter reference, plus packaged
 advice when `[guidance] advice` is enabled.
 
-A studio whose songs predate a song-format change follows `docs/upgrading.md`; the old-format
-error names it and `uv run upgrade-song`.
-
 ## Layout
 
 - `src/poser/core/`: the models, the ports (`core/ports.py`), and the use cases, such as

@@ -37,9 +37,10 @@ GUIDE = """\
 ## The ffmpeg decoder
 
 The `ffmpeg` decoder reads `.mp4`, `.m4a`, `.aac`, `.mp3`, `.flac`, `.ogg`, and `.opus` files
-through the `ffmpeg` and `ffprobe` executables named in `poser.toml`. It decodes the file's first
-audio stream at the file's own sample rate and channel count, and its `decoder` definition in a
-measurement report holds the first line of `ffmpeg -version` and of `ffprobe -version`.
+through the `ffmpeg` and `ffprobe` executables named in `poser.toml`, for `measure-audio` and for
+audio-track clips. It decodes the file's first audio stream at the file's own sample rate and
+channel count, and its `decoder` definition in a measurement report holds the first line of
+`ffmpeg -version` and of `ffprobe -version`.
 
 A decoded MP3's length can differ from its source by the encoder's priming and padding, which is a
 likely cause of `length_mismatch`. A raw ADTS `.aac` file carries encoder priming samples that

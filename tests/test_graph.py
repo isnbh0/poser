@@ -467,9 +467,10 @@ def test_graph_past_the_song_limit_is_refused_with_the_song_rule() -> None:
     node = make_node(name="lead", notes=(Note(3600, 60, 1, 100),))
     with pytest.raises(GraphError) as raised:
         Graph(60, (node,))
-    assert raised.value.problems == [
-        "Graph: must render within 3600 seconds, but its render span is 3603 seconds"
-    ]
+    (problem,) = raised.value.problems
+    assert problem.startswith(
+        "Graph: must render within 3600 seconds, but its render span is 3603.000 seconds"
+    )
 
 
 def test_graph_ending_at_the_song_limit_builds() -> None:
@@ -486,8 +487,9 @@ def test_graph_expression_placement_errors_name_the_node_note() -> None:
     with pytest.raises(GraphError) as raised:
         Graph(120, (node,))
     note = "Graph.nodes[0].notes[0].expressions"
+    late = f"{note}.bend[1].at: must fall before the end of the note at beat 0, got 1; "
     assert raised.value.problems == [
-        f"{note}.bend[1].at: must fall before the end of the note at beat 0, got 1",
+        late + "a point that rounds onto the note's end sample is too late",
         f"{note}.bend[2].at: must be after the previous point at 1, got 0.5",
         f"{note}.pressure[0].shape: linear needs a later point to ramp to",
     ]

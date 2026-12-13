@@ -22,9 +22,7 @@ CI runs poser's tests on macOS and Windows x64, and its real-plugin and real-Sup
 Windows x64; on macOS those run locally. Windows on Arm is not supported, and poser refuses to run
 there even with x64 Python under emulation. Linux has the file-system support poser needs but is
 untested (see [Prerequisites](docs/setup.md#prerequisites)).
-To move an existing studio to a newer poser, follow [upgrading](docs/upgrading.md). It covers
-`upgrade-song`, which converts YAML songs to the current song format, and the steps for Python
-songs.
+To move an existing studio to a newer poser, follow [upgrading](docs/upgrading.md).
 
 Hear an example and get its source in the [showcase](docs/showcase.md).
 
@@ -154,6 +152,8 @@ instrument notes. The guide, `POSER.md`, is generated; run `uv run update-guide`
 - `uv run save-sound <instrument> <name> --description <text>`: open an instrument's window and
   save its state as a sound when a person closes the window, so agents can't use it.
 - `uv run update-guide`: write `POSER.md` from poser and `poser.toml`; `--check` only compares.
+- `uv run upgrade-song <song> [--check]`: rewrite a YAML song in the current song format; `--check`
+  writes nothing and exits 1 if the song needs upgrading.
 
 Commands that load a Python song (`render-song`, `analyze-song`, `export-song`, `piano-roll`,
 `read-song`, `measure-audio --song`) run its code; load only trusted songs.

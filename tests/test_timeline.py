@@ -357,7 +357,9 @@ def test_a_window_needs_at_least_one_sample() -> None:
 def test_the_render_span_is_at_most_the_longest_song() -> None:
     assert problems_of(window=Window(0, "3600s")) == []
     long = problems_of(window=Window(0, "3600.5s"))
-    assert long == ["Song: must render within 3600 seconds, but its render span is 3600 seconds"]
+    assert len(long) == 1
+    assert "render span is 3600.500 seconds" in long[0]
+    assert "declare a window" in long[0]
     assert problems_of(window=Window(0, "3600s"), preroll=Seconds(1))
     assert MAX_SONG_S == 3600
     assert problems_of(extents=(note_extent(Beats(0), Beats(MAX_SONG_S * 2)),))

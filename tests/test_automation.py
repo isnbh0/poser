@@ -341,3 +341,8 @@ def test_gain_points_do_not_move_the_render_span() -> None:
     without = Song(120, (Track("lead", "serum", (Note(0, 60, 1, 100),)),))
 
     assert with_lane.timeline.frames == without.timeline.frames
+
+
+def test_a_yaml_off_read_as_false_is_told_to_be_quoted() -> None:
+    with pytest.raises(SongError, match=r'YAML reads a bare off as false; write "off"'):
+        Point(0, False)

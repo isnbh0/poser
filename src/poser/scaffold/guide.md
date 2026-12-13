@@ -28,18 +28,18 @@ instrument fails as `unsupported_pitch`; poser's own adapters say which in their
 guide. Mark a track `pitched: false` when its pitches pick drums or other mapped sounds rather than
 notes; its pitches must then be whole, and it is left out of readings but sounds the same.
 The song renders from its render start to the end of its window, which must take at most 3600
-seconds. Without `window`, the window runs from 0 seconds to two seconds after the last note end or
-`cc:` automation point. Without `preroll`, the render starts at the earlier of the window's start
-and the earliest event, a `cc:` automation point included. With `preroll`, the render starts that long before
-the window. A note must start at or after the render start and before the window's end. Every
-delivered file holds the window only. Without `preroll`, moving the earliest event before the
-window moves the render start and changes every track's render inputs, so declare a `preroll` (and
-a `window`) to pin the keys against that edit.
+seconds. Without `window`, the window runs from 0 seconds to 2 seconds after the last note end,
+`cc:` automation point, or clip end, so a longer release may be cut off; a declared `window` ends
+exactly where it says. Without `preroll`, the render starts at the earlier of the window's start
+and the earliest event, a `cc:` automation point or clip included. With `preroll`, the render
+starts that long before the window. A note must start at or after the render start and before the
+window's end. Every delivered file holds the window only. Without `preroll`, moving the earliest
+event before the window moves the render start and changes every track's render inputs, so declare
+a `preroll` (and a `window`) to pin the keys against that edit.
 
-Every note plays on its own voice, ended by its own note-off. An instrument that sounds one voice
-per pitch cannot play two notes of one pitch at once, so, as DAWs' overlap removal does, when a
-later note of a pitch starts before an earlier one ends, the earlier note ends where the later one
-starts, and a note that starts with a later note of its pitch does not sound. A truncation never
+An instrument that sounds one voice per pitch cannot play two notes of one pitch at once, so when
+a later note of a pitch starts before an earlier one ends, the earlier note ends where the later
+one starts, and a note that starts with a later note of its pitch does not sound. A truncation never
 fails a render or an analysis: both `render-song` and `analyze-song` print a line for each one,
 including when the stem comes from the cache, `render-song --json` lists them under each node's
 `truncations`, and the report's `truncations` holds them. An instrument that sounds a voice per
@@ -99,13 +99,13 @@ its first value from the render start. In Python, write
 `automation={"cc:74": [Point(0, 20, "linear"), Point(8, 100)]}`.
 
 A track's `gain` may be a lane too, with the same points, written in the `gain` field and never as
-an `automation` target. Its values are decibels from -60 to 12, or `off` for silence; `off` is not
-a `cc:<n>` value. A lane holds its first value before its first point and its last after its last;
-a `linear` ramp between decibel values runs in decibels, and a ramp that touches `off` runs in
-amplitude, with `off` as 0. Unlike `cc:` points, gain points never move the render span; a lane
-holds its first and last values beyond its points. In Python, a `Track`'s or `Wire`'s `gain` takes
-`Lane((Point(...), ...))`, while `automation=` takes a mapping of plain point lists (a `Lane` is
-accepted there too).
+an `automation` target. Its values are decibels from -60 to 12, or `off` for silence, which YAML
+needs quoted (`"off"`) because it reads a bare `off` as false; `off` is not a `cc:<n>` value. A
+lane holds its first value before its first point and its last after its last; a `linear` ramp
+between decibel values runs in decibels, and a ramp that touches `off` runs in amplitude, with
+`off` as 0. Unlike `cc:` points, gain points never move the render span. In Python, a `Track`'s or
+`Wire`'s `gain` takes `Lane((Point(...), ...))`, while `automation=` takes a mapping of plain point
+lists (a `Lane` is accepted there too).
 
 A marker, a `window`, a `preroll`, an automation lane, and a gain lane in YAML:
 
@@ -121,7 +121,7 @@ tracks:
       - {at: "drop - 69ms", value: 0, shape: linear}
       - {at: drop, value: -9}
       - {at: "drop + 400ms", value: -9, shape: linear}
-      - {at: "drop + 1.2s", value: 0}
+      - {at: "drop + 1.2s", value: "off"}
     notes:
       - {at: drop, pitch: 60, length: 1, velocity: 100}
     automation:
@@ -129,6 +129,10 @@ tracks:
         - {at: "drop - 2", value: 20, shape: linear}
         - {at: "drop + 4", value: 100}
 ```
+
+In Python, the same song takes `markers=Markers({"drop": 16})`,
+`window=Window("drop - 4", "drop + 16")`, and `preroll="250ms"`. Each position or duration is a
+number of beats, a string such as `"250ms"`, or a `Beats`, `Seconds`, or `FromMarker` value.
 
 A note's `expressions` shape that one note while it sounds: `bend` moves its pitch by a number of
 semitones, and `pressure` and `timbre` are values from 0 to 1 that an instrument may map to its
@@ -165,7 +169,9 @@ In Python, after `from poser import ExpressionPoint, Note`, write
 ExpressionPoint(1, 2)]})`.
 
 In a position with an offset, `+` or `-` has a space on each side (`"slam - 69ms"`). A position may
-be negative, such as `-1` or `"-170ms"`, and a marker's value cannot refer to another marker.
+be negative, such as `-1` or `"-170ms"`, and a marker's value cannot refer to another marker. A
+pickup before 0 renders, but the default window starts at 0, so the mix and every delivered file
+silently leave it out; declare a `window` that starts before the pickup to hear it.
 
 Regions are the author's labels over spans of the timeline, in layers named for what they describe, such as
 `chords`, `key`, or `parts`. Regions in a layer are in order and do not overlap, and a gap means
@@ -198,7 +204,8 @@ Music helpers, from `poser`; their docstrings give the parameters:
 - `chord` — a chord's pitches (such as maj, min7, sus4), optionally inverted.
 - `notes` — notes from pitches at a position, together as a chord or `step` apart as a line.
 - `swing` — notes placed in beats with every off-beat moved later, for a swung feel.
-- `humanize` — notes with seeded, repeatable velocity and timing variation.
+- `humanize` — notes with seeded, repeatable velocity and timing variation; a note at or after
+  beat 0 never moves before it.
 - `transpose` — notes moved by an interval in semitones, any number; works on any pitch.
 - `transpose_degrees` — notes moved along a scale; refuses off-scale notes unless
   `off_scale="below"`.
@@ -234,13 +241,12 @@ applies to the whole clip, fades included.
 
 Files are read at 48000 Hz, mono or stereo; mono plays on both channels unchanged. A clip that
 starts before the render start is trimmed there, and one past the window's end is cut; a clip that
-ends at or before the render start, or starts at or after the window's end, is rejected. Clips
-count as events for the default window and render start. A clip's file is hashed when the song is
-planned, so changing one byte re-renders its track and moving the song directory does not. A file
-that is missing, is not WAV, is not 48 kHz mono or stereo, or is shorter than the clip needs skips
-the node as `unusable_clip`; one that changes between planning and rendering fails it as
-`clip_changed`. `adapters.decoders` in `poser.toml` lists the formats clips can use; the default is
-`wav`.
+ends at or before the render start, or starts at or after the window's end, is rejected. A clip's
+file is hashed when the song is planned, so changing one byte re-renders its track and moving the
+song directory does not. A file that is missing, truncated, has a suffix no configured decoder
+reads, is not 48 kHz mono or stereo, or is shorter than the clip needs skips the node as
+`unusable_clip`; one that changes between planning and rendering fails it as `clip_changed`.
+`adapters.decoders` in `poser.toml` lists the formats clips can use; the default is `wav`.
 
 `uv run bounce-node <song> <node> --output <file.wav>` renders the song, reusing stored units, and
 writes one node's audio as a 32-bit float WAV with the sidecar `<file>.json`. The sidecar holds
@@ -249,8 +255,7 @@ writes one node's audio as a 32-bit float WAV with the sidecar `<file>.json`. Th
 its duration `length_s`, `sample_rate`, `frames`, and the WAV's `wav_sha256`. The span is the
 window; `--span render` bounces the whole render span.
 
-A clip's `file` is relative to the song file with no `..`, so write the take inside the directory of
-the song that places it, then place it with the sidecar's times. For example,
+Write the take inside the song's directory, then place it with the sidecar's times. For example,
 `uv run bounce-node songs/gust.yaml room --output songs/takes/room.wav` gives a take that
 `songs/gust.yaml` places with `file: takes/room.wav`, `at: "<start_s>s"`, and
 `length: "<length_s>s"`. A clip with the same window plays the bounced audio back sample for
@@ -263,24 +268,19 @@ publishing.
 
 ## Rendering
 
-Core audio is stereo (2 channels) at 48000 Hz. Without a `window`, rendering adds a fixed 2
-seconds after the last note end or automation point, so longer releases may be cut off; a
-declared `window` ends exactly where it says.
+Core audio is stereo (2 channels) at 48000 Hz.
 
 `uv run render-song <song>` writes and prints a stem path per node, caching by inputs, so only
-changed nodes render. Inputs include tempo and the render span, so with no `window` lengthening
-the song re-renders every node, while a declared `window` (with a `preroll`) keeps unchanged
-tracks cached when another track's last note moves; changing a track re-renders its chain;
-node fader edits, number or lane, render nothing. A run that
-renders nothing also cleans nothing: it leaves the store as it finds it, so `latest` keeps
-naming the newest record. `--force` re-renders all nodes, and `--json` prints a
-machine-readable report.
+changed nodes render. Changing a track re-renders its chain; node fader edits, number or lane,
+render nothing. A run that renders nothing also cleans nothing: it leaves the store as it finds
+it, so `latest` keeps naming the newest record. `--force` re-renders all nodes, and `--json`
+prints a machine-readable report.
 
 The table's columns are `NODE`, `STATUS`, `CHANGES`, `PEAK DBFS`, and `STEM`. `CHANGES` compares
 each node's inputs with the baseline record (see "Reading `changes`"): `-` for unchanged, `new`,
 `?` where there is nothing to compare with, or the causes joined by `+`, such as `performance` or
 `upstream`; a node of the baseline the song no longer has gets a row reading `removed`. `--json`
-gives each entry `changes` (the `changes` row below lists its values) and still gives `cached`,
+gives each entry `changes` (the `changes` row below lists its values) and gives `cached`,
 whether the stem was already in the store. A removed node's entry has `status` null, so a script
 that reads `status` as a string must allow it. `render-song` shows every node's changes in its
 table and `--json`; `analyze-song` prints the mix's changes under its table, and each node's are
@@ -311,9 +311,6 @@ Exit codes, for both `render-song` and `analyze-song`:
 
 ## Reading the analysis
 
-`analyze-song`'s `GAIN DB` column shows a lane as `lane <min>..<max>` over its decibel points,
-with `off` spelled `off` when a point is silent.
-
 `uv run analyze-song <song> --json` mixes leaf stems with each leaf node's `gain` and prints
 the report, which names the files it wrote: the mix, and a spectrogram per node and for the mix.
 A complete analysis keeps one record under `records/`, addressed by a digest of what it holds —
@@ -331,6 +328,8 @@ tampering. An analysis that cannot complete keeps no record: its report is a `.t
 draft, swept by the next analysis. `latest` in the song's render directory links to the current
 record, present only when the newest complete analysis is the song's. Numbered `history/` records
 of older poser versions are kept as they are.
+
+`analyze-song`'s `GAIN DB` column shows a lane as `lane <min>..<max>` over its decibel points.
 
 The store cleans only what a run changed. A render or an analysis that publishes nothing skips
 its cleanup walks; an analysis sweeps drafts only, never stems. When a record publishes, every
@@ -398,7 +397,7 @@ from their names:
 | `span_dbfs` | RMS level of each entry of `spans` |
 | `region_levels` | The mix's levels over each region of each layer, in authored order: `layer`; `start` and `end`, the region's positions as authored, a number of beats or text such as `"2.5s"`; `text`; and `rms_dbfs` in dBFS, `true_peak_dbtp` in dBTP, and `integrated_lufs` in LUFS, rounded to 0.01 and measured over the part of the region inside the window. Digital silence reads -120 for `rms_dbfs` and `true_peak_dbtp`, not null. All three levels are null for a region wholly outside the window, and `integrated_lufs` is also null where the part inside is shorter than 400 ms or silent |
 | `marker_levels` | The mix's RMS level over 0.25 s either side of each marker, clipped to the window: `name` and `rms_dbfs` in dBFS, rounded to 0.01. Digital silence reads -120, not null; null means the marker's span lies wholly outside the window |
-| `dropout_candidates` | Stretches of the mix, per channel, that are silent where no `deliberate` region says they should be: `channel`, a 0-based index; `start_s` and `end_s`, seconds on the song's timeline; and `start_beat` and `end_beat`, numbers of beats. A candidate is a run of 10 ms RMS windows, at a 1 ms hop, all below -60 dBFS, that lasts at least 50 ms and does not include the window's first or last 10 ms window, since that is leading or trailing quiet. A `deliberate` region in any layer silences findings inside it, and a leftover piece of a run shorter than 50 ms is dropped. A candidate is a finding for a listener to audition, never a defect, and never fails the analysis. The thresholds are the `dropouts` and `markers` keys of the analysis definition, and changing one re-keys analysis |
+| `dropout_candidates` | Stretches of the mix, per channel, that are silent where no `deliberate` region says they should be: `channel`, a 0-based index; `start_s` and `end_s`, seconds on the song's timeline; and `start_beat` and `end_beat`, numbers of beats. A candidate is a run of 10 ms RMS windows, at a 1 ms hop, all below -60 dBFS, that lasts at least 50 ms and does not include the window's first or last 10 ms window, since that is leading or trailing quiet. A `deliberate` region in any layer silences findings inside it, and a leftover piece of a run shorter than 50 ms is dropped. A candidate is a finding for a listener to audition, never a defect, and never fails the analysis |
 | `truncations` | The report's top-level list of notes the plan ended early because a later note of the same pitch starts first, on an instrument that sounds one voice per pitch. Each finding has `node`, `pitch`, `at` (where the earlier note starts: a number of beats, or a position text such as `"2.5s"`), `cut_at` (where the later note starts, in the same form; equal to `at` when the earlier note is dropped because both start together), `samples_removed` (the length of sound cut from the earlier note), and `expressions_removed` (the earlier note's expression events, its bend, pressure, and timbre changes, that fall after the cut and are dropped). A finding never fails the analysis |
 | `inputs` | A keyed node's or the mix's digests, one per cause, over the parts of its inputs that cause owns; a plan failure has none |
 | `changes` | What changed since the baseline, in a run's output only: `"unchanged"`, `"new"` (the baseline holds no node of this name), `"no_baseline"` (no readable baseline, or the node had no key then), a sorted list of causes, `"removed"` (`render-song --json` only: a node of the baseline the song lacks), or null for a node with no key. `report.json` holds `inputs` and no `changes`, because a record is reused whatever came before it |
@@ -411,18 +410,18 @@ before its `gain`; mix measurements include leaf faders.
 
 Reading `changes`: each cause names a part of the inputs that differs from the baseline. The
 baseline is the record `latest` names when the run opens or, when `latest` is absent because a
-render cleared it, the most recently written record; a render therefore does not hide what an
-earlier analysis recorded. The answer is `?` for the first run with no records, a baseline report
-of an older schema, or a node the baseline never planned. `performance` is the notes,
-controllers, and expressions a track plays, and `sound` the sound or recipe. `clips` is an audio
-track's clips, `delay` a delay's length, and `routing` a cycle group's member names, kinds, and
-wires. `upstream` means a stem feeding the node changed (its key or index), so a node downstream
-of an edit reads `upstream` while the edited node names its own cause, and `wire_gain` is the gain
-on a wire, number or lane. `span` is the stem length, the render window, or, for the mix, the
-window's cut. Without a `window`, the song's end sets every node's length, so moving its last
-note changes `span` on every node. `format` is the render format. `stems` and `fader` are the
-mix's: its leaf stems and the leaf faders. A node whose key is unchanged reads `unchanged` and
-need not be listened to again; a fader edit changes no node, only the mix's `fader`.
+render cleared it or names a record that is gone, the newest record, where reusing a record makes
+it the newest; a render therefore does not hide what an earlier analysis recorded. The answer is
+`?` for the first run with no records, a baseline report of an older schema, or a node the
+baseline never planned. `performance` is the notes, controllers, and expressions a track plays,
+and `sound` the sound or recipe. `clips` is an audio track's clips, `delay` a delay's length, and
+`routing` a cycle group's member names, kinds, and wires. `upstream` means a stem feeding the node
+changed (its key or index), so a node downstream of an edit reads `upstream` while the edited node
+names its own cause, and `wire_gain` is the gain on a wire, number or lane. `span` is the stem
+length, which the song's end sets without a `window`, the render window, or, for the mix, the
+window's cut. `format` is the render format. `stems` and `fader` are the mix's: its leaf stems and
+the leaf faders. A node whose key is unchanged reads `unchanged` and need not be listened to
+again; a fader edit changes no node, only the mix's `fader`.
 
 The bands are `sub` 20–60 Hz, `bass` 60–250 Hz, `low_mid` 250–500 Hz, `mid` 500–2000 Hz,
 `high_mid` 2000–6000 Hz, and `high` 6000–20000 Hz.
@@ -430,16 +429,16 @@ The bands are `sub` 20–60 Hz, `bass` 60–250 Hz, `low_mid` 250–500 Hz, `mid
 Track statuses from `render-song`: `rendered`, `silent`, `unknown_sound`, `load_failed`, `crashed`,
 `timed_out`, `late_start`, `unsupported_pitch`, which means the track has a fractional pitch and its
 instrument plays only whole pitches, `unsupported_expression`, which means a note has an expression
-its sound does not honor, `unusable_clip`, which means a clip's file is missing, is not
-48 kHz mono or stereo, or is shorter than the clip needs, `clip_changed`, which means a clip's file
-changed after the plan read it, and `upstream_failed`, which means the node was
-skipped because an upstream node did not render. A track whose sound begins more than 0.1 s after
-its first note is rendered again, up to three times in all, and `render-song` and `export-song`
-print a line for each retry. A track that starts at the same moment in all three renders is kept, as
-starting late by design; `late_start` means every attempt started late, not all by the same amount,
-so the track left no stem. `timed_out` means the render made no progress within its limits, or ran
-past its overall limit; the detail says where the render stopped. A hung plugin times
-out on any machine. On a slow machine, `[render] patience` in `poser.toml` multiplies every limit:
+its sound does not honor, `unusable_clip`, which means a clip's file is missing, truncated, has a
+suffix no configured decoder reads, is not 48 kHz mono or stereo, or is shorter than the clip
+needs, `clip_changed`, which means a clip's file changed after the plan read it, and
+`upstream_failed`, which means the node was skipped because an upstream node did not render. A
+track whose sound begins more than 0.1 s after its first note is rendered again, up to three times
+in all, and `render-song` and `export-song` print a line for each retry. A track that starts at
+the same moment in all three renders is kept, as starting late by design; `late_start` means every
+attempt started late, not all by the same amount, so the track left no stem. `timed_out` means the
+render made no progress within its limits, or ran past its overall limit; the detail says where
+the render stopped. A hung plugin times out on any machine. On a slow machine, `[render] patience` in `poser.toml` multiplies every limit:
 `patience = 3` allows three times as long.
 
 Defects fail the analysis: `silent`, for a node or the mix; `clipping`, for mix samples beyond
@@ -464,10 +463,9 @@ on success. Choose a destination that does not exist yet, neither lies inside no
 render store (`renders/` by default), and contains neither `POSER.md` nor the song's inputs
 (the song, its includes, its clip files, `poser.toml`, and `uv.lock`). Repeat
 `--include <source-relative-file>` for declared local source dependencies;
-`uv run export-song --help` lists the other options. Export publishes only an analysis without
-defects, so a mix over the true-peak ceiling (`headroom`) fails it.
-Exit code 0 means published; 3 means another run holds the song's lock, so wait and rerun;
-any other code means nothing was published, and the message says why. The manifest records
+`uv run export-song --help` lists the other options. Exit code 0 means published; 3 means
+another run holds the song's lock, so wait and rerun; any other code means nothing was
+published, and the message says why. The manifest records
 `listening: "not_auditioned"`; report any actual audition separately. See the
 [export contract](https://github.com/isnbh0/poser/blob/main/docs/setup.md#export-contract)
 for manifest details, portability, and reproducibility limits.
@@ -478,8 +476,8 @@ for manifest details, portability, and reproducibility limits.
 delivery or a bounce, with the same measurer as `analyze-song`. Each configured decoder claims
 suffixes and reads those files at the file's own sample rate. The command refuses a suffix no
 decoder claims, naming the suffixes that are readable, a file with no audio, and a file with more
-than 2 channels, naming the count. Other formats need a decoder adapter in `poser.toml`; the
-adapter reference in this file lists what is configured. The report holds
+than 2 channels, naming the count. Other formats need a decoder adapter in `poser.toml`; each
+non-WAV decoder has a section in the adapter reference. The report holds
 `sha256`, the SHA-256 of the file's bytes; `frames`, `sample_rate`, `channels`, and `decoder`, the
 decoder's definition; `measurements`; `region_levels` and `marker_levels`; `dropout_candidates`;
 `deliberate_quiet`; `targets`; `length_mismatch`; `notes`; and `listening`, always
@@ -493,11 +491,11 @@ file and clipped to it, with null levels for a span wholly outside it. Findings 
 timeline, with beats. `length_mismatch` compares the file's length with the song window's at the
 file's rate: it is `{"file_frames", "window_frames"}` when they differ and null otherwise. It never
 changes the exit code, and a small difference is often priming or padding in a lossy format.
-Without `--song`,
-`region_levels` and `marker_levels` are empty, findings are in seconds from the file's first
-sample, and their beats are null. Dropout candidates and `deliberate_quiet` follow the rules of
-the `dropout_candidates` row above, in the file's samples; a `deliberate` region silences them only
-with `--song`.
+Without `--song`, `region_levels` and `marker_levels` are empty, findings are in seconds from the
+file's first sample, and their beats are null. `dropout_candidates` follow the rules of the row
+above, in the file's samples. `deliberate_quiet` lists the quiet runs inside a `deliberate`
+region, each with that region's `layer` and `text`: a `deliberate` region's quiet is reported
+there instead of as a dropout, and only with `--song`.
 
 Targets turn the measurements into an exit code. `--target-lufs <LUFS>` passes when the integrated
 loudness is within `--tolerance-lu` of it (0.5 by default), and fails outside it or when the file
@@ -510,9 +508,9 @@ the loudness is within 1 LU of -14 LUFS and the true peak is at or below -1 dBTP
 target passed, or none was given, whatever the findings; 1 means a target failed; 2 means the
 arguments, the configuration, the song, or the file could not be used.
 
-The numbers say nothing about how the file sounds: `listening` is `"not_auditioned"`. The report
-does not measure encoder delay or timestamp continuity; `notes` says so, and a decoder's entry in
-the adapter reference says how its format's length can differ from the source.
+The report does not measure encoder lag or timestamp continuity; `notes` says so, and a non-WAV
+decoder's section in the adapter reference says how its format's length can differ from the
+source.
 
 ## Routing
 
@@ -685,9 +683,7 @@ pins them.
 - `uv run update-guide`: rewrite `POSER.md` after `poser.toml` changes; `--check` compares it.
   To upgrade poser, follow https://github.com/isnbh0/poser/blob/main/docs/upgrading.md.
 - `uv run upgrade-song <file> [<file> ...]`: rewrite a YAML song in the current format, keeping its
-  comments; `--check` writes nothing and exits 1 when a file needs upgrading. A song that fails
-  to load with the upgrade message follows "Song format: positions, markers, regions, automation"
-  in that same upgrading guide, which also covers Python songs.
+  comments; `--check` writes nothing and exits 1 when a file needs upgrading.
 - `uv run save-sound`: do not run it. It opens an instrument's window and waits for a person to
   close it, so it is for owners only, and only on instruments that support capture.
 

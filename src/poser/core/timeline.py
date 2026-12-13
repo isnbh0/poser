@@ -563,7 +563,9 @@ def timeline_problems(
         subject = where or "song"
         message = (
             f"{subject}: must render within {MAX_SONG_S:.0f} seconds, "
-            f"but its render span is {length:.0f} seconds"
+            f"but its render span is {length:.3f} seconds; the span runs from the earliest note "
+            "or clip, or the preroll before the window, to the window's end or the last event's "
+            "end plus a tail, so shorten or move events, or declare a window"
         )
         return [message]
     window_frames = abs_sample(_seconds(bpm, span.window_end)) - abs_sample(

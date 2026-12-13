@@ -136,7 +136,12 @@ def point_problems(values: Mapping[str, object], where: str) -> list[str]:
     if "at" in values and (problem := position_problem(values["at"], f"{where}.at")):
         problems.append(problem)
     if "value" in values and not (is_number(values["value"]) or values["value"] == OFF):
-        problems.append(f"{where}.value: must be a number or {OFF!r}, got {values['value']!r}")
+        hint = (
+            f'; YAML reads a bare off as false; write "{OFF}"' if values["value"] is False else ""
+        )
+        problems.append(
+            f"{where}.value: must be a number or {OFF!r}, got {values['value']!r}{hint}"
+        )
     if "shape" in values and not is_shape(values["shape"]):
         problems.append(f"{where}.shape: must be step or linear, got {values['shape']!r}")
     return problems
@@ -331,7 +336,8 @@ def expression_placement_problems(
                 )
                 problems += [
                     f"{where}.expressions.{kind}[{number}].at: must fall before the end of the "
-                    f"note at {position_text(note.at)}, got {duration_to_data(point.at)!r}"
+                    f"note at {position_text(note.at)}, got {duration_to_data(point.at)!r}; "
+                    "a point that rounds onto the note's end sample is too late"
                     for number, point in enumerate(points)
                     if timeline.sample(timeline.end(note.at, point.at)) >= end
                 ]

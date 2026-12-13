@@ -1208,3 +1208,14 @@ def test_a_python_note_rejects_an_expression_out_of_its_kinds_range() -> None:
         Note(0, 60, 1, 100, expressions={"pressure": [ExpressionPoint(0, 1.5)]})
     with pytest.raises(SongError, match="value"):
         ExpressionPoint(0, float("nan"))
+
+
+def test_an_expression_point_that_rounds_onto_the_note_end_says_so() -> None:
+    note = {
+        **valid_note(),
+        "length": "500ms",
+        "expressions": {"bend": [{"at": "499.999ms", "value": 0}]},
+    }
+    track = {**valid_track(), "notes": [note]}
+    with pytest.raises(SongError, match=r"rounds onto the note's end sample"):
+        parse_song({"bpm": 120, "tracks": [track]})

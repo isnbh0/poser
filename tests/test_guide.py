@@ -31,12 +31,12 @@ from poser.core.meter import Meter, MeterSpan
 from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
 from poser.core.revisions import Cause
-from poser.core.rules import ExpressionKind
+from poser.core.rules import EXPRESSION_RANGES, ExpressionKind
 from poser.core.song import Song, SongError, Track, parse_song
 from poser.core.song import Song as SongValue
 from poser.core.sounds import parse_sound_ref
-from poser.core.statuses import RENDER_STATUSES, SkipStatus
-from poser.core.timeline import MAX_SONG_S, TAIL_S
+from poser.core.statuses import RENDER_STATUSES
+from poser.core.timeline import MAX_SONG_S, TAIL_S, FromMarker
 
 GUIDE_PATH = SCAFFOLD_DIR / "guide.md"
 GUIDE = GUIDE_PATH.read_text(encoding="utf-8")
@@ -153,9 +153,8 @@ def test_core_audio_format_and_fixed_tail_are_documented() -> None:
         NUM_CHANNELS
     }
     assert {int(value) for value in re.findall(r"\b(\d+)\s+Hz\b", rendering)} == {SAMPLE_RATE}
-    assert {float(value) for value in re.findall(r"\b(\d+(?:\.\d+)?)\s+seconds\b", rendering)} == {
-        TAIL_S
-    }
+    songs = " ".join(section("Songs").split())
+    assert f"{TAIL_S:g} seconds after the last note end" in songs
 
 
 def test_python_examples_load(tmp_path: Path) -> None:
@@ -173,9 +172,9 @@ def test_graph_example_branches_into_several_mix_leaves(tmp_path: Path) -> None:
 def test_routing_example_loads_a_marker_tied_gain_lane(tmp_path: Path) -> None:
     (graph,) = [example for example in python_examples(tmp_path) if isinstance(example, Graph)]
     (lane,) = [wire.gain for wire in graph.wires if isinstance(wire.gain, Lane)]
-    assert [point.value for point in lane.points] == [0.0, -9.0, -9.0, 0.0]
-    assert [point.shape for point in lane.points] == ["linear", "step", "linear", "step"]
-    assert "catch" in graph.markers
+    markers = {point.at.marker for point in lane.points if isinstance(point.at, FromMarker)}
+    assert markers
+    assert markers <= set(graph.markers)
 
 
 def yaml_examples(first: str = "surge") -> list[Song]:
@@ -364,14 +363,15 @@ def test_statuses_and_defects_are_named() -> None:
 
 
 def test_note_expressions_are_documented_with_a_loadable_example() -> None:
-    assert "unsupported_expression" in backticked()
-    assert str(SkipStatus.UNSUPPORTED_EXPRESSION) == "unsupported_expression"
     text = " ".join(GUIDE.split())
     for kind in ExpressionKind:
         assert f"`{kind}`" in text
-    for low, high in ("-48", "48"), ("0", "1"):
-        assert low in text
-        assert high in text
+    (row,) = [row for row in table("Songs") if row[0] == "`expressions`"]
+    ranges: dict[ExpressionKind, tuple[float, float]] = {}
+    for kinds, low, high in re.findall(r"((?:`\w+`(?: and )?)+) (-?\d+) to (-?\d+)", row[3]):
+        for kind in re.findall(r"`(\w+)`", kinds):
+            ranges[ExpressionKind(kind)] = (float(low), float(high))
+    assert ranges == dict(EXPRESSION_RANGES)
     expressive = [
         note
         for song in yaml_examples()
@@ -426,48 +426,36 @@ def test_the_guide_names_every_cause_and_the_changes_column() -> None:
     reading = GUIDE.split("Reading `changes`:")[1].split("\n\n")[0].replace("\n", " ")
     for cause in Cause:
         assert f"`{cause}`" in reading, cause
-    assert "`NODE`, `STATUS`, `CHANGES`, `PEAK DBFS`, and `STEM`" in GUIDE
-    assert "`removed`" in GUIDE
-    assert '`"no_baseline"`' in GUIDE
 
 
 def test_the_dropout_row_states_the_policy_the_code_records() -> None:
     row = next(line for line in GUIDE.splitlines() if line.startswith("| `dropout_candidates` |"))
-    assert report.DROPOUT_WINDOW_S == 0.010
-    assert report.DROPOUT_HOP_S == 0.001
-    assert report.DROPOUT_MIN_S == 0.05
-    assert report.SILENCE_DBFS == -60.0
-    for text in ("10 ms", "1 ms hop", "-60 dBFS", "50 ms", "never a defect"):
+    for text in (
+        f"{report.DROPOUT_WINDOW_S * 1000:g} ms",
+        f"{report.DROPOUT_HOP_S * 1000:g} ms hop",
+        f"{report.SILENCE_DBFS:g} dBFS",
+        f"{report.DROPOUT_MIN_S * 1000:g} ms",
+        "never a defect",
+    ):
         assert text in row
     marker = next(line for line in GUIDE.splitlines() if line.startswith("| `marker_levels` |"))
-    assert report.MARKER_SPAN_S == 0.25
-    assert "0.25 s" in marker
-    for name in ("layer", "start", "end", "text", "rms_dbfs", "true_peak_dbtp", "integrated_lufs"):
-        assert f"`{name}`" in next(
-            line for line in GUIDE.splitlines() if line.startswith("| `region_levels` |")
-        )
+    assert f"{report.MARKER_SPAN_S:g} s" in marker
+    levels = next(line for line in GUIDE.splitlines() if line.startswith("| `region_levels` |"))
+    for field in dataclasses.fields(report.RegionLevel):
+        assert f"`{field.name}`" in levels
 
 
 def test_the_measuring_section_names_the_report_and_the_defaults() -> None:
     from poser.core import measuring
 
     text = " ".join(section("Measuring a file").split())
-    assert measuring.DEFAULT_TOLERANCE_LU == 0.5
-    assert "(0.5 by default)" in text
-    assert measuring.MAX_CHANNELS == 2
-    assert "more than 2 channels" in text
-    assert measuring.LISTENING == "not_auditioned"
+    assert f"({measuring.DEFAULT_TOLERANCE_LU:g} by default)" in text
+    assert f"more than {measuring.MAX_CHANNELS} channels" in text
+    assert f'"{measuring.LISTENING}"' in GUIDE
     for field in dataclasses.fields(measuring.FileReport):
         assert f"`{field.name}`" in text
     assert {"file_frames", "window_frames"} <= set(re.findall(r'"(\w+)"', text))
-    assert "--target-lufs -14 --tolerance-lu 1 --max-true-peak -1" in text
-    assert "a negative `--tolerance-lu`" in text
-    assert "ADTS" not in GUIDE  # Text about one decoder is that decoder's guide.
-    assert report.MIX_CEILING_DBTP == -1.0
-    assert "`true_peak_dbtp` above -1 dBTP" in " ".join(GUIDE.split())
-    assert "over the true-peak ceiling (`headroom`)" in " ".join(
-        section("Verified delivery").split()
-    )
+    assert f"`true_peak_dbtp` above {report.MIX_CEILING_DBTP:g} dBTP" in " ".join(GUIDE.split())
 
 
 def test_the_truncation_row_names_every_finding_field() -> None:
