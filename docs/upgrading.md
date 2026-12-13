@@ -54,7 +54,9 @@ search error; the PowerShell pipeline instead succeeds with no output.
   NoteOn.__init__() missing 1 required positional argument: 'velocity'` or `AttributeError:
   'NoteOff' object has no attribute 'pitch'`; a `Performance` raises `ValueError: ... ends voice
   60, which has no note-on before it` or `... ends voice 0, which already has a note-off`; a
-  script reading `render-song --json` or `report.json` meets a new `truncations` list; a scsynth
+  script reading `render-song --json` or `report.json` meets a new `truncations` list; a script
+  reading `measurements` with a fixed key set meets the new `true_peak_dbtp` key; a mix newly
+  fails `headroom` on the same audio, since true peak sits at or above sample peak; a scsynth
   sound fails to load with a message about its `expressions` table; or the first
   `analyze-song` after upgrading measures a song again.
   **Cause:** events changed shape, and the scsynth sidecar's `expressions` key is now validated:
@@ -76,7 +78,19 @@ search error; the PowerShell pipeline instead succeeds with no output.
     start together. Declare `Voices.PER_NOTE` to receive overlaps unchanged.
   - Each truncation is reported in `render-song --json`, where every node has a `truncations`
     list, and in the report's `truncations`, a key that every report from this version holds.
-  Records carry schema version 4, which is part of every record key.
+  - Every `measurements` object, a node's and the mix's, holds a new `true_peak_dbtp`, measured
+    per ITU-R BS.1770-5 Annex 2, and `headroom` fires when the mix's `true_peak_dbtp` is above -1
+    dBTP, not its `peak_dbfs`.
+  - `integrated_lufs` values shift: loudness is measured at the file's own sample rate, trimmed to
+    whole 100 ms blocks, with mono counted as one channel.
+  - The mix entry holds `region_levels`, `marker_levels`, and `dropout_candidates`, which every
+    report from this version carries; the guide's "Reading the analysis" table defines them.
+  - The report's `spans` run to the window's end instead of the song's last beat. A final span
+    that ends at the window's end now appears in `spans`, and it may be partial. A span that
+    starts before the window starts at it.
+
+  Records carry schema version 5, which is part of every record key.
+
   **Fix:** keep a voice map for the whole performance, not per call, and end the note its voice
   started:
 
@@ -91,9 +105,8 @@ search error; the PowerShell pipeline instead succeeds with no output.
               end(event.sample, voices[event.voice])
   ```
 
-  Raise the adapter's version so cached stems render again. Read `truncations` as a list that is
-  always present; the re-measure happens once per song. If a scsynth sound's JSON already holds an
-  unrelated `expressions` key, rename or remove it.
+  Raise the adapter's version so cached stems render again. The re-measure happens once per song.
+  If a scsynth sound's JSON already holds an unrelated `expressions` key, rename or remove it.
 
 ## Gain lanes in reports and records
 

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import cast, override
 
+import numpy as np
 import pytest
 from contracts import (
     check_audio_files_contract,
@@ -170,8 +171,10 @@ class BandlessMeasurer:
     def definition(self) -> object:
         return {"name": "bandless", "versions": {}}
 
-    def measure(self, audio: Audio) -> Levels:
-        assert audio.frames
+    def measure(
+        self, samples: np.ndarray, sample_rate: int, spans: Sequence[tuple[int, int]]
+    ) -> Levels:
+        assert samples.shape[1]
         return cast("Levels", BandlessLevels())
 
 

@@ -6,9 +6,10 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from poser.core.audio import SAMPLE_RATE
+from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS
 from poser.core.jsonvalue import JsonValue
 from poser.core.meter import Meter, MeterSpan
+from poser.core.regions import Region
 from poser.core.report import (
     ANALYSIS_STATUSES,
     BANDS,
@@ -16,19 +17,30 @@ from poser.core.report import (
     AnalyzedNode,
     CompleteReport,
     Defect,
+    DeliberateSpan,
+    Dropout,
     IncompleteReport,
     LevelSpan,
+    MarkerLevel,
     MeasuredNode,
     Measurements,
     MixReport,
+    PlacedRegion,
+    QuietRegion,
     RecordReport,
+    RegionLevel,
     Report,
+    SpanLevels,
     TruncationFinding,
     UnplannedNode,
     UnrenderedNode,
+    dropout_candidates,
     level_spans,
     mix_defects,
+    quiet_region_from_data,
+    quiet_region_to_data,
     record_report,
+    region_levels,
     report_failed,
     report_from_data,
     report_to_data,
@@ -38,6 +50,7 @@ from poser.core.report import (
 )
 from poser.core.song import Note, Song, Track
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
+from poser.core.timeline import Window
 
 KEY = "0" * 64
 SOUND = "1" * 64
@@ -47,9 +60,12 @@ SPANS = (LevelSpan(0, 4), LevelSpan(4, 8))
 BANDS_DB = dict.fromkeys(BANDS, -30.0)
 
 
-def measurements(peak_dbfs: float = -6.0, clipped_samples: int = 0) -> Measurements:
+def measurements(
+    peak_dbfs: float = -6.0, clipped_samples: int = 0, true_peak_dbtp: float | None = None
+) -> Measurements:
     return Measurements(
         peak_dbfs=peak_dbfs,
+        true_peak_dbtp=peak_dbfs if true_peak_dbtp is None else true_peak_dbtp,
         integrated_lufs=-14.0,
         clipped_samples=clipped_samples,
         bands_db=BANDS_DB,
@@ -59,6 +75,7 @@ def measurements(peak_dbfs: float = -6.0, clipped_samples: int = 0) -> Measureme
 
 MEASUREMENTS_DATA = {
     "peak_dbfs": -6.0,
+    "true_peak_dbtp": -6.0,
     "integrated_lufs": -14.0,
     "clipped_samples": 0,
     "bands_db": BANDS_DB,
@@ -102,7 +119,7 @@ def unplanned(**changes: object) -> UnplannedNode:
 
 
 def mix(**changes: object) -> MixReport:
-    clean = MixReport("audio/mix.wav", measurements(), "images/mix.png", ())
+    clean = MixReport("audio/mix.wav", measurements(), "images/mix.png", (), (), (), ())
     return replace(clean, **changes)
 
 
@@ -138,7 +155,12 @@ def test_report_failed(value: Report, failed: bool) -> None:
 def test_a_complete_report_is_json_in_the_documented_shape() -> None:
     value = complete(
         (analyzed(defects=(Defect.SILENT,)),),
-        mix(defects=(Defect.CLIPPING,)),
+        mix(
+            defects=(Defect.CLIPPING,),
+            region_levels=(RegionLevel("parts", 0, "2.5s", "intro", -20.0, -3.0, None),),
+            marker_levels=(MarkerLevel("slam", None),),
+            dropout_candidates=(Dropout(1, 1.0, 1.08, 2.0, 2.16),),
+        ),
     )
 
     data = report_to_data(value)
@@ -169,10 +191,32 @@ def test_a_complete_report_is_json_in_the_documented_shape() -> None:
             "measurements": MEASUREMENTS_DATA,
             "spectrogram": "images/mix.png",
             "defects": ["clipping"],
+            "region_levels": [
+                {
+                    "layer": "parts",
+                    "start": 0,
+                    "end": "2.5s",
+                    "text": "intro",
+                    "rms_dbfs": -20.0,
+                    "true_peak_dbtp": -3.0,
+                    "integrated_lufs": None,
+                }
+            ],
+            "marker_levels": [{"name": "slam", "rms_dbfs": None}],
+            "dropout_candidates": [
+                {
+                    "channel": 1,
+                    "start_s": 1.0,
+                    "end_s": 1.08,
+                    "start_beat": 2.0,
+                    "end_beat": 2.16,
+                }
+            ],
         },
         "truncations": [],
     }
     assert json.loads(json.dumps(data, allow_nan=False)) == data
+    assert report_from_data(data) == value
 
 
 def test_an_incomplete_report_is_json_with_each_node_type_and_no_mix() -> None:
@@ -428,6 +472,16 @@ def test_mix_defects_follow_the_ceiling_and_full_scale(
 
 
 @pytest.mark.parametrize(
+    ("true_peak_dbtp", "defects"), [(-1.0, []), (-0.9, [Defect.HEADROOM]), (-1.5, [])]
+)
+def test_headroom_follows_true_peak_not_sample_peak(
+    true_peak_dbtp: float, defects: list[Defect]
+) -> None:
+    # The sample peak sits well below the ceiling in every case.
+    assert mix_defects(measurements(-6.0, 0, true_peak_dbtp)) == defects
+
+
+@pytest.mark.parametrize(
     "changes",
     [{"song": 1}, {"record_key": ""}, {"mix_key": True}, {"song_sha256": None}, {"reused": "yes"}],
 )
@@ -443,7 +497,7 @@ def test_a_complete_report_refuses_bad_scalars(changes: dict[str, object]) -> No
 def ending_at(last_beat: float, *spans: MeterSpan) -> Song:
     """Return a song whose one note ends at `last_beat`, with the given meter."""
     track = Track("lead", "fake", (Note(0, 60, last_beat, 100),))
-    return Song(bpm=120, tracks=(track,), meter=Meter(spans))
+    return Song(bpm=120, tracks=(track,), meter=Meter(spans), window=Window(0, last_beat))
 
 
 def bounds(spans: tuple[LevelSpan, ...]) -> list[tuple[float, float, int | None]]:
@@ -608,3 +662,197 @@ def test_a_report_serializes_reused_out_of_its_bytes() -> None:
     value = replace(complete(), reused=True)
     assert report_to_data(value) == report_to_data(complete())
     assert report_from_data(report_to_data(value)) == complete()
+
+
+def test_level_spans_cover_the_window_and_the_last_is_cut_at_its_end() -> None:
+    track = Track("lead", "fake", (Note(0, 60, 10, 100),))
+    # The window ends two seconds (four beats at 120 bpm) after the last note.
+    assert bounds(level_spans(Song(bpm=120, tracks=(track,)).graph())) == [
+        (0, 4, None),
+        (4, 8, None),
+        (8, 12, None),
+        (12, 14, None),
+    ]
+
+
+def test_level_spans_start_at_a_window_that_begins_inside_a_bar() -> None:
+    track = Track("lead", "fake", (Note(0, 60, 10, 100),))
+    song = Song(bpm=120, tracks=(track,), window=Window(2, 9))
+    assert bounds(level_spans(song.graph())) == [(2, 4, None), (4, 8, None), (8, 9, None)]
+
+
+def ms(milliseconds: int) -> int:
+    return milliseconds * SAMPLE_RATE // 1000
+
+
+def tone(*silences: tuple[int, int], channels: int = 1) -> np.ndarray:
+    """Return a second of audio at half scale, silent over each `(start, end)` in milliseconds."""
+    samples = np.full((channels, SAMPLE_RATE), 0.5, dtype=np.float32)
+    for start, end in silences:
+        samples[:, ms(start) : ms(end)] = 0.0
+    return samples
+
+
+def test_silence_outside_every_deliberate_region_is_a_candidate_and_inside_is_not() -> None:
+    deliberate = [DeliberateSpan(ms(100), ms(300), "parts", "rest")]
+    found = dropout_candidates(tone((100, 300), (500, 580)), SAMPLE_RATE, deliberate)
+    assert [(run.channel, run.start, run.end) for run in found.candidates] == [
+        (0, ms(500), ms(580))
+    ]
+    assert [(run.start, run.end, run.layer, run.text) for run in found.deliberate_quiet] == [
+        (ms(100), ms(300), "parts", "rest")
+    ]
+
+
+def test_silence_shorter_than_fifty_milliseconds_is_no_candidate() -> None:
+    assert dropout_candidates(tone((500, 530)), SAMPLE_RATE, []).candidates == ()
+
+
+def test_silence_touching_the_start_or_end_is_no_candidate() -> None:
+    found = dropout_candidates(tone((0, 100), (900, 1000)), SAMPLE_RATE, [])
+    assert found.candidates == ()
+    assert found.deliberate_quiet == ()
+
+
+def test_half_covered_silence_leaves_the_uncovered_half_as_a_candidate() -> None:
+    deliberate = [DeliberateSpan(ms(200), ms(260), "parts", "rest")]
+    found = dropout_candidates(tone((200, 320)), SAMPLE_RATE, deliberate)
+    assert [(run.start, run.end) for run in found.candidates] == [(ms(260), ms(320))]
+    assert [(run.start, run.end) for run in found.deliberate_quiet] == [(ms(200), ms(260))]
+
+
+def test_silence_in_only_the_left_channel_is_a_candidate_on_channel_zero() -> None:
+    samples = tone(channels=2)
+    samples[0, ms(500) : ms(580)] = 0.0
+    found = dropout_candidates(samples, SAMPLE_RATE, [])
+    assert [(run.channel, run.start, run.end) for run in found.candidates] == [
+        (0, ms(500), ms(580))
+    ]
+
+
+def test_deliberate_regions_of_two_layers_split_a_run_once() -> None:
+    deliberate = [
+        DeliberateSpan(ms(200), ms(260), "a", "first"),
+        DeliberateSpan(ms(240), ms(400), "b", "second"),
+    ]
+    found = dropout_candidates(tone((200, 500)), SAMPLE_RATE, deliberate)
+    assert [(run.start, run.end, run.text) for run in found.deliberate_quiet] == [
+        (ms(200), ms(260), "first"),
+        (ms(260), ms(400), "second"),
+    ]
+    assert [(run.start, run.end) for run in found.candidates] == [(ms(400), ms(500))]
+
+
+def test_dropouts_are_computed_at_the_audio_rate() -> None:
+    rate = 44100
+    samples = np.full((1, rate), 0.5, dtype=np.float32)
+    samples[:, 22050 : 22050 + 3528] = 0.0  # 80 ms
+    found = dropout_candidates(samples, rate, [])
+    (run,) = found.candidates
+    # The 10 ms windows start every 1 ms (44 samples at 44.1 kHz).
+    assert 22050 <= run.start < 22050 + 44
+    assert 22050 + 3528 - 44 < run.end <= 22050 + 3528
+
+
+def test_a_deliberate_quiet_piece_round_trips_through_its_data() -> None:
+    piece = QuietRegion(0, 1.0, 1.2, 2.0, 2.4, "parts", "rest")
+    data = quiet_region_to_data(piece)
+    assert data["layer"] == "parts"
+    assert quiet_region_from_data(data) == piece
+
+
+def test_a_quiet_region_is_no_dropout_and_a_finding_must_not_run_backwards() -> None:
+    piece = QuietRegion(0, 1.0, 1.2, 2.0, 2.4, "parts", "rest")
+    with pytest.raises(ValueError, match="dropout_candidates must hold only Dropout"):
+        mix(dropout_candidates=(piece,))
+    with pytest.raises(ValueError, match="start_s must not exceed end_s"):
+        Dropout(0, 2.0, 1.0, None, None)
+    with pytest.raises(ValueError, match="start_beat must not exceed end_beat"):
+        QuietRegion(0, 1.0, 2.0, 4.0, 2.0, "parts", "rest")
+
+
+def test_region_levels_refuse_a_measurer_that_returns_the_wrong_number_of_spans() -> None:
+    samples = np.full((2, 1000), 0.5, dtype=np.float32)
+    placed = (PlacedRegion("parts", Region(0, 1, "a"), 0, 100),)
+    one = SpanLevels(-6.0, None)
+    assert len(region_levels(samples, placed, [one])) == 1
+    for measured in ([], [one, one]):
+        with pytest.raises(ValueError, match="span levels for 1 regions"):
+            region_levels(samples, placed, measured)
+
+
+def test_a_window_just_under_the_silence_threshold_is_silent_and_just_over_is_not() -> None:
+    edge = 10 ** (SILENCE_DBFS / 20)  # The RMS of a constant signal is its amplitude.
+    under = tone()
+    under[:, ms(500) : ms(580)] = edge * 0.99
+    assert [
+        (run.start, run.end) for run in dropout_candidates(under, SAMPLE_RATE, []).candidates
+    ] == [(ms(500), ms(580))]
+    over = tone()
+    over[:, ms(500) : ms(580)] = edge * 1.01
+    assert dropout_candidates(over, SAMPLE_RATE, []).candidates == ()
+
+
+def test_a_deliberate_region_past_a_run_and_past_the_audio_cuts_the_run_at_its_edges() -> None:
+    audio = tone((500, 600))
+    after = [DeliberateSpan(ms(560), ms(5000), "parts", "rest")]
+    found = dropout_candidates(audio, SAMPLE_RATE, after)
+    assert [(run.start, run.end) for run in found.candidates] == [(ms(500), ms(560))]
+    assert [(run.start, run.end) for run in found.deliberate_quiet] == [(ms(560), ms(600))]
+    around = [DeliberateSpan(ms(100), ms(5000), "parts", "rest")]
+    found = dropout_candidates(audio, SAMPLE_RATE, around)
+    assert found.candidates == ()
+    assert [(run.start, run.end) for run in found.deliberate_quiet] == [(ms(500), ms(600))]
+
+
+def test_two_runs_separated_by_one_loud_window_are_two_candidates() -> None:
+    found = dropout_candidates(tone((300, 380), (390, 470)), SAMPLE_RATE, [])
+    assert [(run.start, run.end) for run in found.candidates] == [
+        (ms(300), ms(380)),
+        (ms(390), ms(470)),
+    ]
+
+
+def split_by_scanning(
+    runs: list[tuple[int, int]], spans: list[DeliberateSpan], shortest: int
+) -> tuple[list[tuple[int, int]], list[tuple[int, int, str]]]:
+    """Subtract every span from every run by testing each span against each run."""
+    ordered = sorted(spans, key=lambda span: (span.start, span.end))
+    candidates: list[tuple[int, int]] = []
+    quiet: list[tuple[int, int, str]] = []
+    for run_start, run_end in runs:
+        cursor = run_start
+        for span in ordered:
+            low, high = max(span.start, cursor), min(span.end, run_end)
+            if low >= high:
+                continue
+            if low - cursor >= shortest:
+                candidates.append((cursor, low))
+            quiet.append((low, high, span.text))
+            cursor = high
+        if run_end - cursor >= shortest:
+            candidates.append((cursor, run_end))
+    return candidates, quiet
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_subtracting_overlapping_and_nested_spans_matches_scanning_every_span(seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    silences = [
+        (100 + 170 * index, 100 + 170 * index + int(rng.integers(60, 150))) for index in range(5)
+    ]
+    audio = tone(*silences)
+    starts = rng.integers(50, 950, size=14)
+    lengths = rng.integers(1, 400, size=14)
+    spans = [
+        DeliberateSpan(ms(int(start)), ms(int(start + length)), "parts", f"s{index}")
+        for index, (start, length) in enumerate(zip(starts, lengths, strict=True))
+    ]
+    spans.append(DeliberateSpan(ms(300), ms(700), "parts", "nested"))
+    spans.append(DeliberateSpan(ms(400), ms(450), "parts", "inside"))
+    unsplit = dropout_candidates(audio, SAMPLE_RATE, [])
+    runs = [(run.start, run.end) for run in unsplit.candidates]
+    want_candidates, want_quiet = split_by_scanning(runs, spans, round(0.05 * SAMPLE_RATE))
+    found = dropout_candidates(audio, SAMPLE_RATE, spans)
+    assert [(run.start, run.end) for run in found.candidates] == want_candidates
+    assert [(run.start, run.end, run.text) for run in found.deliberate_quiet] == want_quiet

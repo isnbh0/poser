@@ -410,8 +410,28 @@ def test_report_fields_exist() -> None:
         "bands_db",
         "spans",
         "span_dbfs",
+        "region_levels",
+        "marker_levels",
+        "dropout_candidates",
         "truncations",
     } <= names
+
+
+def test_the_dropout_row_states_the_policy_the_code_records() -> None:
+    row = next(line for line in GUIDE.splitlines() if line.startswith("| `dropout_candidates` |"))
+    assert report.DROPOUT_WINDOW_S == 0.010
+    assert report.DROPOUT_HOP_S == 0.001
+    assert report.DROPOUT_MIN_S == 0.05
+    assert report.SILENCE_DBFS == -60.0
+    for text in ("10 ms", "1 ms hop", "-60 dBFS", "50 ms", "never a defect"):
+        assert text in row
+    marker = next(line for line in GUIDE.splitlines() if line.startswith("| `marker_levels` |"))
+    assert report.MARKER_SPAN_S == 0.25
+    assert "0.25 s" in marker
+    for name in ("layer", "start", "end", "text", "rms_dbfs", "true_peak_dbtp", "integrated_lufs"):
+        assert f"`{name}`" in next(
+            line for line in GUIDE.splitlines() if line.startswith("| `region_levels` |")
+        )
 
 
 def test_the_truncation_row_names_every_finding_field() -> None:

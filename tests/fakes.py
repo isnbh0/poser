@@ -1,5 +1,6 @@
 """Fakes for every port, in pure Python: no plugin, no worker, and no adapter library."""
 
+import dataclasses
 import json
 import os
 import shutil
@@ -15,7 +16,7 @@ from urllib.parse import quote
 
 import numpy as np
 
-from poser.core.audio import Audio, AudioProblem, read_raw_audio, write_raw_audio
+from poser.core.audio import Audio, AudioProblem, read_raw_audio, to_dbfs, write_raw_audio
 from poser.core.graph import BUFFER_SIZE, Graph, instantaneous_order
 from poser.core.jsonvalue import Json, JsonValue, json_object
 from poser.core.names import Identifier, SongId, Suffix
@@ -42,7 +43,7 @@ from poser.core.ports import (
     StemMeta,
 )
 from poser.core.rendering import delay_line, delay_signal
-from poser.core.report import BANDS, Levels, RecordReport, record_report
+from poser.core.report import BANDS, Levels, RecordReport, SpanLevels, record_report
 from poser.core.song import Song, SongError, parse_song, song_to_data
 from poser.core.sounds import SoundEntry, SoundRef
 from poser.core.statuses import SoundFailureStatus, StemStatus
@@ -805,7 +806,7 @@ class NpyAudioFiles:
 
 # Analysis
 
-FAKE_LEVELS = Levels(-14.0, dict.fromkeys(BANDS, -20.0))
+FAKE_LEVELS = Levels(-14.0, dict.fromkeys(BANDS, -20.0), -6.0)
 
 
 class FakeMixer:
@@ -822,9 +823,16 @@ class FakeMixer:
         return Audio(total.astype(np.float32))
 
 
+def _fake_span_level(samples: np.ndarray, sample_rate: int, levels: Levels) -> SpanLevels:
+    peak = to_dbfs(float(np.abs(samples).max(initial=0.0)))
+    step = round(sample_rate * 0.1)
+    loud = np.any(samples) and samples.shape[1] // step >= 4
+    return SpanLevels(peak, levels.integrated_lufs if loud else None)
+
+
 class FakeMeasurer:
-    """Returns fixed levels, and no loudness for digital silence or for audio shorter than the
-    400 ms a loudness reading needs."""
+    """Returns fixed levels, except that its true peak is the sample peak, and no loudness for
+    digital silence or for audio shorter than the 400 ms a loudness reading needs."""
 
     def __init__(self, levels: Levels = FAKE_LEVELS) -> None:
         self.levels = levels
@@ -833,10 +841,19 @@ class FakeMeasurer:
     def definition(self) -> JsonValue:
         return {"name": "fake", "versions": {"pyloudnorm": "fixed"}}
 
-    def measure(self, audio: Audio) -> Levels:
-        if not np.any(audio.samples) or audio.frames < 19_200:
-            return Levels(None, self.levels.bands_db)
-        return self.levels
+    def measure(
+        self, samples: np.ndarray, sample_rate: int, spans: Sequence[tuple[int, int]]
+    ) -> Levels:
+        whole = _fake_span_level(samples, sample_rate, self.levels)
+        return dataclasses.replace(
+            self.levels,
+            integrated_lufs=whole.integrated_lufs,
+            true_peak_dbtp=whole.true_peak_dbtp,
+            spans=tuple(
+                _fake_span_level(samples[:, start:end], sample_rate, self.levels)
+                for start, end in spans
+            ),
+        )
 
 
 class FakeVisualizer:

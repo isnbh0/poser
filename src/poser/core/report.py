@@ -2,10 +2,11 @@
 
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from itertools import islice
+from itertools import accumulate, islice
 from types import MappingProxyType
 from typing import ClassVar, Literal, cast
 
@@ -17,10 +18,19 @@ from poser.core.graph import NODE_KINDS, Graph, NodeKind
 from poser.core.jsonvalue import JsonValue, json_object
 from poser.core.meter import Stretch
 from poser.core.performance import Truncation
+from poser.core.regions import Region, Regions
 from poser.core.rules import plain_number, span_problems
 from poser.core.song import is_int, is_number
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
-from poser.core.timeline import Beats, abs_seconds, position_to_data
+from poser.core.timeline import (
+    Beats,
+    FromMarker,
+    Position,
+    Seconds,
+    Timeline,
+    abs_seconds,
+    position_to_data,
+)
 
 MIX_NAME = "mix"
 
@@ -38,16 +48,22 @@ BANDS: Mapping[str, tuple[float, float]] = MappingProxyType(
 # The length in beats of a level span where the song declares no meter.
 UNMETERED_SPAN_BEATS = 4
 LEVEL_FLOOR_DBFS = -120.0
-# Streaming platforms and EBU R128 cap true peak at -1 dBTP. Analysis measures sample peak, which
-# can sit below true peak, so this ceiling is necessary for that headroom but not sufficient.
-MIX_CEILING_DBFS = -1.0
+# EBU R128 and many streaming platforms cap true peak at -1 dBTP.
+MIX_CEILING_DBTP = -1.0
+# The marker level policy: a marker's level is the RMS over this many seconds on each side of it.
+MARKER_SPAN_S = 0.25
+# The dropout policy. These follow no single standard, since QC tools differ, so analysis records
+# them in its definition. A silent run is a stretch of 1 ms-hop windows of DROPOUT_WINDOW_S each,
+# all below SILENCE_DBFS; a run of at least DROPOUT_MIN_S that is not deliberate is a candidate.
+DROPOUT_WINDOW_S = 0.010
+DROPOUT_HOP_S = 0.001
+DROPOUT_MIN_S = 0.05
 
 
 class Defect(StrEnum):
     """A problem that fails the analysis.
 
-    `headroom` means the mix's sample peak is above MIX_CEILING_DBFS. Sample peak stands in for
-    true peak, which analysis does not measure.
+    `headroom` means the mix's true peak, measured per ITU-R BS.1770, is above MIX_CEILING_DBTP.
     """
 
     SILENT = "silent"
@@ -101,20 +117,38 @@ def _clipped(owner: str, value: object, *, optional: bool = False) -> None:
 
 
 @dataclass(frozen=True)
+class SpanLevels:
+    """The true peak and integrated loudness a measurer reports for one span of samples."""
+
+    true_peak_dbtp: float
+    integrated_lufs: float | None
+
+    def __post_init__(self) -> None:
+        _finite("SpanLevels", "true_peak_dbtp", self.true_peak_dbtp)
+        _finite("SpanLevels", "integrated_lufs", self.integrated_lufs, optional=True)
+
+
+@dataclass(frozen=True)
 class Levels:
-    """What a level measurer returns for some audio."""
+    """What a level measurer returns for some audio: the whole audio's loudness, true peak, and
+    bands, and `spans`, one `SpanLevels` per requested span."""
 
     integrated_lufs: float | None
     bands_db: Mapping[str, float]
+    true_peak_dbtp: float
+    spans: tuple[SpanLevels, ...] = ()
 
     def __post_init__(self) -> None:
         _finite("Levels", "integrated_lufs", self.integrated_lufs, optional=True)
         object.__setattr__(self, "bands_db", _bands("Levels", self.bands_db))
+        _finite("Levels", "true_peak_dbtp", self.true_peak_dbtp)
+        object.__setattr__(self, "spans", _members("Levels", "spans", self.spans, SpanLevels))
 
 
 @dataclass(frozen=True)
 class Measurements:
     peak_dbfs: float
+    true_peak_dbtp: float
     integrated_lufs: float | None
     clipped_samples: int
     bands_db: Mapping[str, float]
@@ -122,6 +156,7 @@ class Measurements:
 
     def __post_init__(self) -> None:
         _finite("Measurements", "peak_dbfs", self.peak_dbfs)
+        _finite("Measurements", "true_peak_dbtp", self.true_peak_dbtp)
         _finite("Measurements", "integrated_lufs", self.integrated_lufs, optional=True)
         _clipped("Measurements", self.clipped_samples)
         object.__setattr__(self, "bands_db", _bands("Measurements", self.bands_db))
@@ -146,14 +181,16 @@ class LevelSpan:
 
 
 def level_spans(graph: Graph) -> tuple[LevelSpan, ...]:
-    """Return the spans a graph's levels cover, up to its last beat, less any span that lies
-    wholly outside the graph's window.
+    """Return the spans a graph's levels cover: its window, clipped as region spans are.
 
     A metered stretch gives its bars, numbered as `Meter.bars` numbers them. An unmetered stretch
-    gives unnumbered spans of UNMETERED_SPAN_BEATS counted from its start, the last cut at its
-    end. A graph with no notes or controller changes has none.
+    gives unnumbered spans of UNMETERED_SPAN_BEATS counted from its start. The spans run to the
+    window's end, the last cut there, and a span that starts before the window starts at it. A
+    span wholly outside the window is dropped.
     """
-    last = graph.timeline.end_beat
+    timeline = graph.timeline
+    first_beat = timeline.beats(Seconds(timeline.window_start_s))
+    last = timeline.beats(Seconds(timeline.window_end_s))
     numbered = iter(graph.meter.bars(last))
     spans: list[LevelSpan] = []
     for stretch in graph.meter.stretches(last):
@@ -163,13 +200,110 @@ def level_spans(graph: Graph) -> tuple[LevelSpan, ...]:
         else:
             bars = islice(numbered, len(stretch.bars()))
             spans += [LevelSpan(bar.beat, bar.end, bar.number) for bar in bars]
-    timeline = graph.timeline
     inside: list[LevelSpan] = []
     for span in spans:
         first, last_sample = timeline.window_bounds(Beats(span.beat), Beats(span.end))
         if first < last_sample:
-            inside.append(span)
+            beat, end = max(span.beat, first_beat), min(span.end, last)
+            inside.append(LevelSpan(beat, end, span.number))
     return tuple(inside)
+
+
+@dataclass(frozen=True)
+class RegionLevel:
+    """The levels over one region, as the song authored it: its layer, `start` and `end` as
+    position data (beats or text such as `"2.5s"`), and its `text`.
+
+    The levels are None for a region wholly outside the measured audio, and cover only the part
+    inside it for a region that extends past. `rms_dbfs` is the RMS level, and the true peak and
+    integrated loudness come from the measurer over the region's samples; the loudness is also
+    None where the part inside is shorter than 400 ms or silent.
+    """
+
+    layer: str
+    start: float | str
+    end: float | str
+    text: str
+    rms_dbfs: float | None
+    true_peak_dbtp: float | None
+    integrated_lufs: float | None
+
+    def __post_init__(self) -> None:
+        _key("RegionLevel", "layer", self.layer)
+        for name in ("start", "end"):
+            value = getattr(self, name)
+            if not (is_number(value) or (isinstance(value, str) and value)):
+                raise ValueError(f"RegionLevel.{name} must be a number or text, got {value!r}")
+        if not isinstance(self.text, str):
+            raise ValueError(f"RegionLevel.text must be a str, got {self.text!r}")
+        for name in ("rms_dbfs", "true_peak_dbtp", "integrated_lufs"):
+            _finite("RegionLevel", name, getattr(self, name), optional=True)
+
+
+@dataclass(frozen=True)
+class MarkerLevel:
+    """The RMS level in dBFS over MARKER_SPAN_S either side of a marker, clipped to the measured
+    audio, or None for a marker whose span lies wholly outside it."""
+
+    name: str
+    rms_dbfs: float | None
+
+    def __post_init__(self) -> None:
+        _key("MarkerLevel", "name", self.name)
+        _finite("MarkerLevel", "rms_dbfs", self.rms_dbfs, optional=True)
+
+
+@dataclass(frozen=True)
+class _Found:
+    """Where a finding lies on one channel: `start_s` and `end_s` are seconds on the timeline when
+    the audio is placed on one, and from the audio's first sample otherwise. `start_beat` and
+    `end_beat` are the same instants in beats, None without a timeline."""
+
+    channel: int
+    start_s: float
+    end_s: float
+    start_beat: float | None
+    end_beat: float | None
+
+    def __post_init__(self) -> None:
+        owner = type(self).__name__
+        if not (is_int(self.channel) and self.channel >= 0):
+            raise ValueError(f"{owner}.channel must be an integer of at least 0: {self.channel!r}")
+        _finite(owner, "start_s", self.start_s)
+        _finite(owner, "end_s", self.end_s)
+        _finite(owner, "start_beat", self.start_beat, optional=True)
+        _finite(owner, "end_beat", self.end_beat, optional=True)
+        if self.start_s > self.end_s:
+            raise ValueError(f"{owner}.start_s must not exceed end_s: {self.start_s!r}")
+        if (self.start_beat is None) != (self.end_beat is None):
+            raise ValueError(f"{owner} holds both beats or neither")
+        if (
+            self.start_beat is not None
+            and self.end_beat is not None
+            and self.start_beat > self.end_beat
+        ):
+            raise ValueError(f"{owner}.start_beat must not exceed end_beat: {self.start_beat!r}")
+
+
+@dataclass(frozen=True)
+class Dropout(_Found):
+    """A stretch of one channel that is silent where nothing said it should be: a finding for a
+    listener, never a defect."""
+
+
+@dataclass(frozen=True)
+class QuietRegion(_Found):
+    """Silence inside a `deliberate` region, which is not a candidate. It names the region by its
+    layer and text."""
+
+    layer: str
+    text: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _key("QuietRegion", "layer", self.layer)
+        if not isinstance(self.text, str):
+            raise ValueError(f"QuietRegion.text must be a str, got {self.text!r}")
 
 
 def _key(owner: str, name: str, value: object, *, optional: bool = False) -> None:
@@ -378,6 +512,9 @@ class MixReport:
     measurements: Measurements
     spectrogram: str
     defects: tuple[Defect, ...]
+    region_levels: tuple[RegionLevel, ...]
+    marker_levels: tuple[MarkerLevel, ...]
+    dropout_candidates: tuple[Dropout, ...]
 
     def __post_init__(self) -> None:
         _key("MixReport", "path", self.path)
@@ -385,6 +522,12 @@ class MixReport:
             raise ValueError(f"MixReport.measurements must be Measurements: {self.measurements!r}")
         _key("MixReport", "spectrogram", self.spectrogram)
         object.__setattr__(self, "defects", _members("MixReport", "defects", self.defects, Defect))
+        for name, kind in (
+            ("region_levels", RegionLevel),
+            ("marker_levels", MarkerLevel),
+            ("dropout_candidates", Dropout),
+        ):
+            object.__setattr__(self, name, _members("MixReport", name, getattr(self, name), kind))
 
 
 @dataclass(frozen=True)
@@ -599,6 +742,7 @@ type Report = CompleteReport | IncompleteReport
 def _measurements_to_data(measurements: Measurements) -> JsonValue:
     return {
         "peak_dbfs": measurements.peak_dbfs,
+        "true_peak_dbtp": measurements.true_peak_dbtp,
         "integrated_lufs": measurements.integrated_lufs,
         "clipped_samples": measurements.clipped_samples,
         "bands_db": dict(measurements.bands_db),
@@ -631,12 +775,55 @@ def _node_to_data(node: NodeRecord) -> JsonValue:
     return data
 
 
+def _region_level_to_data(level: RegionLevel) -> JsonValue:
+    return {
+        "layer": level.layer,
+        "start": level.start,
+        "end": level.end,
+        "text": level.text,
+        "rms_dbfs": level.rms_dbfs,
+        "true_peak_dbtp": level.true_peak_dbtp,
+        "integrated_lufs": level.integrated_lufs,
+    }
+
+
+def _marker_level_to_data(level: MarkerLevel) -> JsonValue:
+    return {"name": level.name, "rms_dbfs": level.rms_dbfs}
+
+
+def dropout_to_data(dropout: Dropout) -> dict[str, JsonValue]:
+    """Return a dropout candidate as JSON data."""
+    return {
+        "channel": dropout.channel,
+        "start_s": dropout.start_s,
+        "end_s": dropout.end_s,
+        "start_beat": dropout.start_beat,
+        "end_beat": dropout.end_beat,
+    }
+
+
+def quiet_region_to_data(quiet: QuietRegion) -> dict[str, JsonValue]:
+    """Return a deliberate-quiet piece as JSON data: a candidate's fields, and its region."""
+    return {
+        "channel": quiet.channel,
+        "start_s": quiet.start_s,
+        "end_s": quiet.end_s,
+        "start_beat": quiet.start_beat,
+        "end_beat": quiet.end_beat,
+        "layer": quiet.layer,
+        "text": quiet.text,
+    }
+
+
 def _mix_to_data(mix: MixReport) -> JsonValue:
     return {
         "path": mix.path,
         "measurements": _measurements_to_data(mix.measurements),
         "spectrogram": mix.spectrogram,
         "defects": [str(defect) for defect in mix.defects],
+        "region_levels": [_region_level_to_data(level) for level in mix.region_levels],
+        "marker_levels": [_marker_level_to_data(level) for level in mix.marker_levels],
+        "dropout_candidates": [dropout_to_data(dropout) for dropout in mix.dropout_candidates],
     }
 
 
@@ -693,8 +880,35 @@ INCOMPLETE_REPORT_KEYS = {
     "nodes",
     "truncations",
 }
-MEASUREMENT_KEYS = {"peak_dbfs", "integrated_lufs", "clipped_samples", "bands_db", "span_dbfs"}
-MIX_KEYS = {"path", "measurements", "spectrogram", "defects"}
+MEASUREMENT_KEYS = {
+    "peak_dbfs",
+    "true_peak_dbtp",
+    "integrated_lufs",
+    "clipped_samples",
+    "bands_db",
+    "span_dbfs",
+}
+MIX_KEYS = {
+    "path",
+    "measurements",
+    "spectrogram",
+    "defects",
+    "region_levels",
+    "marker_levels",
+    "dropout_candidates",
+}
+REGION_LEVEL_KEYS = {
+    "layer",
+    "start",
+    "end",
+    "text",
+    "rms_dbfs",
+    "true_peak_dbtp",
+    "integrated_lufs",
+}
+MARKER_LEVEL_KEYS = {"name", "rms_dbfs"}
+DROPOUT_KEYS = {"channel", "start_s", "end_s", "start_beat", "end_beat"}
+QUIET_REGION_KEYS = DROPOUT_KEYS | {"layer", "text"}
 _NODE_BASE_KEYS = {"name", "kind", "upstream", "gain", "status"}
 _ANALYZED_KEYS = _NODE_BASE_KEYS | {
     "node_key",
@@ -729,6 +943,7 @@ def _measurements_from_data(data: JsonValue) -> Measurements:
     fields = _exact_fields("measurements", data, MEASUREMENT_KEYS)
     return Measurements(
         peak_dbfs=cast("float", fields["peak_dbfs"]),
+        true_peak_dbtp=cast("float", fields["true_peak_dbtp"]),
         integrated_lufs=cast("float | None", fields["integrated_lufs"]),
         clipped_samples=cast("int", fields["clipped_samples"]),
         bands_db=cast("dict[str, float]", fields["bands_db"]),
@@ -806,6 +1021,56 @@ def _node_from_data(data: JsonValue) -> NodeRecord:
     raise ValueError(f"a node's status is not one a report holds, got {status!r}")
 
 
+def _list_field(owner: str, value: JsonValue) -> list[JsonValue]:
+    if not isinstance(value, list):
+        raise ValueError(f"{owner} must be a list, got {value!r}")
+    return value
+
+
+def _region_level_from_data(data: JsonValue) -> RegionLevel:
+    fields = _exact_fields("region level", data, REGION_LEVEL_KEYS)
+    return RegionLevel(
+        cast("str", fields["layer"]),
+        cast("float | str", fields["start"]),
+        cast("float | str", fields["end"]),
+        cast("str", fields["text"]),
+        cast("float | None", fields["rms_dbfs"]),
+        cast("float | None", fields["true_peak_dbtp"]),
+        cast("float | None", fields["integrated_lufs"]),
+    )
+
+
+def _marker_level_from_data(data: JsonValue) -> MarkerLevel:
+    fields = _exact_fields("marker level", data, MARKER_LEVEL_KEYS)
+    return MarkerLevel(cast("str", fields["name"]), cast("float | None", fields["rms_dbfs"]))
+
+
+def dropout_from_data(data: JsonValue) -> Dropout:
+    """Parse a dropout candidate: the inverse of `dropout_to_data`."""
+    fields = _exact_fields("dropout", data, DROPOUT_KEYS)
+    return Dropout(
+        cast("int", fields["channel"]),
+        cast("float", fields["start_s"]),
+        cast("float", fields["end_s"]),
+        cast("float | None", fields["start_beat"]),
+        cast("float | None", fields["end_beat"]),
+    )
+
+
+def quiet_region_from_data(data: JsonValue) -> QuietRegion:
+    """Parse a deliberate-quiet piece: the inverse of `quiet_region_to_data`."""
+    fields = _exact_fields("deliberate quiet", data, QUIET_REGION_KEYS)
+    return QuietRegion(
+        cast("int", fields["channel"]),
+        cast("float", fields["start_s"]),
+        cast("float", fields["end_s"]),
+        cast("float | None", fields["start_beat"]),
+        cast("float | None", fields["end_beat"]),
+        cast("str", fields["layer"]),
+        cast("str", fields["text"]),
+    )
+
+
 def _mix_from_data(data: JsonValue) -> MixReport:
     fields = _exact_fields("mix", data, MIX_KEYS)
     return MixReport(
@@ -813,6 +1078,18 @@ def _mix_from_data(data: JsonValue) -> MixReport:
         _measurements_from_data(fields["measurements"]),
         cast("str", fields["spectrogram"]),
         tuple(Defect(defect) for defect in cast("list[str]", fields["defects"])),
+        tuple(
+            _region_level_from_data(item)
+            for item in _list_field("region_levels", fields["region_levels"])
+        ),
+        tuple(
+            _marker_level_from_data(item)
+            for item in _list_field("marker_levels", fields["marker_levels"])
+        ),
+        tuple(
+            dropout_from_data(item)
+            for item in _list_field("dropout_candidates", fields["dropout_candidates"])
+        ),
     )
 
 
@@ -933,6 +1210,223 @@ def span_dbfs(audio: np.ndarray, bounds: Sequence[tuple[int, int]]) -> list[floa
     return levels
 
 
+type Placer = Callable[[Position, Position], tuple[int, int]]
+"""Places a span of the timeline on the measured audio: the `(first, last)` sample bounds,
+clipped to the audio and empty for a span wholly outside it. A graph's analysis uses
+`Timeline.window_bounds`."""
+
+
+@dataclass(frozen=True)
+class PlacedRegion:
+    """A region and its sample bounds in the measured audio, empty when it lies outside."""
+
+    layer: str
+    region: Region
+    start: int
+    end: int
+
+
+def place_regions(regions: Regions, place: Placer) -> tuple[PlacedRegion, ...]:
+    """Place every region of every layer, in authored order."""
+    return tuple(
+        PlacedRegion(layer, region, *place(region.start, region.end))
+        for layer, members in regions.pairs
+        for region in members
+    )
+
+
+def region_bounds(placed: Sequence[PlacedRegion]) -> list[tuple[int, int]]:
+    """Return the bounds a measurer measures for these regions: those with samples, in order."""
+    return [(item.start, item.end) for item in placed if item.start < item.end]
+
+
+def region_levels(
+    samples: np.ndarray, placed: Sequence[PlacedRegion], measured: Sequence[SpanLevels]
+) -> tuple[RegionLevel, ...]:
+    """Return each region's levels over its part of `samples`. `measured` is the measurer's
+    `Levels.spans` for `region_bounds(placed)`; a region with no samples gets None levels."""
+    wanted = len(region_bounds(placed))
+    if len(measured) != wanted:
+        raise ValueError(f"the measurer returned {len(measured)} span levels for {wanted} regions")
+    spans = iter(measured)
+    levels: list[RegionLevel] = []
+    for item in placed:
+        region = item.region
+        start, end = position_to_data(region.start), position_to_data(region.end)
+        if item.start < item.end:
+            span = next(spans)
+            rms = span_dbfs(samples, [(item.start, item.end)])[0]
+            levels.append(
+                RegionLevel(
+                    item.layer,
+                    start,
+                    end,
+                    region.text,
+                    rms,
+                    round(span.true_peak_dbtp, 2),
+                    None if span.integrated_lufs is None else round(span.integrated_lufs, 2),
+                )
+            )
+        else:
+            levels.append(RegionLevel(item.layer, start, end, region.text, None, None, None))
+    return tuple(levels)
+
+
+def marker_levels(
+    samples: np.ndarray, markers: Mapping[str, Position], place: Placer
+) -> tuple[MarkerLevel, ...]:
+    """Return the RMS level over MARKER_SPAN_S either side of each marker, in marker order, None
+    where that span lies wholly outside the audio."""
+    levels: list[MarkerLevel] = []
+    for name in markers:
+        first, last = place(
+            FromMarker(name, Seconds(-MARKER_SPAN_S)), FromMarker(name, Seconds(MARKER_SPAN_S))
+        )
+        rms = span_dbfs(samples, [(first, last)])[0] if first < last else None
+        levels.append(MarkerLevel(name, rms))
+    return tuple(levels)
+
+
+@dataclass(frozen=True)
+class DeliberateSpan:
+    """A deliberate region's sample bounds in the measured audio, with the region it names."""
+
+    start: int
+    end: int
+    layer: str
+    text: str
+
+
+def deliberate_spans(placed: Sequence[PlacedRegion]) -> tuple[DeliberateSpan, ...]:
+    """Return the `deliberate` regions, in any layer, that have samples in the audio."""
+    return tuple(
+        DeliberateSpan(item.start, item.end, item.layer, item.region.text)
+        for item in placed
+        if item.region.deliberate and item.start < item.end
+    )
+
+
+@dataclass(frozen=True)
+class QuietRun:
+    """A silent run of one channel, in samples of the audio: `start` is its first sample and `end`
+    the sample after its last."""
+
+    channel: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class DeliberateQuietRun(QuietRun):
+    """A piece of silence inside a deliberate region, which it names."""
+
+    layer: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Dropouts:
+    """What `dropout_candidates` finds: the candidates, and the silence inside deliberate
+    regions."""
+
+    candidates: tuple[QuietRun, ...]
+    deliberate_quiet: tuple[DeliberateQuietRun, ...]
+
+
+def dropout_candidates(
+    samples: np.ndarray, sample_rate: int, deliberate: Sequence[DeliberateSpan]
+) -> Dropouts:
+    """Find the silent runs of each channel that nothing marks as deliberate.
+
+    A run is a maximal stretch of windows below SILENCE_DBFS, DROPOUT_WINDOW_S long at a hop of
+    DROPOUT_HOP_S, taking only windows wholly inside the audio. It spans from its first window's
+    start to its last window's end. A run that includes the audio's first or last window is
+    leading or trailing quiet, not a loss, and is dropped. The deliberate spans, from any layer,
+    are subtracted from each run: the pieces inside go to `deliberate_quiet`, and the leftover
+    pieces of at least DROPOUT_MIN_S are candidates. Durations convert at `sample_rate`, and
+    offsets are samples from the audio's first, so a caller places them on its own timeline.
+    """
+    window = max(1, round(DROPOUT_WINDOW_S * sample_rate))
+    hop = max(1, round(DROPOUT_HOP_S * sample_rate))
+    shortest = round(DROPOUT_MIN_S * sample_rate)
+    frames = samples.shape[1]
+    if frames < window:
+        return Dropouts((), ())
+    ordered = sorted(deliberate, key=lambda span: (span.start, span.end))
+    span_starts = [span.start for span in ordered]
+    # `reach[i]` is the furthest end among the first i + 1 spans, so the spans before the first
+    # index whose reach passes a run's start all end before the run does.
+    reach = list(accumulate((span.end for span in ordered), max))
+    ceiling = 10.0 ** (SILENCE_DBFS / 10.0)
+    starts = np.arange(0, frames - window + 1, hop)
+    candidates: list[QuietRun] = []
+    quiet: list[DeliberateQuietRun] = []
+    for channel in range(samples.shape[0]):
+        data = samples[channel].astype(np.float64)
+        total = np.concatenate(([0.0], np.cumsum(data * data)))
+        silent = (total[starts + window] - total[starts]) / window < ceiling
+        edges = np.diff(np.concatenate(([0], silent.astype(np.int8), [0])))
+        for first, after in zip(
+            np.flatnonzero(edges == 1), np.flatnonzero(edges == -1), strict=True
+        ):
+            if first == 0 or after == len(silent):
+                continue
+            run_start, run_end = int(starts[first]), int(starts[after - 1]) + window
+            cursor = run_start
+            near = ordered[bisect_right(reach, run_start) : bisect_left(span_starts, run_end)]
+            for span in near:
+                low, high = max(span.start, cursor), min(span.end, run_end)
+                if low >= high:
+                    continue
+                if low - cursor >= shortest:
+                    candidates.append(QuietRun(channel, cursor, low))
+                quiet.append(DeliberateQuietRun(channel, low, high, span.layer, span.text))
+                cursor = high
+            if run_end - cursor >= shortest:
+                candidates.append(QuietRun(channel, cursor, run_end))
+    return Dropouts(tuple(candidates), tuple(quiet))
+
+
+def _placed_seconds(
+    run: QuietRun, sample_rate: int, origin_s: float, timeline: Timeline | None
+) -> tuple[float, float, float | None, float | None]:
+    start_s = round(origin_s + run.start / sample_rate, 6)
+    end_s = round(origin_s + run.end / sample_rate, 6)
+    if timeline is None:
+        return start_s, end_s, None, None
+    return (
+        start_s,
+        end_s,
+        round(timeline.beats(Seconds(start_s)), 6),
+        round(timeline.beats(Seconds(end_s)), 6),
+    )
+
+
+def dropout_finding(
+    run: QuietRun, sample_rate: int, origin_s: float = 0.0, timeline: Timeline | None = None
+) -> Dropout:
+    """Return a run as a report finding. `origin_s` is the audio's first sample on the timeline,
+    `Timeline.window_start_s` for the window and 0 for a file with no song. Given a `timeline`,
+    the finding also holds its beats."""
+    return Dropout(run.channel, *_placed_seconds(run, sample_rate, origin_s, timeline))
+
+
+def quiet_region_finding(
+    run: DeliberateQuietRun,
+    sample_rate: int,
+    origin_s: float = 0.0,
+    timeline: Timeline | None = None,
+) -> QuietRegion:
+    """Return a piece of deliberate quiet as a report finding, placed as `dropout_finding`
+    places a candidate."""
+    return QuietRegion(
+        run.channel,
+        *_placed_seconds(run, sample_rate, origin_s, timeline),
+        layer=run.layer,
+        text=run.text,
+    )
+
+
 def silent_defects(measurements: Measurements) -> list[Defect]:
     return [Defect.SILENT] if measurements.peak_dbfs < SILENCE_DBFS else []
 
@@ -941,7 +1435,7 @@ def mix_defects(measurements: Measurements) -> list[Defect]:
     defects = silent_defects(measurements)
     if measurements.clipped_samples > 0:
         defects.append(Defect.CLIPPING)
-    if measurements.peak_dbfs > MIX_CEILING_DBFS:
+    if measurements.true_peak_dbtp > MIX_CEILING_DBTP:
         defects.append(Defect.HEADROOM)
     return defects
 

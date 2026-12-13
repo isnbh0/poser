@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast, override
 import numpy as np
 import pytest
 from fakes import (
+    FAKE_LEVELS,
     FakeEffect,
     FakeInstrument,
     FakeMeasurer,
@@ -27,6 +28,7 @@ from poser.adapters.measuring import StandardMeasurer
 from poser.core.analysis import (
     AnalysisTools,
     _mix_key_of,
+    analysis_definition,
     analyze_song,
     measure,
     report_json,
@@ -42,7 +44,8 @@ from poser.core.automation import Lane, Point
 from poser.core.graph import DelayNode, EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import LoadedSong
 from poser.core.meter import Meter, MeterSpan
-from poser.core.timeline import Beats, Seconds, Window
+from poser.core.regions import Region, Regions
+from poser.core.timeline import Beats, Markers, Seconds, Window
 
 if TYPE_CHECKING:
     from poser.core.jsonvalue import JsonValue
@@ -234,30 +237,31 @@ def test_measure_takes_peak_clipping_and_spans_from_the_audio_and_levels_from_th
     samples[:, 96000:192000] = 0.25
     samples[0, 10] = 1.5
     samples[1, 20] = -1.25
-    levels = Levels(-9.0, dict.fromkeys(BANDS, -3.0))
+    levels = Levels(-9.0, dict.fromkeys(BANDS, -3.0), -2.0)
 
     graph = song.graph()
     measurements = measure(Audio(samples), graph, FakeMeasurer(levels), level_spans(graph))
 
     assert measurements.peak_dbfs == measure_peak_dbfs(samples)
+    assert measurements.true_peak_dbtp == measure_peak_dbfs(samples)  # The fake's true peak.
     assert measurements.clipped_samples == 2
-    assert measurements.span_dbfs == tuple(span_dbfs(samples, [(0, 96000), (96000, 192000)]))
-    assert measurements.span_dbfs == (-6.02, -12.04)
+    bounds = [(0, 96000), (96000, 192000), (192000, 288000)]
+    assert measurements.span_dbfs == tuple(span_dbfs(samples, bounds))
+    assert measurements.span_dbfs == (-6.02, -12.04, LEVEL_FLOOR_DBFS)
     assert measurements.integrated_lufs == -9.0
     assert measurements.bands_db == levels.bands_db
 
 
-def test_the_last_level_stops_at_the_last_beat_and_leaves_out_the_tail() -> None:
+def test_the_last_level_runs_to_the_window_end_and_includes_the_tail() -> None:
     graph = Song(bpm=120, tracks=(Track("lead", "fake", (Note(0, 60, 10, 100),)),)).graph()
     samples = np.zeros((2, graph.timeline.frames), dtype=np.float32)
-    last = graph.timeline.sample(Beats(10))
-    samples[:, : graph.timeline.sample(Beats(8))] = 0.5
-    samples[:, last:] = 0.5
-    assert samples.shape[1] > last
+    samples[:, graph.timeline.sample(Beats(12)) :] = 0.5
 
-    measurements = measure(Audio(samples), graph, FakeMeasurer(), level_spans(graph))
+    spans = level_spans(graph)
+    measurements = measure(Audio(samples), graph, FakeMeasurer(), spans)
 
-    assert measurements.span_dbfs == (-6.02, -6.02, LEVEL_FLOOR_DBFS)
+    assert [(span.beat, span.end) for span in spans] == [(0, 4), (4, 8), (8, 12), (12, 14)]
+    assert measurements.span_dbfs == (*(LEVEL_FLOOR_DBFS,) * 3, -6.02)
 
 
 def test_a_metered_song_has_one_level_per_declared_bar(tmp_path: Path) -> None:
@@ -265,6 +269,7 @@ def test_a_metered_song_has_one_level_per_declared_bar(tmp_path: Path) -> None:
         bpm=120,
         tracks=(Track("lead", "fake", (Note(3, 60, 3, 100),)),),
         meter=Meter((MeterSpan(0, 3),)),
+        window=Window(0, 6),
     )
     late = FakeInstrument("fake", {None: FakeSound(quiet_frames=SAMPLE_RATE * 3 // 2)})
     setup = Setup(tmp_path, song=song, instrument=late)
@@ -1191,3 +1196,132 @@ def test_a_fader_lane_scales_the_mix_over_the_window(tmp_path: Path) -> None:
     half = line.window_frames // 2
     assert np.allclose(mix[:, :half], 0.5, atol=1e-6)
     assert np.allclose(mix[:, half:], 0.5 * 10 ** (-6 / 20), atol=1e-6)
+
+
+def levels_song(
+    regions: Regions | None = None, markers: Markers | None = None, *, notes: tuple[Note, ...] = ()
+) -> Song:
+    held = notes or (Note(at=0, pitch=60, length=4, velocity=100),)
+    return Song(
+        bpm=120,
+        tracks=(Track("lead", "fake", held),),
+        window=Window(0, "1s"),
+        regions=regions or Regions(),
+        markers=markers or Markers(),
+    )
+
+
+def test_a_region_past_the_window_end_is_measured_over_its_part_inside(tmp_path: Path) -> None:
+    regions = Regions(
+        {
+            "parts": [Region("0s", "0.25s", "intro"), Region("0.5s", "3s", "outro")],
+            "later": [Region("3s", "4s", "after")],
+        }
+    )
+    song = levels_song(regions)
+    setup = Setup(tmp_path, song=song)
+
+    report = setup.analyze_complete(song)
+
+    mix = setup.audio_files.read(setup.mix_path(), 48000).samples
+    intro, outro, after = report.mix.region_levels
+    assert (outro.layer, outro.start, outro.end, outro.text) == ("parts", "0.5s", "3.0s", "outro")
+    assert outro.rms_dbfs == span_dbfs(mix, [(24000, 48000)])[0]
+    assert outro.true_peak_dbtp == -6.02
+    assert outro.integrated_lufs == FAKE_LEVELS.integrated_lufs
+    assert (intro.rms_dbfs, intro.integrated_lufs) == (-6.02, None)  # 250 ms is under 400 ms.
+    assert (after.layer, after.rms_dbfs, after.true_peak_dbtp, after.integrated_lufs) == (
+        "later",
+        None,
+        None,
+        None,
+    )
+
+
+class RecordingMeasurer(FakeMeasurer):
+    """The setup's fixed levels, remembering the spans of each request."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requested: list[list[tuple[int, int]]] = []
+
+    @override
+    def measure(
+        self, samples: np.ndarray, sample_rate: int, spans: Sequence[tuple[int, int]]
+    ) -> Levels:
+        self.requested.append(list(spans))
+        return super().measure(samples, sample_rate, spans)
+
+
+def test_the_measurer_gets_only_the_regions_part_inside_the_window(tmp_path: Path) -> None:
+    regions = Regions(
+        {
+            "parts": [Region("0s", "0.25s", "intro"), Region("0.5s", "3s", "outro")],
+            "later": [Region("3s", "4s", "after")],
+        }
+    )
+    song = levels_song(regions)
+    setup = Setup(tmp_path, song=song)
+    measurer = RecordingMeasurer()
+    setup.tools = dataclasses.replace(setup.tools, measurer=measurer)
+
+    report = setup.analyze_complete(song)
+
+    # The mix is measured last. The region past the window end is cut there, and the region
+    # wholly outside is not asked for, so it reports null levels.
+    assert measurer.requested[-1] == [(0, 12000), (24000, 48000)]
+    assert report.mix.region_levels[2].rms_dbfs is None
+
+
+def test_a_marker_near_the_window_edge_is_measured_to_the_edge(tmp_path: Path) -> None:
+    song = levels_song(markers=Markers({"edge": "0.9s", "gone": "5s", "start": "0s"}))
+    setup = Setup(tmp_path, song=song)
+
+    report = setup.analyze_complete(song)
+
+    mix = setup.audio_files.read(setup.mix_path(), 48000).samples
+    assert [(level.name, level.rms_dbfs) for level in report.mix.marker_levels] == [
+        ("edge", span_dbfs(mix, [(31200, 48000)])[0]),
+        ("gone", None),
+        ("start", span_dbfs(mix, [(0, 12000)])[0]),
+    ]
+
+
+def test_the_mix_reports_region_marker_and_dropout_levels(tmp_path: Path) -> None:
+    notes = (
+        Note(at="0s", pitch=60, length="0.5s", velocity=100),
+        Note(at="0.6s", pitch=60, length="0.4s", velocity=100),
+    )
+    plain = levels_song(notes=notes)
+    gap = Regions({"parts": [Region("0.45s", "0.65s", "rest", deliberate=True)]})
+    setup = Setup(tmp_path, song=plain, instrument=gated_instrument())
+
+    candidates = setup.analyze_complete(plain).mix.dropout_candidates
+    covered = levels_song(gap, Markers({"hit": "0.6s"}), notes=notes)
+    setup = Setup(tmp_path / "again", song=covered, instrument=gated_instrument())
+    report = setup.analyze_complete(covered)
+
+    assert [(c.channel, c.start_s, c.end_s, c.start_beat, c.end_beat) for c in candidates] == [
+        (0, 0.5, 0.6, 1.0, 1.2),
+        (1, 0.5, 0.6, 1.0, 1.2),
+    ]
+    assert report.mix.dropout_candidates == ()
+    assert [level.layer for level in report.mix.region_levels] == ["parts"]
+    assert [level.name for level in report.mix.marker_levels] == ["hit"]
+    data = json.loads(
+        setup.record(report.record_key).joinpath("report.json").read_text(encoding="utf-8")
+    )
+    assert {"region_levels", "marker_levels", "dropout_candidates"} <= set(data["mix"])
+    assert report_from_data(data) == report
+
+
+def test_the_dropout_and_marker_policies_enter_the_analysis_definition(tmp_path: Path) -> None:
+    definition = analysis_definition(Setup(tmp_path).tools)
+    assert isinstance(definition, dict)
+    assert definition["dropouts"] == {
+        "window_s": 0.01,
+        "hop_s": 0.001,
+        "min_s": 0.05,
+        "silence_dbfs": -60.0,
+    }
+    assert definition["markers"] == {"span_s": 0.25}

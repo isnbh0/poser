@@ -967,7 +967,7 @@ class Mixer(Protocol):
 
 @runtime_checkable
 class Measurer(Protocol):
-    """Measures loudness and band levels."""
+    """Measures loudness, true peak, and band levels."""
 
     @property
     def definition(self) -> JsonValue:
@@ -975,10 +975,16 @@ class Measurer(Protocol):
         name and the versions of the libraries whose numbers a record keeps."""
         ...
 
-    def measure(self, audio: "Audio") -> "Levels":
-        """Return the audio's levels. Precondition: `audio` holds at least one frame, as
-        every stem and mix does. A measurement that needs more audio, such as integrated loudness
-        below the 400 ms gating block, reports None."""
+    def measure(
+        self, samples: "np.ndarray", sample_rate: int, spans: Sequence[tuple[int, int]]
+    ) -> "Levels":
+        """Return the samples' levels, and the true peak and loudness of each span.
+
+        `samples` is a finite float32 array shaped `(channels, frames)`, with one or two
+        channels and at least one frame, at `sample_rate`. Each span is a `(start, end)` pair of
+        sample indices with `0 <= start < end <= frames`, and `Levels.spans` holds one entry per
+        span, in order. A measurement that needs more audio, such as integrated loudness below
+        the 400 ms gating block, reports None."""
         ...
 
 

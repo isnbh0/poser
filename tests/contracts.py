@@ -18,6 +18,7 @@ from helpers import tracks_of
 
 from poser.adapters.pedalboard.formats import PresetError, PresetFormat
 from poser.core.audio import (
+    FLOOR_DBFS,
     NUM_CHANNELS,
     SAMPLE_RATE,
     Audio,
@@ -47,7 +48,7 @@ from poser.core.ports import (
     StemMeta,
     Visualizer,
 )
-from poser.core.report import BANDS, Levels
+from poser.core.report import BANDS, Levels, SpanLevels
 from poser.core.song import Note, Song, SongError, Track
 from poser.core.sounds import SoundRef
 from poser.core.statuses import SoundFailureStatus, StemStatus
@@ -535,25 +536,42 @@ def check_mixer_contract(mixer: object) -> None:
 
 
 def check_measurer_contract(measurer: object) -> None:
-    """Check a Measurer: levels for every band, and no loudness for silence."""
+    """Check a Measurer: levels for every band, a true peak, one SpanLevels per span, and no
+    loudness for silence, for mono and stereo audio."""
     assert isinstance(measurer, Measurer)
-    tone = np.sin(2 * np.pi * 440 * np.arange(CONTRACT_FRAMES) / SAMPLE_RATE) * 0.5
-    for audio in (Audio(np.stack([tone, tone]).astype(np.float32)), constant_audio(0.0)):
-        levels = measurer.measure(audio)
+    tone = (np.sin(2 * np.pi * 440 * np.arange(CONTRACT_FRAMES) / SAMPLE_RATE) * 0.5).astype(
+        np.float32
+    )
+    middle = CONTRACT_FRAMES // 2
+    spans = ((0, middle), (middle, CONTRACT_FRAMES), (100, 101))
+    silence = np.zeros((2, CONTRACT_FRAMES), np.float32)
+    for samples in (np.stack([tone, tone]), tone[np.newaxis, :], silence):
+        levels = measurer.measure(samples, SAMPLE_RATE, spans)
         assert isinstance(levels, Levels), f"measure returned a {type(levels).__name__}"
         assert set(levels.bands_db) == set(BANDS), f"measured bands {sorted(levels.bands_db)}"
-    assert measurer.measure(constant_audio(0.0)).integrated_lufs is None
+        assert isinstance(levels.true_peak_dbtp, float)
+        assert len(levels.spans) == len(spans), f"{len(levels.spans)} span levels for 3 spans"
+        assert all(isinstance(level, SpanLevels) for level in levels.spans)
+        assert measurer.measure(samples, SAMPLE_RATE, ()).spans == ()
+    quiet = measurer.measure(silence, SAMPLE_RATE, spans)
+    assert quiet.integrated_lufs is None
+    assert [level.integrated_lufs for level in quiet.spans] == [None] * len(spans)
+    assert quiet.true_peak_dbtp == FLOOR_DBFS
+    # A span shorter than 400 ms has no loudness, and the whole tone has some.
+    loud = measurer.measure(np.stack([tone, tone]), SAMPLE_RATE, spans)
+    assert loud.integrated_lufs is not None
+    assert loud.spans[2].integrated_lufs is None
+    assert loud.true_peak_dbtp > FLOOR_DBFS
     # The precondition is one frame: a short audio measures, and loudness may read None.
     for frames in (1, 100, SAMPLE_RATE // 10, 19_199):
-        levels = measurer.measure(constant_audio(0.1, frames))
+        short = np.full((NUM_CHANNELS, frames), 0.1, dtype=np.float32)
+        levels = measurer.measure(short, SAMPLE_RATE, ((0, frames),))
         assert set(levels.bands_db) == set(BANDS), (
             f"{frames} frames measured {sorted(levels.bands_db)}"
         )
-    # Under 400 ms there is no integrated loudness to read.
-    for frames in (1, 19_199):
-        assert measurer.measure(constant_audio(0.1, frames)).integrated_lufs is None, (
-            f"{frames} frames read a loudness"
-        )
+        assert len(levels.spans) == 1
+        # Under 400 ms there is no integrated loudness to read.
+        assert levels.integrated_lufs is None, f"{frames} frames read a loudness"
 
 
 def check_visualizer_contract(visualizer: object, tmp_path: Path) -> None:

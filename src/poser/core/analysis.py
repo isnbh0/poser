@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from poser.core.audio import Audio, to_dbfs
+from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS, Audio, to_dbfs
 from poser.core.automation import Lane, ResolvedLane, resolve, resolved_envelope
 from poser.core.cache import RECORD_SCHEMA_VERSION, mix_key, record_key
 from poser.core.graph import Graph, GraphNode
@@ -52,10 +52,15 @@ from poser.core.ports import (
 from poser.core.rendering import Notify, ignore_progress, require_stem_format
 from poser.core.report import (
     BANDS,
+    DROPOUT_HOP_S,
+    DROPOUT_MIN_S,
+    DROPOUT_WINDOW_S,
+    MARKER_SPAN_S,
     MIX_NAME,
     AnalyzedNode,
     CompleteReport,
     IncompleteReport,
+    Levels,
     LevelSpan,
     MeasuredNode,
     Measurements,
@@ -63,9 +68,16 @@ from poser.core.report import (
     Report,
     UnplannedNode,
     UnrenderedNode,
+    deliberate_spans,
+    dropout_candidates,
+    dropout_finding,
     gain_record,
     level_spans,
+    marker_levels,
     mix_defects,
+    place_regions,
+    region_bounds,
+    region_levels,
     report_from_data,
     report_to_data,
     silent_defects,
@@ -94,6 +106,13 @@ def analysis_definition(tools: "AnalysisTools") -> JsonValue:
         "measurer": tools.measurer.definition,
         "visualizer": tools.visualizer.definition,
         "bands": {name: list(band) for name, band in BANDS.items()},
+        "dropouts": {
+            "window_s": DROPOUT_WINDOW_S,
+            "hop_s": DROPOUT_HOP_S,
+            "min_s": DROPOUT_MIN_S,
+            "silence_dbfs": SILENCE_DBFS,
+        },
+        "markers": {"span_s": MARKER_SPAN_S},
     }
 
 
@@ -104,18 +123,32 @@ def measure(
     bands through the measurer. `audio` is a node's stem or the mix cut to the graph's window, and
     `spans` are the graph's `level_spans`. The one `np.abs` pass feeds both the peak and the
     clipping count."""
+    return _measure(audio, graph, measurer, spans, ())[0]
+
+
+def _measure(
+    audio: Audio,
+    graph: Graph,
+    measurer: Measurer,
+    spans: Sequence[LevelSpan],
+    measured_spans: Sequence[tuple[int, int]],
+) -> tuple[Measurements, Levels]:
+    """Measure audio as `measure` does, asking the measurer also for the levels of
+    `measured_spans`, and return the measurements with the measurer's levels."""
     samples = audio.samples
-    levels = measurer.measure(audio)
+    levels = measurer.measure(samples, SAMPLE_RATE, measured_spans)
     timeline = graph.timeline
     bounds = [timeline.window_bounds(Beats(span.beat), Beats(span.end)) for span in spans]
     magnitudes = np.abs(samples)
-    return Measurements(
+    measurements = Measurements(
         peak_dbfs=to_dbfs(float(magnitudes.max(initial=0.0))),
+        true_peak_dbtp=levels.true_peak_dbtp,
         integrated_lufs=levels.integrated_lufs,
         clipped_samples=int(np.count_nonzero(magnitudes > 1.0)),
         bands_db=levels.bands_db,
         span_dbfs=tuple(span_dbfs(samples, bounds)),
     )
+    return measurements, levels
 
 
 def windowed(audio: Audio, timeline: Timeline) -> Audio:
@@ -452,12 +485,21 @@ def _mix(
     tools.visualizer.draw(mixed, mix_image, MIX_NAME)
     mix_path = record.path(f"audio/{MIX_NAME}{audio_files.suffix}")
     audio_files.write(mix_path, mixed)
-    measurements = measure(mixed, graph, tools.measurer, spans)
+    timeline = graph.timeline
+    placed = place_regions(graph.regions, timeline.window_bounds)
+    measurements, levels = _measure(mixed, graph, tools.measurer, spans, region_bounds(placed))
+    quiet = dropout_candidates(mixed.samples, SAMPLE_RATE, deliberate_spans(placed))
     return MixReport(
         record.relative(mix_path),
         measurements,
         record.relative(mix_image),
         tuple(mix_defects(measurements)),
+        region_levels(mixed.samples, placed, levels.spans),
+        marker_levels(mixed.samples, timeline.markers, timeline.window_bounds),
+        tuple(
+            dropout_finding(run, SAMPLE_RATE, timeline.window_start_s, timeline)
+            for run in quiet.candidates
+        ),
     )
 
 

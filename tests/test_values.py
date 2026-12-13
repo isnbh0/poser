@@ -34,6 +34,7 @@ from poser.core.report import (
     MeasuredNode,
     Measurements,
     MixReport,
+    SpanLevels,
     UnplannedNode,
     UnrenderedNode,
 )
@@ -67,6 +68,7 @@ def _bad(factory: Callable[..., object], *args: object, **kwargs: object) -> Non
 def _measurements(**changes: object) -> dict[str, object]:
     fields: dict[str, object] = {
         "peak_dbfs": -6.0,
+        "true_peak_dbtp": -5.5,
         "integrated_lufs": -14.0,
         "clipped_samples": 0,
         "bands_db": dict(BANDS_DB),
@@ -81,6 +83,9 @@ def _mix(**changes: object) -> dict[str, object]:
         "measurements": _make(Measurements, **_measurements()),
         "spectrogram": "images/mix.png",
         "defects": (),
+        "region_levels": (),
+        "marker_levels": (),
+        "dropout_candidates": (),
     }
     return {**fields, **changes}
 
@@ -467,14 +472,27 @@ def test_sound_key_needs_a_version() -> None:
 
 
 def test_levels() -> None:
-    levels = Levels(None, BANDS_DB)
+    levels = Levels(None, BANDS_DB, -3.0)
     assert dict(levels.bands_db) == BANDS_DB
-    _bad(Levels, math.nan, BANDS_DB)
-    _bad(Levels, True, BANDS_DB)
-    _bad(Levels, -14.0, {**BANDS_DB, "air": 0.0})
-    _bad(Levels, -14.0, dict.fromkeys(list(BANDS)[1:], 0.0))
-    _bad(Levels, -14.0, {**BANDS_DB, "sub": math.inf})
-    _bad(Levels, -14.0, [0.0] * len(BANDS))
+    assert levels.spans == ()
+    spans = (SpanLevels(-3.0, None), SpanLevels(-4.0, -14.0))
+    assert _make(Levels, None, BANDS_DB, -3.0, list(spans)).spans == spans
+    _bad(Levels, math.nan, BANDS_DB, -3.0)
+    _bad(Levels, True, BANDS_DB, -3.0)
+    _bad(Levels, -14.0, {**BANDS_DB, "air": 0.0}, -3.0)
+    _bad(Levels, -14.0, dict.fromkeys(list(BANDS)[1:], 0.0), -3.0)
+    _bad(Levels, -14.0, {**BANDS_DB, "sub": math.inf}, -3.0)
+    _bad(Levels, -14.0, [0.0] * len(BANDS), -3.0)
+    _bad(Levels, -14.0, BANDS_DB, math.inf)
+    _bad(Levels, -14.0, BANDS_DB, None)
+    _bad(Levels, -14.0, BANDS_DB, -3.0, (-3.0,))
+
+
+def test_span_levels() -> None:
+    assert SpanLevels(-3.0, None).integrated_lufs is None
+    _bad(SpanLevels, math.nan, None)
+    _bad(SpanLevels, -3.0, math.inf)
+    _bad(SpanLevels, True, -14.0)
 
 
 def test_measurements() -> None:
@@ -484,6 +502,8 @@ def test_measurements() -> None:
     for changes in (
         {"peak_dbfs": math.inf},
         {"peak_dbfs": True},
+        {"true_peak_dbtp": math.inf},
+        {"true_peak_dbtp": None},
         {"integrated_lufs": math.nan},
         {"clipped_samples": -1},
         {"clipped_samples": True},
@@ -599,7 +619,7 @@ def test_reports() -> None:
 def test_collections_are_immutable_copies() -> None:
     bands = dict(BANDS_DB)
     bars = [-10.0, -12.0]
-    measurements = _make(Measurements, -6.0, -14.0, 0, bands, bars)
+    measurements = _make(Measurements, -6.0, -5.5, -14.0, 0, bands, bars)
     bands["sub"] = 0.0
     bars.append(0.0)
     assert measurements.bands_db["sub"] == -20.0

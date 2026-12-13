@@ -277,6 +277,8 @@ def test_the_definition_assembles_the_tools_identities_and_the_bands() -> None:
         "measurer": tools.measurer.definition,
         "visualizer": tools.visualizer.definition,
         "bands": {name: list(band) for name, band in BANDS.items()},
+        "dropouts": {"window_s": 0.01, "hop_s": 0.001, "min_s": 0.05, "silence_dbfs": -60.0},
+        "markers": {"span_s": 0.25},
     }
 
 

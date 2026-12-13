@@ -367,8 +367,9 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
   `unsupported_pitch`, `unsupported_expression`, or `upstream_failed`. It has `sound_key` and
   `detail`, and no `node_key`.
 
-`measurements` holds `peak_dbfs`, `integrated_lufs`, `clipped_samples`, `bands_db`, and
-`span_dbfs`, for a node and for the mix. Fields whose meaning is not obvious from their names:
+`measurements` holds `peak_dbfs`, `true_peak_dbtp`, `integrated_lufs`, `clipped_samples`,
+`bands_db`, and `span_dbfs`, for a node and for the mix. Fields whose meaning is not obvious
+from their names:
 
 | Field | Meaning |
 |---|---|
@@ -380,10 +381,14 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | `kind` | `instrument_track`, `audio_track`, `effect`, or `delay` |
 | `gain` | The node's terminal mix fader: a number of decibels, or an object `{"lane": [{"at", "value", "shape"}, ...]}` holding a lane's points as authored |
 | `peak_dbfs` | Highest sample level, in dB relative to full scale |
-| `integrated_lufs` | Loudness over the whole song; null when the audio is too short to measure |
+| `true_peak_dbtp` | Highest level of the reconstructed waveform, in dBTP: a 4x-oversampled estimate per ITU-R BS.1770-5 Annex 2, never below `peak_dbfs`. -120 for digital silence. `headroom` judges the mix's value only; a node's is information |
+| `integrated_lufs` | Loudness over the whole song, from whole 100 ms blocks, so a trailing partial block is ignored, with mono counted as one channel; null when the audio is shorter than 400 ms or silent |
 | `bands_db` | Level in each frequency band, relative and uncalibrated |
-| `spans` | The beat spans the levels cover, up to the song's last beat, each with `beat` and `end`: the declared bars, each with its bar `number`, where the song declares a meter, and 4-beat spans where it declares none. A last span that would be shorter than 0.25 beats joins the one before it |
+| `spans` | The beat spans the levels cover, from the window's start to its end, each with `beat` and `end`: the declared bars, each with its bar `number`, where the song declares a meter, and 4-beat spans where it declares none. The last span is cut at the window's end, and a span that starts before the window starts at it. A last span that would be shorter than 0.25 beats joins the one before it |
 | `span_dbfs` | RMS level of each entry of `spans` |
+| `region_levels` | The mix's levels over each region of each layer, in authored order: `layer`; `start` and `end`, the region's positions as authored, a number of beats or text such as `"2.5s"`; `text`; and `rms_dbfs` in dBFS, `true_peak_dbtp` in dBTP, and `integrated_lufs` in LUFS, rounded to 0.01 and measured over the part of the region inside the window. Digital silence reads -120 for `rms_dbfs` and `true_peak_dbtp`, not null. All three levels are null for a region wholly outside the window, and `integrated_lufs` is also null where the part inside is shorter than 400 ms or silent |
+| `marker_levels` | The mix's RMS level over 0.25 s either side of each marker, clipped to the window: `name` and `rms_dbfs` in dBFS, rounded to 0.01. Digital silence reads -120, not null; null means the marker's span lies wholly outside the window |
+| `dropout_candidates` | Stretches of the mix, per channel, that are silent where no `deliberate` region says they should be: `channel`, a 0-based index; `start_s` and `end_s`, seconds on the song's timeline; and `start_beat` and `end_beat`, numbers of beats. A candidate is a run of 10 ms RMS windows, at a 1 ms hop, all below -60 dBFS, that lasts at least 50 ms and does not include the window's first or last 10 ms window, since that is leading or trailing quiet. A `deliberate` region in any layer silences findings inside it, and a leftover piece of a run shorter than 50 ms is dropped. A candidate is a finding for a listener to audition, never a defect, and never fails the analysis. The thresholds are the `dropouts` and `markers` keys of the analysis definition, and changing one re-keys analysis |
 | `truncations` | The report's top-level list of notes the plan ended early because a later note of the same pitch starts first, on an instrument that sounds one voice per pitch. Each finding has `node`, `pitch`, `at` (where the earlier note starts: a number of beats, or a position text such as `"2.5s"`), `cut_at` (where the later note starts, in the same form; equal to `at` when the earlier note is dropped because both start together), `samples_removed` (the length of sound cut from the earlier note), and `expressions_removed` (the earlier note's expression events, its bend, pressure, and timbre changes, that fall after the cut and are dropped). A finding never fails the analysis |
 | `detail` | Why a node has no measurements |
 | `spectrogram` | The node's or the mix's spectrogram, as a path relative to the record directory |
@@ -411,7 +416,7 @@ out on any machine. On a slow machine, `[render] patience` in `poser.toml` multi
 `patience = 3` allows three times as long.
 
 Defects fail the analysis: `silent`, for a node or the mix; `clipping`, for mix samples beyond
-full scale; and `headroom`, for a mix peak above -1 dBFS.
+full scale; and `headroom`, for a mix `true_peak_dbtp` above -1 dBTP.
 
 Renders are served by persistent workers, up to `[render] concurrency` per plugin-set key: a
 key's first job starts one worker, and more start only when jobs would wait for one, so
@@ -432,9 +437,10 @@ on success. Choose a destination that does not exist yet, neither lies inside no
 render store (`renders/` by default), and contains neither `POSER.md` nor the song's inputs
 (the song, its includes, its clip files, `poser.toml`, and `uv.lock`). Repeat
 `--include <source-relative-file>` for declared local source dependencies;
-`uv run export-song --help` lists the other options.
-Exit code 0 means published; 3 means another run holds the song's lock, so wait and rerun; any
-other code means nothing was published, and the message says why. The manifest records
+`uv run export-song --help` lists the other options. Export publishes only an analysis without
+defects, so a mix over the true-peak ceiling (`headroom`) fails it.
+Exit code 0 means published; 3 means another run holds the song's lock, so wait and rerun;
+any other code means nothing was published, and the message says why. The manifest records
 `listening: "not_auditioned"`; report any actual audition separately. See the
 [export contract](https://github.com/isnbh0/poser/blob/main/docs/setup.md#export-contract)
 for manifest details, portability, and reproducibility limits.
@@ -564,7 +570,9 @@ or reason as `detail`. Neither line changes the exit code. Each vocabulary's own
 its rule. Set `deliberate` on a region whose label is intended despite the notes, as in
 `Region(0, 4, "C", deliberate=True)`: the check still runs, and its warning becomes a
 `deliberate: <detail>` line. A `deliberate` region the notes agree with, or one in a layer nothing
-checks, says so on its `deliberate` line.
+checks, says so on its `deliberate` line. A `deliberate` region in any layer also silences
+dropout findings inside it, so `Region(8, 10, "rest", deliberate=True)` marks beats 8 to 10 as
+quiet on purpose.
 
 It then prints each framework's reading, without loading plugins or touching renders. Repeat
 `--track <name>` to read only those pitched tracks (the default is every pitched track), and

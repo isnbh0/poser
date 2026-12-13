@@ -457,7 +457,7 @@ def test_readme_analysis_example_matches_serialized_report() -> None:
     (example,) = re.findall(r"```json\n(.*?)```", demo, re.DOTALL)
     documented = json.loads(example)
     bands = dict.fromkeys(BANDS, -30.0)
-    measurements = Measurements(-6.0, -14.0, 0, bands, (-12.0,))
+    measurements = Measurements(-6.0, -5.5, -14.0, 0, bands, (-12.0,))
     node = AnalyzedNode(
         "lead",
         "instrument_track",
@@ -469,7 +469,7 @@ def test_readme_analysis_example_matches_serialized_report() -> None:
         (),
         "images/node-0.png",
     )
-    mix = MixReport("audio/mix.wav", measurements, "images/mix.png", ())
+    mix = MixReport("audio/mix.wav", measurements, "images/mix.png", (), (), (), ())
     serialized = report_to_data(
         CompleteReport("example", "3" * 64, "2" * 64, "4" * 64, (LevelSpan(0, 4),), (node,), mix)
     )
