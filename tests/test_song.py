@@ -15,6 +15,7 @@ from poser.core.meter import NO_METER, Meter, MeterSpan
 from poser.core.music import chord, notes, pitch, scale, swing
 from poser.core.names import Identifier, TrackName
 from poser.core.regions import NO_REGIONS, Region, Regions
+from poser.core.rules import ExpressionKind, ExpressionPoint
 from poser.core.song import (
     Note,
     NoteData,
@@ -27,7 +28,7 @@ from poser.core.song import (
     song_to_data,
 )
 from poser.core.sounds import SoundRef
-from poser.core.timeline import Beats
+from poser.core.timeline import Beats, Seconds
 
 
 def track_data(data: SongData, index: int) -> TrackData:
@@ -1137,3 +1138,73 @@ def test_a_meter_that_is_not_a_list_is_a_song_error(value: object) -> None:
     with pytest.raises(SongError) as error:
         parse_song({**valid_song(), "meter": value})
     assert error.value.problems == [f"meter: must be a list of meter spans, got {value!r}"]
+
+
+# Note expressions
+
+
+def expressive_song(expressions: object) -> dict[str, object]:
+    track = valid_track()
+    track["notes"] = [{**valid_note(), "expressions": expressions}]
+    return {"bpm": 120, "tracks": [track]}
+
+
+def test_a_note_reads_expressions_with_beat_and_duration_offsets() -> None:
+    song = parse_song(
+        expressive_song(
+            {
+                "pressure": [{"at": 0, "value": 0.25}, {"at": "250ms", "value": 1}],
+                "bend": [{"at": 0.5, "value": -2.5, "shape": "linear"}, {"at": 0.75, "value": 0}],
+            }
+        )
+    )
+
+    note = tracks_of(song)[0].notes[0]
+    assert note.expressions[ExpressionKind.BEND] == (
+        ExpressionPoint(0.5, -2.5, "linear"),
+        ExpressionPoint(0.75, 0),
+    )
+    assert note.expressions[ExpressionKind.PRESSURE][1].at == Seconds(0.25)
+    assert note == Note(
+        0,
+        60,
+        1,
+        100,
+        expressions={
+            "bend": [ExpressionPoint(0.5, -2.5, "linear"), ExpressionPoint(0.75, 0)],
+            "pressure": [ExpressionPoint(0, 0.25), ExpressionPoint("250ms", 1)],
+        },
+    )
+    assert parse_song(song_to_data(song)) == song
+
+
+@pytest.mark.parametrize(
+    ("expressions", "problem"),
+    [
+        ({"bend": [{"at": 0, "value": 49}]}, "expressions.bend[0].value: must be a number from"),
+        ({"bend": [{"at": 0, "value": -48.5}]}, "expressions.bend[0].value: must be a number"),
+        ({"pressure": [{"at": 0, "value": 1.5}]}, "expressions.pressure[0].value: must be"),
+        ({"timbre": [{"at": 0, "value": -0.1}]}, "expressions.timbre[0].value: must be"),
+        ({"vibrato": [{"at": 0, "value": 0}]}, "vibrato"),
+        ({"bend": []}, "expressions.bend"),
+        ({"bend": [{"at": 0, "value": 0, "shape": "curve"}]}, "shape: must be step or linear"),
+        ({"bend": [{"at": "slam", "value": 0}]}, "expressions.bend[0].at"),
+        ({"bend": [{"at": 0.5, "value": 0}, {"at": 0.5, "value": 1}]}, "must be after"),
+        ({"bend": [{"at": 0, "value": 0, "shape": "linear"}]}, "linear needs a later point"),
+        ({"bend": [{"at": 1, "value": 0}]}, "must fall before the end of the note at beat 0"),
+        ({"bend": [{"at": "250ms", "value": 0}, {"at": "1s", "value": 1}]}, "must fall before"),
+        ({"bend": [{"at": "500ms", "value": 0}]}, "must fall before"),
+        ("bend", "expressions"),
+    ],
+)
+def test_an_invalid_note_expression_is_a_song_error(expressions: object, problem: str) -> None:
+    with pytest.raises(SongError) as error:
+        parse_song(expressive_song(expressions))
+    assert any(problem in line for line in error.value.problems), error.value.problems
+
+
+def test_a_python_note_rejects_an_expression_out_of_its_kinds_range() -> None:
+    with pytest.raises(SongError, match=r"expressions\.pressure\[0\]\.value"):
+        Note(0, 60, 1, 100, expressions={"pressure": [ExpressionPoint(0, 1.5)]})
+    with pytest.raises(SongError, match="value"):
+        ExpressionPoint(0, float("nan"))

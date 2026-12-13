@@ -70,10 +70,19 @@ Then continue with the rest of the upgrade steps in [upgrading](../../docs/upgra
 
 ### Write a sound
 
-A sound is a pair of files: `<name>.scsyndef`, a compiled SynthDef, and `<name>.json`, its sidecar
-(`{"cc": {}}` when no controller is mapped). Write the `.scsyndef` from the SuperCollider IDE or
-`sclang`, which the SuperCollider installer ships on macOS and Windows; `sclang` accepts forward
-slashes in Windows paths. This writes `pad.scsyndef` into the named folder:
+A sound is a pair of files: `<name>.scsyndef`, a compiled SynthDef, and `<name>.json`, its sidecar,
+a JSON object with two optional keys: `cc` maps controller numbers 0 to 119 to parameter names, and
+`expressions` maps `pressure` and `timbre` to parameter names (`bend` always sets `freq`). `{}`
+maps nothing. An `expressions` parameter is not `freq` or `gate`, and `pressure`, `timbre`, and
+`cc` map no parameter in common:
+
+```json
+{"cc": {"74": "cutoff"}, "expressions": {"pressure": "amp_mod", "timbre": "brightness"}}
+```
+
+Write the `.scsyndef` from the SuperCollider IDE or `sclang`, which the SuperCollider installer
+ships on macOS and Windows; `sclang` accepts forward slashes in Windows paths. This writes
+`pad.scsyndef` into the named folder:
 
 ```supercollider
 SynthDef(\pad, { |out = 0, freq = 440, gate = 1, amp = 0.2|

@@ -30,9 +30,11 @@ from poser.core.rules import (
     GAIN_MAX_DB,
     GAIN_MIN_DB,
     Note,
+    Shape,
     gain_db_problems,
     is_int,
     is_number,
+    is_shape,
     plain_number,
 )
 from poser.core.timeline import (
@@ -41,8 +43,11 @@ from poser.core.timeline import (
     PositionLike,
     Step,
     Timeline,
+    duration_to_data,
     parse_position,
+    placement_problems,
     position_problem,
+    position_text,
     position_to_data,
 )
 
@@ -52,18 +57,11 @@ if TYPE_CHECKING:
 # MIDI controllers 120 to 127 are channel mode messages, such as All Notes Off, not controls.
 CONTROL_MAX = 119
 CONTROL_VALUE_MAX = 127
-# `step` holds a value until the next point; `linear` ramps to that point.
-type Shape = Literal["step", "linear"]
-SHAPES: tuple[Shape, ...] = ("step", "linear")
 # A gain point's value is a number of decibels, or silence.
 type PointValue = float | Literal["off"]
 OFF: Literal["off"] = "off"
 
 _TARGET = re.compile(r"cc:(0|[1-9][0-9]*)")
-
-
-def is_shape(value: object) -> bool:
-    return value in SHAPES
 
 
 @dataclass(frozen=True)
@@ -306,6 +304,38 @@ def timed_extents(members: Sequence[tuple[str, Timed]]) -> list[Extent]:
                 for index, point in enumerate(lane.points)
             ]
     return extents
+
+
+def expression_placement_problems(
+    timeline: Timeline, members: Sequence[tuple[str, Timed]]
+) -> list[str]:
+    """Check the timing of the members' note expressions on a built timeline: each kind's points
+    run strictly forward and the last does not ramp (the timeline's ordering law for a series of
+    offsets from the note start), and every point resolves to a sample before the note's end
+    sample. The members' values must be valid."""
+    series: list[list[Step]] = []
+    problems: list[str] = []
+    for prefix, member in members:
+        for index, note in enumerate(member.notes):
+            if not note.expressions:
+                continue
+            where = f"{prefix}.notes[{index}]"
+            start = timeline.sample(note.at)
+            end = max(timeline.sample(timeline.end(note.at, note.length)), start + 1)
+            for kind, points in note.expressions.pairs:
+                series.append(
+                    [
+                        Step(f"{where}.expressions.{kind}[{n}]", point.at, point.shape == "linear")
+                        for n, point in enumerate(points)
+                    ]
+                )
+                problems += [
+                    f"{where}.expressions.{kind}[{number}].at: must fall before the end of the "
+                    f"note at {position_text(note.at)}, got {duration_to_data(point.at)!r}"
+                    for number, point in enumerate(points)
+                    if timeline.sample(timeline.end(note.at, point.at)) >= end
+                ]
+    return problems + placement_problems(timeline, (), series=series)
 
 
 def timed_steps(members: Sequence[tuple[str, Timed]]) -> list[list[Step]]:

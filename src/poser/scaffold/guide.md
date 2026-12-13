@@ -85,6 +85,7 @@ def build() -> Song:
 | `velocity` | note | integer | 1 to 127 |
 | `value` | point | integer; decibels or `off` in a `gain` lane | 0 to 127 for a `cc:<n>` target; -60 to 12 or `off` for a `gain` lane |
 | `shape` | point, optional | `step` or `linear` | |
+| `expressions` | note, optional | `bend`, `pressure`, `timbre` to lists of points | `bend` -48 to 48 semitones, `pressure` and `timbre` 0 to 1 |
 | `regions` | song, optional | layer names to lists of regions | lowercase letters, digits, `_`, `-`, starting with a letter or digit |
 | `end` | region; window; meter span, optional | position; number for a meter span | after `start` or `beat` |
 | `text` | region | text | one line, no leading or trailing spaces |
@@ -128,6 +129,40 @@ tracks:
         - {at: "drop - 2", value: 20, shape: linear}
         - {at: "drop + 4", value: 100}
 ```
+
+A note's `expressions` shape that one note while it sounds: `bend` moves its pitch by a number of
+semitones, and `pressure` and `timbre` are values from 0 to 1 that an instrument may map to its
+own parameters. Each kind has its own list of points. A point's `at` is an offset from the note's
+start, read like the note's `length`: beats as a number, or text such as `"250ms"`. Offsets
+strictly increase and fall before the note's end, and the last point cannot be `linear`; a
+breach is a load error naming the note. A `step` point holds its value until the next point and a
+`linear` point ramps to it. A kind holds its first point's value from the note's start, and its
+last point's value to the note's end. A sound declares the kinds it honors, and a track with a
+note using another kind fails as `unsupported_expression`; poser's own adapters say which they
+honor in their sections of this guide. Here a note bends up two semitones over its first beat and
+presses harder in its second:
+
+```yaml
+bpm: 120
+tracks:
+  - name: lead
+    sound: "{first_instrument}"
+    notes:
+      - at: 0
+        pitch: 60
+        length: 2
+        velocity: 100
+        expressions:
+          bend:
+            - {at: 0, value: 0, shape: linear}
+            - {at: 1, value: 2}
+          pressure:
+            - {at: 1, value: 0.8}
+```
+
+In Python, after `from poser import ExpressionPoint, Note`, write
+`Note(0, 60, 2, 100, expressions={"bend": [ExpressionPoint(0, 0, "linear"),
+ExpressionPoint(1, 2)]})`.
 
 In a position with an offset, `+` or `-` has a space on each side (`"slam - 69ms"`). A position may
 be negative, such as `-1` or `"-170ms"`, and a marker's value cannot refer to another marker.
@@ -329,7 +364,8 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
   stem whose audio cannot be read; run `render-song --force`. Both have `node_key`, `sound_key`,
   and `detail`.
 - A plan failure, with the meaning `render-song` gives it: `unknown_sound`, `load_failed`,
-  `unsupported_pitch`, or `upstream_failed`. It has `sound_key` and `detail`, and no `node_key`.
+  `unsupported_pitch`, `unsupported_expression`, or `upstream_failed`. It has `sound_key` and
+  `detail`, and no `node_key`.
 
 `measurements` holds `peak_dbfs`, `integrated_lufs`, `clipped_samples`, `bands_db`, and
 `span_dbfs`, for a node and for the mix. Fields whose meaning is not obvious from their names:
@@ -348,7 +384,7 @@ and images; otherwise it is `incomplete`, with no `mix` key. Every node has `nam
 | `bands_db` | Level in each frequency band, relative and uncalibrated |
 | `spans` | The beat spans the levels cover, up to the song's last beat, each with `beat` and `end`: the declared bars, each with its bar `number`, where the song declares a meter, and 4-beat spans where it declares none. A last span that would be shorter than 0.25 beats joins the one before it |
 | `span_dbfs` | RMS level of each entry of `spans` |
-| `truncations` | The report's top-level list of notes the plan ended early because a later note of the same pitch starts first, on an instrument that sounds one voice per pitch. Each finding has `node`, `pitch`, `at` (where the earlier note starts: a number of beats, or a position text such as `"2.5s"`), `cut_at` (where the later note starts, in the same form; equal to `at` when the earlier note is dropped because both start together), `samples_removed` (the length of sound cut from the earlier note), and `expressions_removed` (expression events dropped with it). A finding never fails the analysis |
+| `truncations` | The report's top-level list of notes the plan ended early because a later note of the same pitch starts first, on an instrument that sounds one voice per pitch. Each finding has `node`, `pitch`, `at` (where the earlier note starts: a number of beats, or a position text such as `"2.5s"`), `cut_at` (where the later note starts, in the same form; equal to `at` when the earlier note is dropped because both start together), `samples_removed` (the length of sound cut from the earlier note), and `expressions_removed` (the earlier note's expression events, its bend, pressure, and timbre changes, that fall after the cut and are dropped). A finding never fails the analysis |
 | `detail` | Why a node has no measurements |
 | `spectrogram` | The node's or the mix's spectrogram, as a path relative to the record directory |
 | `path` | The mix's audio file, as a path relative to the record directory |
@@ -361,7 +397,8 @@ The bands are `sub` 20–60 Hz, `bass` 60–250 Hz, `low_mid` 250–500 Hz, `mid
 
 Track statuses from `render-song`: `rendered`, `silent`, `unknown_sound`, `load_failed`, `crashed`,
 `timed_out`, `late_start`, `unsupported_pitch`, which means the track has a fractional pitch and its
-instrument plays only whole pitches, `unusable_clip`, which means a clip's file is missing, is not
+instrument plays only whole pitches, `unsupported_expression`, which means a note has an expression
+its sound does not honor, `unusable_clip`, which means a clip's file is missing, is not
 48 kHz mono or stereo, or is shorter than the clip needs, `clip_changed`, which means a clip's file
 changed after the plan read it, and `upstream_failed`, which means the node was
 skipped because an upstream node did not render. A track whose sound begins more than 0.1 s after

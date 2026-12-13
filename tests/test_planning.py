@@ -35,6 +35,7 @@ from poser.core.names import Identifier, NodeName
 from poser.core.performance import NoteOff, NoteOn, Performance, PitchSupport
 from poser.core.planning import GroupUnit, Plan, TrackUnit, Unit, Unplanned, plan, resolve_all
 from poser.core.ports import Effect, Instrument, MemberWire, SoundFailure
+from poser.core.rules import ExpressionPoint
 from poser.core.song import Note
 from poser.core.statuses import SkipStatus, SoundFailureStatus
 
@@ -272,6 +273,24 @@ def test_a_fractional_pitch_on_a_whole_pitch_instrument_is_unsupported_pitch() -
     assert isinstance(lead, Unplanned)
     assert lead.status is SkipStatus.UNSUPPORTED_PITCH
     assert isinstance(unit_of(graph, "lead", PitchSupport.CONTINUOUS), TrackUnit)
+
+
+def test_an_undeclared_expression_is_unsupported_expression_naming_the_first_note() -> None:
+    pressed = {"pressure": [ExpressionPoint(0, 0.5)]}
+    graph = chain(
+        notes=(Note(2, 62, 1, 100, expressions=pressed), Note(1, 60, 1, 100, expressions=pressed))
+    )
+
+    lead = unit_of(graph, "lead")
+
+    assert isinstance(lead, Unplanned)
+    assert lead.status is SkipStatus.UNSUPPORTED_EXPRESSION
+    assert lead.detail == (
+        "sound 'fake' does not honor the note expression pressure; 2 notes use it, "
+        "first at beat 1 with pitch 60; remove the expression or use a sound that honors it "
+        "(see the instrument's guide)"
+    )
+    assert isinstance(unit_of(chain(notes=(Note(0, 60, 1, 100),)), "lead"), TrackUnit)
 
 
 def test_a_track_unit_holds_the_performance_its_instrument_plays() -> None:

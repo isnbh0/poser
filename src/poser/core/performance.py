@@ -1,16 +1,23 @@
 """Performances: what an instrument plays for one track, as events in samples."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from itertools import pairwise
-from types import MappingProxyType
 from typing import cast
 
 from poser.core.automation import CONTROL_MAX, Point, Target, Timed, breakpoints
 from poser.core.graph import Graph
 from poser.core.jsonvalue import JsonValue, json_object
-from poser.core.rules import is_int, is_number, is_pitch, normal_pitch
+from poser.core.rules import (
+    EXPRESSION_RANGES,
+    ExpressionKind,
+    Note,
+    is_int,
+    is_number,
+    is_pitch,
+    normal_pitch,
+)
 from poser.core.timeline import Position, Timeline, position_text
 
 
@@ -26,14 +33,6 @@ class Voices(StrEnum):
 
     PER_PITCH = "per_pitch"  # One voice per pitch: a later note of a pitch cuts the earlier one.
     PER_NOTE = "per_note"  # Every note has its own voice, so overlapping notes both sound.
-
-
-class ExpressionKind(StrEnum):
-    """What a note expression moves: pitch in semitones, or a 0 to 1 pressure or timbre."""
-
-    BEND = "bend"
-    PRESSURE = "pressure"
-    TIMBRE = "timbre"
 
 
 def _check_int(owner: str, field: str, value: object, low: int, high: int | None) -> None:
@@ -82,15 +81,6 @@ class NoteOn:
         _check_pitch("NoteOn", self.pitch)
         _check_int("NoteOn", "velocity", self.velocity, 1, 127)
         object.__setattr__(self, "pitch", normal_pitch(self.pitch))
-
-
-EXPRESSION_RANGES: Mapping[ExpressionKind, tuple[float, float]] = MappingProxyType(
-    {
-        ExpressionKind.BEND: (-48.0, 48.0),  # Semitones.
-        ExpressionKind.PRESSURE: (0.0, 1.0),
-        ExpressionKind.TIMBRE: (0.0, 1.0),
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -275,11 +265,9 @@ class _Played:
     """A note as the performance plays it: its samples, and where truncation leaves its end."""
 
     index: int  # Authored order.
-    at: Position
-    pitch: float
-    velocity: int
     start: int
     end: int | None  # None while the note sounds to the render's end.
+    note: Note
     dropped: bool = False
 
 
@@ -310,27 +298,63 @@ def _played_notes(graph: Graph, timed: Timed) -> list[_Played]:
     for index, note in enumerate(timed.notes):
         start = timeline.sample(note.at)
         end = max(timeline.sample(timeline.end(note.at, note.length)), start + 1)
-        played.append(
-            _Played(
-                index,
-                note.at,
-                note.pitch,
-                note.velocity,
-                start,
-                end if end < timeline.frames else None,
-            )
-        )
-    played.sort(key=lambda note: (note.start, note.pitch, note.index))
+        played.append(_Played(index, start, end if end < timeline.frames else None, note))
+    played.sort(key=lambda item: (item.start, item.note.pitch, item.index))
     return played
 
 
-def _truncate(played: list[_Played], frames: int) -> list[Truncation]:
+# The value step of a linear expression segment, as a fraction of its kind's range: 1/128 of the
+# 0 to 1 range for pressure and timbre, and 1/64 of a semitone for bend.
+EXPRESSION_STEPS: dict[ExpressionKind, float] = {
+    ExpressionKind.BEND: 1 / 64,
+    ExpressionKind.PRESSURE: 1 / 128,
+    ExpressionKind.TIMBRE: 1 / 128,
+}
+
+
+def _expression_events(
+    timeline: Timeline, played: _Played, kind: ExpressionKind, voice: int
+) -> list[Expression]:
+    """Return one note's events of one expression kind, in sample order, with each sample's last
+    value kept and a value that repeats the current one dropped. Events past the render's end are
+    dropped; events at or after the note's own end are kept, for the caller to cut."""
+    note = played.note
+    points = note.expressions[kind]
+    step = EXPRESSION_STEPS[kind]
+    places = [timeline.end(note.at, point.at) for point in points]
+    raw: list[tuple[int, float]] = [(played.start, points[0].value)]
+    for index, point in enumerate(points):
+        raw.append((timeline.sample(places[index]), point.value))
+        if point.shape == "linear":
+            # The timing laws guarantee a later point.
+            first, last = point.value, points[index + 1].value
+            # Rounding first keeps a span such as 0.3 semitone from landing one step high.
+            count = max(1, math.ceil(round(abs(last - first) / step, 9)))
+            for number in range(1, count + 1):
+                fraction = (number - 0.5) / count
+                place = timeline.interpolate(places[index], places[index + 1], fraction)
+                value = last if number == count else first + number * (last - first) / count
+                raw.append((timeline.sample(place), value))
+    raw = [(sample, value) for sample, value in raw if sample < timeline.frames]
+    raw.sort(key=lambda event: event[0])  # Stable: later events of one sample stay later.
+    last_at_sample = {sample: position for position, (sample, _) in enumerate(raw)}
+    kept: list[Expression] = []
+    current: float | None = None
+    for position, (sample, value) in enumerate(raw):
+        if last_at_sample[sample] != position or value == current:
+            continue
+        current = value
+        kept.append(Expression(sample, voice, kind, value))
+    return kept
+
+
+def _truncate(played: list[_Played], frames: int) -> list[tuple[_Played, Truncation]]:
     """Cut each note that a later note of its pitch starts over, at that note's start, as a
     DAW's overlap removal does. A note that starts with the later one has no length left, so it
-    is dropped. Return the truncations in voice order."""
+    is dropped. Return the cut notes with their truncations in voice order."""
     by_pitch: dict[float, list[_Played]] = {}
-    for note in played:
-        by_pitch.setdefault(note.pitch, []).append(note)
+    for item in played:
+        by_pitch.setdefault(item.note.pitch, []).append(item)
     cut: list[tuple[_Played, Truncation]] = []
     for notes in by_pitch.values():
         for earlier, later in pairwise(notes):
@@ -338,27 +362,48 @@ def _truncate(played: list[_Played], frames: int) -> list[Truncation]:
             if later.start >= limit:
                 continue
             dropped = earlier.start == later.start
-            cut_at = earlier.at if dropped else later.at
-            removed = Truncation(earlier.pitch, earlier.at, cut_at, limit - later.start, 0)
+            cut_at = earlier.note.at if dropped else later.note.at
+            removed = Truncation(
+                earlier.note.pitch, earlier.note.at, cut_at, limit - later.start, 0
+            )
             earlier.end = later.start
             earlier.dropped = dropped
             cut.append((earlier, removed))
-    cut.sort(key=lambda pair: (pair[0].start, pair[0].pitch, pair[0].index))
-    return [truncation for _, truncation in cut]
+    cut.sort(key=lambda pair: (pair[0].start, pair[0].note.pitch, pair[0].index))
+    return cut
 
 
 def _perform(graph: Graph, timed: Timed, voices: Voices) -> Performed:
     timeline = graph.timeline
     played = _played_notes(graph, timed)
-    truncations = _truncate(played, timeline.frames) if voices is Voices.PER_PITCH else []
+    cut = _truncate(played, timeline.frames) if voices is Voices.PER_PITCH else []
+    removed: dict[int, int] = {}  # Expression events cut from each truncated note, by index.
     events: list[Event] = []
-    for voice, note in enumerate(note for note in played if not note.dropped):
-        events.append(NoteOn(note.start, voice, note.pitch, note.velocity))
-        if note.end is not None:
-            events.append(NoteOff(note.end, voice))
+    voice = 0
+    for item in played:
+        voice_events = [
+            event
+            for kind in ExpressionKind
+            if kind in item.note.expressions
+            for event in _expression_events(timeline, item, kind, voice)
+        ]
+        if item.end is not None:
+            cut_off = sum(event.sample >= item.end for event in voice_events)
+            voice_events = [event for event in voice_events if event.sample < item.end]
+            removed[item.index] = cut_off
+        if item.dropped:
+            continue
+        events.append(NoteOn(item.start, voice, item.note.pitch, item.note.velocity))
+        if item.end is not None:
+            events.append(NoteOff(item.end, voice))
+        events.extend(voice_events)
+        voice += 1
     events.extend(_control_events(timeline, timed))
     events.sort(key=lambda event: (event.sample, _rank(event)))
-    return Performed(Performance(timeline.frames, tuple(events)), tuple(truncations))
+    truncations = tuple(
+        replace(truncation, expressions_removed=removed[note.index]) for note, truncation in cut
+    )
+    return Performed(Performance(timeline.frames, events=tuple(events)), truncations)
 
 
 def perform(graph: Graph, timed: Timed) -> Performance:
@@ -370,6 +415,18 @@ def perform(graph: Graph, timed: Timed) -> Performance:
     starts, and a note still sounding at the render's end gets no note-off. Samples count from the
     render start. Voices number the notes in the order of start sample, then pitch, then authored
     order, so equal songs give equal performances.
+
+    A note's expressions become `Expression` events on its voice. Each kind holds its first
+    point's value from the note-on, which gets an event at the note's start sample, and each point
+    emits its own value at its sample. A `linear` point ramps to the next with the midpoint rule:
+    a segment from `v0` to `v1` splits into `n = max(1, ceil(|v1 - v0| / step))` equal steps (the
+    quotient rounded to 9 decimals first, so float error cannot add a step), and
+    step `k` from 1 to `n` carries `v0 + k * (v1 - v0) / n` (the last carries `v1`) at the
+    position where the line is halfway into that step, `(k - 0.5) / n` of the way along the
+    segment, interpolated in beats when both ends are beats and in seconds otherwise. The step is
+    1/128 for pressure and timbre, whose values run from 0 to 1, and 1/64 semitone for bend. Per
+    voice and kind, only the last event at a sample is kept, and an event that repeats the kind's
+    current value is dropped. An event at or past the performance's end is dropped.
     """
     return _perform(graph, timed, Voices.PER_NOTE).performance
 
@@ -381,19 +438,32 @@ class PitchProblem:
     detail: str  # Names the first offending note's beat and pitch, and how many notes are affected.
 
 
+@dataclass(frozen=True)
+class ExpressionProblem:
+    """Why a sound cannot play a member's notes: they use expressions it does not declare."""
+
+    detail: str  # Names the undeclared kinds, the first offending note's position, and the count.
+
+
 def perform_for(
-    graph: Graph, timed: Timed, pitches: PitchSupport, voices: Voices
-) -> Performed | PitchProblem:
-    """Return what the member's instrument plays on a sound with these voices, or the problem when
-    it cannot play the pitches.
+    graph: Graph,
+    timed: Timed,
+    pitches: PitchSupport,
+    voices: Voices,
+    expressions: frozenset[ExpressionKind],
+) -> Performed | PitchProblem | ExpressionProblem:
+    """Return what the member's instrument plays on a sound with these voices and expressions, or
+    the problem when it cannot play the pitches or a note's expressions.
 
     The render path builds every track's performance here, so an instrument declaring anything
-    but `CONTINUOUS` receives only whole pitches. `Performance` is public, so code outside the
-    render path can still build a fractional one; the instrument's own conversion is the backstop.
+    but `CONTINUOUS` receives only whole pitches, and a sound receives `Expression` events only
+    of the kinds it declares. `Performance` is public, so code outside the render path can still
+    build a fractional pitch or an undeclared expression; the instrument's own conversion is the
+    backstop.
 
     On a `per_pitch` sound, a note that a later note of its pitch starts over ends at that note's
-    start, and the truncations come back with the performance. A `per_note` sound receives
-    overlaps unchanged.
+    start, and the truncations come back with the performance; its expression events after the
+    new end are dropped and counted. A `per_note` sound receives overlaps unchanged.
     """
     if pitches is not PitchSupport.CONTINUOUS:
         fractional = [note for note in timed.notes if not isinstance(note.pitch, int)]
@@ -405,6 +475,27 @@ def perform_for(
                 f"plays only whole MIDI pitches; {notes} fractional, first at "
                 f"{position_text(first.at)} with pitch {first.pitch}"
             )
+    undeclared = [
+        note for note in timed.notes if any(kind not in expressions for kind in note.expressions)
+    ]
+    if undeclared:
+        first = min(undeclared, key=lambda note: graph.timeline.seconds(note.at))
+        kinds = sorted(
+            {
+                str(kind)
+                for note in undeclared
+                for kind in note.expressions
+                if kind not in expressions
+            }
+        )
+        count = len(undeclared)
+        notes = "1 note uses" if count == 1 else f"{count} notes use"
+        label, pronoun = ("expression", "it") if len(kinds) == 1 else ("expressions", "them")
+        return ExpressionProblem(
+            f"does not honor the note {label} {', '.join(kinds)}; {notes} {pronoun}, first at "
+            f"{position_text(first.at)} with pitch {first.pitch}; remove the expression or use a "
+            "sound that honors it (see the instrument's guide)"
+        )
     return _perform(graph, timed, voices)
 
 

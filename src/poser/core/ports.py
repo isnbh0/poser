@@ -546,6 +546,9 @@ class Instrument(Protocol):
     - The `voices` of a sound `resolve` returns says how it plays overlapping notes of one pitch:
       on `per_pitch`, the plan truncates the earlier note and reports it, so the instrument never
       sees the overlap; on `per_note`, it receives both notes, each with its own voice.
+    - The `expressions` of a sound `resolve` returns are the only kinds of `Expression` event its
+      performances hold: the plan fails a track whose notes use another kind as
+      `unsupported_expression`, so the instrument never sees one.
     - `render` returns in bounded time, whatever the plugin or engine does. The instrument sets
       its own limits, multiplied by the `AdapterContext.patience` its factory received, and stops
       a render that passes them. `poser.core.watching` is the supported way to meet this: a

@@ -37,6 +37,8 @@ class SkipStatus(StrEnum):
     UNUSABLE_CLIP = "unusable_clip"
     # The track has a fractional pitch, and its instrument plays only whole pitches.
     UNSUPPORTED_PITCH = "unsupported_pitch"
+    # The track has a note expression its sound does not declare.
+    UNSUPPORTED_EXPRESSION = "unsupported_expression"
     UPSTREAM_FAILED = "upstream_failed"
 
 

@@ -3,7 +3,8 @@
 Building one reads nothing, starts no process, and writes no file. The first `sounds` or
 `resolve` scans the sources once, and the scan stays for the instrument's lifetime. A sound is a
 pair of files, `<name>.scsyndef` and `<name>.json`, the JSON holding `{"cc": {...}}`, the map
-from controller number to synthdef parameter name. The identity digests the bytes the render
+from controller number to synthdef parameter name, and optionally `{"expressions": {...}}`, the
+map from `pressure` or `timbre` to a parameter name. The identity digests the bytes the render
 will read, so an equal identity means an equal render input.
 
 `render` runs one `scsynth -N` subprocess: the process boundary is the isolation, so no worker
@@ -32,7 +33,7 @@ from scipy.io import wavfile
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, write_raw_audio
 from poser.core.jsonvalue import Json, JsonValue
 from poser.core.names import Identifier
-from poser.core.performance import PitchSupport
+from poser.core.performance import ExpressionKind, PitchSupport
 from poser.core.ports import (
     AdapterContext,
     RenderFailure,
@@ -66,7 +67,7 @@ scsynth carries no long-path manifest, so Windows opens no deeper path for it, w
 LongPathsEnabled lets poser itself use. A render keeps the engine's command file and output
 sound within the limit and reads and writes the results itself."""
 
-ADAPTER_VERSION = "3"
+ADAPTER_VERSION = "4"
 SYNTHDEF_SUFFIX = ".scsyndef"
 META_SUFFIX = ".json"
 BUILTIN_SOUND = f"{BUILTIN_SOURCE}/{VOICE_NAME}"
@@ -370,8 +371,13 @@ class ScsynthInstrument:
             recipe = SoundRecipe(synthdef, Json.of(meta))
         except ValueError as error:
             return SoundFailure(SoundFailureStatus.LOAD_FAILED, f"sound {ref}: {error}")
+        mapped = {ExpressionKind(kind) for kind, _ in recipe.expressions}
         return ResolvedSound(
-            ref, recipe.identity(ADAPTER_VERSION), recipe.payload, voices=Voices.PER_NOTE
+            ref,
+            recipe.identity(ADAPTER_VERSION),
+            recipe.payload,
+            voices=Voices.PER_NOTE,
+            expressions=frozenset({ExpressionKind.BEND, *mapped}),
         )
 
     def render(self, request: RenderRequest) -> RenderFailure | None:

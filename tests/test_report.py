@@ -306,6 +306,7 @@ def test_every_node_status_is_listed() -> None:
         "load_failed",
         "unusable_clip",
         "unsupported_pitch",
+        "unsupported_expression",
         "upstream_failed",
     )
 

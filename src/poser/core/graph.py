@@ -16,6 +16,7 @@ from poser.core.automation import (
     PointData,
     automation_problems,
     automation_to_data,
+    expression_placement_problems,
     gain_problems,
     gain_steps,
     gain_to_data,
@@ -634,6 +635,7 @@ def _graph_problems(graph: Graph) -> list[str]:
                 graph.bpm, graph.markers, graph.window, graph.preroll, tuple(_graph_extents(nodes))
             )
             problems += clip_timing_problems(timeline, _clip_members(nodes))
+            problems += expression_placement_problems(timeline, _graph_members(nodes))
     problems += wire_type_problems
     endpoint_problems = _endpoint_problems(wires, nodes)
     problems += endpoint_problems

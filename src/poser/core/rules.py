@@ -2,9 +2,11 @@
 plain-data form those timed values share, so song and graph records write them alike."""
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypedDict, TypeGuard, cast
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Literal, NotRequired, Protocol, TypedDict, TypeGuard, cast, override
 
 from poser.core.errors import SongError
 from poser.core.names import Identifier, TrackName
@@ -29,13 +31,100 @@ GAIN_MIN_DB, GAIN_MAX_DB = -60, 12
 
 # Every song object is valid: its constructor raises `SongError` listing every problem.
 
+# `step` holds a value until the next point; `linear` ramps to that point.
+type Shape = Literal["step", "linear"]
+SHAPES: tuple[Shape, ...] = ("step", "linear")
+
+
+def is_shape(value: object) -> bool:
+    return value in SHAPES
+
+
+class ExpressionKind(StrEnum):
+    """What a note expression moves: pitch in semitones, or a 0 to 1 pressure or timbre."""
+
+    BEND = "bend"
+    PRESSURE = "pressure"
+    TIMBRE = "timbre"
+
+
+EXPRESSION_RANGES: Mapping[ExpressionKind, tuple[float, float]] = MappingProxyType(
+    {
+        ExpressionKind.BEND: (-48.0, 48.0),  # Semitones.
+        ExpressionKind.PRESSURE: (0.0, 1.0),
+        ExpressionKind.TIMBRE: (0.0, 1.0),
+    }
+)
+
+
+@dataclass(frozen=True, init=False)
+class ExpressionPoint:
+    """A note expression's value at a duration from the note's start. The constructor reads `at`
+    as a duration, as a note's `length` is: an unsigned number of beats, text such as `"250ms"`, or
+    a `Beats` or `Seconds`. A `linear` point ramps to the next point; a `step` point holds."""
+
+    at: Duration
+    value: float
+    shape: Shape = "step"
+
+    def __init__(self, at: DurationLike, value: float, shape: Shape = "step") -> None:
+        values = {"at": at, "value": value, "shape": shape}
+        if problems := expression_point_problems(values, "ExpressionPoint"):
+            raise SongError(problems)
+        object.__setattr__(self, "at", parse_duration(at, "ExpressionPoint.at"))
+        object.__setattr__(self, "value", float(value))
+        object.__setattr__(self, "shape", shape)
+
+
+type ExpressionsLike = (
+    Mapping[str, Sequence[ExpressionPoint]] | Mapping[ExpressionKind, Sequence[ExpressionPoint]]
+)
+
+
+@dataclass(frozen=True, init=False)
+class Expressions(Mapping[ExpressionKind, tuple[ExpressionPoint, ...]]):
+    """A note's expressions: each kind at most once, in the order bend, pressure, timbre. The
+    constructor reads a mapping such as `{"bend": [ExpressionPoint(0, 0), ...]}` into one."""
+
+    pairs: tuple[tuple[ExpressionKind, tuple[ExpressionPoint, ...]], ...]
+
+    def __init__(self, kinds: ExpressionsLike | None = None) -> None:
+        if isinstance(kinds, Expressions):
+            object.__setattr__(self, "pairs", kinds.pairs)
+            return
+        items = {} if kinds is None else kinds
+        if problems := expressions_problems(items, "Expressions"):
+            raise SongError(problems)
+        by_kind = {
+            ExpressionKind(str(key)): tuple(points)
+            for key, points in cast("Mapping[object, Sequence[ExpressionPoint]]", items).items()
+        }
+        pairs = tuple((kind, by_kind[kind]) for kind in ExpressionKind if kind in by_kind)
+        object.__setattr__(self, "pairs", pairs)
+
+    @override
+    def __getitem__(self, kind: ExpressionKind) -> tuple[ExpressionPoint, ...]:
+        for key, points in self.pairs:
+            if key == kind:
+                return points
+        raise KeyError(kind)
+
+    @override
+    def __iter__(self) -> Iterator[ExpressionKind]:
+        return iter(kind for kind, _ in self.pairs)
+
+    @override
+    def __len__(self) -> int:
+        return len(self.pairs)
+
 
 @dataclass(frozen=True, init=False)
 class Note:
-    """A note: where it starts, its pitch, how long it lasts, and its velocity.
+    """A note: where it starts, its pitch, how long it lasts, its velocity, and its expressions.
 
     `at` is a position and `length` a duration, each a number of beats, text such as `"250ms"`, or
     a `Beats`, `Seconds`, or `FromMarker`; the constructor reads either into the model type.
+    `expressions` maps `bend`, `pressure`, or `timbre` to lists of `ExpressionPoint`.
     """
 
     at: Position
@@ -44,15 +133,30 @@ class Note:
     pitch: float
     length: Duration
     velocity: int
+    expressions: Expressions
 
-    def __init__(self, at: PositionLike, pitch: float, length: DurationLike, velocity: int) -> None:
-        values = {"at": at, "pitch": pitch, "length": length, "velocity": velocity}
+    def __init__(
+        self,
+        at: PositionLike,
+        pitch: float,
+        length: DurationLike,
+        velocity: int,
+        expressions: ExpressionsLike | None = None,
+    ) -> None:
+        values = {
+            "at": at,
+            "pitch": pitch,
+            "length": length,
+            "velocity": velocity,
+            "expressions": {} if expressions is None else expressions,
+        }
         if problems := note_problems(values, "Note"):
             raise SongError(problems)
         object.__setattr__(self, "at", parse_position(at, "Note.at"))
         object.__setattr__(self, "pitch", normal_pitch(pitch))
         object.__setattr__(self, "length", parse_duration(length, "Note.length"))
         object.__setattr__(self, "velocity", velocity)
+        object.__setattr__(self, "expressions", Expressions(expressions))
 
 
 @dataclass(frozen=True)
@@ -140,6 +244,73 @@ def note_problems(values: Mapping[str, object], where: str) -> list[str]:
             problems.append(f"{where}.length: must be a positive duration, got {length!r}")
     if "velocity" in values and not _is_int_in_range(velocity, 1, 127):
         problems.append(f"{where}.velocity: must be an integer from 1 to 127, got {velocity!r}")
+    if "expressions" in values:
+        problems += expressions_problems(values["expressions"], f"{where}.expressions")
+    return problems
+
+
+def expression_point_problems(
+    values: Mapping[str, object], where: str, kind: ExpressionKind | None = None
+) -> list[str]:
+    """Check the fields of an expression point present in `values`. Given the point's `kind`, its
+    value must also lie in that kind's range. The timeline laws are checked with the note's
+    timing."""
+    problems: list[str] = []
+    if "at" in values and (problem := duration_problem(values["at"], f"{where}.at")):
+        problems.append(problem)
+    if "value" in values:
+        value = values["value"]
+        if not is_number(value):
+            problems.append(f"{where}.value: must be a number, got {value!r}")
+        elif kind is not None:
+            low, high = EXPRESSION_RANGES[kind]
+            if not low <= value <= high:
+                problems.append(
+                    f"{where}.value: must be a number from {low:g} to {high:g} for {kind}, "
+                    f"got {value!r}"
+                )
+    if "shape" in values and not is_shape(values["shape"]):
+        problems.append(f"{where}.shape: must be step or linear, got {values['shape']!r}")
+    return problems
+
+
+def expression_kind(value: object) -> ExpressionKind | None:
+    """Return the kind `value` names, an `ExpressionKind` or its text, or None."""
+    if isinstance(value, ExpressionKind):
+        return value
+    kinds = {str(kind): kind for kind in ExpressionKind}
+    return kinds.get(value) if isinstance(value, str) else None
+
+
+def expressions_problems(value: object, where: str) -> list[str]:
+    """Check a note's expressions as built in code: a mapping of kinds to lists of
+    `ExpressionPoint`, each kind once and each value within its kind's range."""
+    if isinstance(value, Expressions):
+        return []
+    if not isinstance(value, Mapping):
+        return [f"{where}: must be a mapping of expression kinds to points, got {value!r}"]
+    names = ", ".join(str(kind) for kind in ExpressionKind)
+    problems: list[str] = []
+    seen: set[ExpressionKind] = set()
+    for key, raw in cast("Mapping[object, object]", value).items():
+        location = f"{where}.{key}"
+        kind = expression_kind(key)
+        if kind is None:
+            problems.append(f"{location}: must be one of {names}, got {key!r}")
+            continue
+        if kind in seen:
+            problems.append(f"{location}: kind given twice")
+        seen.add(kind)
+        if not isinstance(raw, list | tuple) or not raw:
+            problems.append(f"{location}: must list at least one point, got {raw!r}")
+            continue
+        for index, point in enumerate(cast("Sequence[object]", raw)):
+            if not isinstance(point, ExpressionPoint):
+                problems.append(f"{location}[{index}]: must be an ExpressionPoint, got {point!r}")
+            else:
+                problems += expression_point_problems(
+                    {"value": point.value}, f"{location}[{index}]", kind
+                )
     return problems
 
 
@@ -302,6 +473,14 @@ def duplicate_name_problems(
 # note in one shape and one spelling of its numbers.
 
 
+class ExpressionPointData(TypedDict):
+    """An expression point's plain-data form; `shape` is present only when it is not `step`."""
+
+    at: float | str
+    value: float
+    shape: NotRequired[Shape]
+
+
 class NoteData(TypedDict):
     """A note's plain-data form, the song format's own shape for it."""
 
@@ -309,6 +488,7 @@ class NoteData(TypedDict):
     pitch: float
     length: float | str
     velocity: int
+    expressions: NotRequired[dict[str, list[ExpressionPointData]]]
 
 
 def plain_number(value: float) -> float:
@@ -318,10 +498,27 @@ def plain_number(value: float) -> float:
     return int(value) if float(value).is_integer() else float(value)
 
 
+def _expression_point_to_data(point: ExpressionPoint) -> ExpressionPointData:
+    data: ExpressionPointData = {
+        "at": duration_to_data(point.at),
+        "value": plain_number(point.value),
+    }
+    if point.shape != "step":
+        data["shape"] = point.shape
+    return data
+
+
 def note_to_data(note: Note) -> NoteData:
-    return {
+    data: NoteData = {
         "at": position_to_data(note.at),
         "pitch": note.pitch,
         "length": duration_to_data(note.length),
         "velocity": note.velocity,
     }
+    # A note without expressions keeps the record text it had before expressions existed.
+    if note.expressions:
+        data["expressions"] = {
+            str(kind): [_expression_point_to_data(point) for point in points]
+            for kind, points in note.expressions.pairs
+        }
+    return data

@@ -23,6 +23,9 @@ starts before an earlier one ends, the earlier note is shortened to end where th
 starts, or dropped when both start together. `render-song` and `analyze-song` print each
 shortened or dropped note, and the report's `truncations` lists them.
 
+A Pedalboard instrument honors no note expressions; a track with a note that has `expressions`
+fails as `unsupported_expression`.
+
 After restoring a preset or saved sound, poser processes one block without MIDI before the
 authored notes, including in saved-sound previews. That preparatory output is discarded; authored
 event times and the rendered frame count are unchanged.

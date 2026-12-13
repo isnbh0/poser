@@ -109,6 +109,10 @@ def _parameter_name(value: object) -> bool:
     return True
 
 
+MAPPABLE_EXPRESSIONS = ("pressure", "timbre")
+RESERVED_PARAMETERS = ("freq", "gate")
+
+
 def sound_meta(value: object) -> dict[str, object]:
     """Validate the JSON sidecar and return it; raises ValueError for malformed mappings."""
     if not isinstance(value, dict):
@@ -124,6 +128,27 @@ def sound_meta(value: object) -> dict[str, object]:
         for key, param in mapping.items()
     ):
         raise ValueError("cc must map controller numbers 0-119 to UTF-8, non-empty parameter names")
+    expressions = value.get("expressions", {})
+    if not isinstance(expressions, dict) or not all(
+        key in MAPPABLE_EXPRESSIONS and _parameter_name(param) for key, param in expressions.items()
+    ):
+        raise ValueError(
+            "expressions must map pressure or timbre to UTF-8, non-empty parameter names; "
+            "bend always sets freq"
+        )
+    targets = list(expressions.values())
+    if reserved := sorted({param for param in targets if param in RESERVED_PARAMETERS}):
+        raise ValueError(
+            f"expressions cannot map to {', '.join(reserved)}: bend owns freq and the note's "
+            "lifecycle owns gate"
+        )
+    if len(set(targets)) < len(targets):
+        raise ValueError("expressions must map pressure and timbre to different parameters")
+    if shared := sorted({param for param in targets if param in set(mapping.values())}):
+        raise ValueError(
+            f"expressions and cc must not map the same parameter, {', '.join(shared)}: "
+            "both would write it, and the last write would win"
+        )
     return value
 
 
@@ -139,14 +164,17 @@ class SoundRecipe:
     meta: Json
     name: str = field(init=False)
     controls: tuple[tuple[int, str], ...] = field(init=False)
+    expressions: tuple[tuple[str, str], ...] = field(init=False)  # Kind to synth parameter.
 
     def __post_init__(self) -> None:
         name = synthdef_name(self.synthdef)
         meta = sound_meta(self.meta.value())
         mapping = cast("dict[str, str]", meta.get("cc", {}))  # sound_meta checked it.
         controls = tuple((int(key), value) for key, value in sorted(mapping.items()))
+        mapped = cast("dict[str, str]", meta.get("expressions", {}))  # sound_meta checked it.
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "controls", controls)
+        object.__setattr__(self, "expressions", tuple(sorted(mapped.items())))
 
     @classmethod
     def from_payload(cls, payload: Json) -> Self:

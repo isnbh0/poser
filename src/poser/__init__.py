@@ -24,6 +24,7 @@ from poser.core.music import (
     transpose_degrees,
 )
 from poser.core.regions import Region, Regions
+from poser.core.rules import ExpressionPoint
 from poser.core.song import AudioTrack, Note, Song, SongError, Track
 from poser.core.timeline import Beats, FromMarker, Markers, Seconds, Window
 
@@ -34,6 +35,7 @@ __all__ = [
     "Clip",
     "DelayNode",
     "EffectNode",
+    "ExpressionPoint",
     "FromMarker",
     "Graph",
     "GraphNode",

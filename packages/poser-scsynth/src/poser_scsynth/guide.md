@@ -14,6 +14,15 @@ non-realtime. A track names one of its sounds as `<instrument>:<source>/<path>`,
   nothing. Mapped controls affect all sounding voices, including release tails, and their
   latest values initialize future notes; a controller change on a note's beat applies to that
   note from its start.
+- Note expressions: `bend` is always honored, even when the sidecar has no `expressions` key, by
+  setting the note's synth `freq` to the note's pitch plus the bend in semitones, so a synthdef
+  must read `freq` as a control it can change while the note sounds. `pressure` and `timbre` are
+  honored only when the sidecar's `expressions` table maps them to parameter names
+  (`{"expressions": {"pressure": "amp_mod"}}`); each value from 0 to 1 sets that parameter on the
+  note's own synth, and a note without that expression keeps the synthdef's default. A note
+  using an unmapped kind fails as `unsupported_expression`. A sidecar fails to load if
+  `expressions` maps `freq` or `gate`, maps `pressure` and `timbre` to one parameter, or maps a
+  parameter that `cc` also maps.
 - The instrument plays any pitch from 0 to 127 at its exact frequency, so fractional pitches
   such as 60.5 render as written.
 - Every note-on starts a synth with `freq` (Hz, A4 = 440), `amp` (velocity / 127), and `gate`

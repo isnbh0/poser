@@ -30,10 +30,11 @@ from poser.core.loading import load_song
 from poser.core.meter import Meter, MeterSpan
 from poser.core.ports import AdapterContext, ResolvedSound, default_concurrency
 from poser.core.reading import OUTCOME_TAGS, Agrees, Contradicts, Unchecked
+from poser.core.rules import ExpressionKind
 from poser.core.song import Song, SongError, Track, parse_song
 from poser.core.song import Song as SongValue
 from poser.core.sounds import parse_sound_ref
-from poser.core.statuses import RENDER_STATUSES
+from poser.core.statuses import RENDER_STATUSES, SkipStatus
 from poser.core.timeline import MAX_SONG_S, TAIL_S
 
 GUIDE_PATH = SCAFFOLD_DIR / "guide.md"
@@ -60,6 +61,7 @@ COMPOSER_API = [
     "Clip",
     "DelayNode",
     "EffectNode",
+    "ExpressionPoint",
     "FromMarker",
     "Graph",
     "GraphNode",
@@ -360,6 +362,31 @@ def test_statuses_and_defects_are_named() -> None:
     assert names <= backticked()
 
 
+def test_note_expressions_are_documented_with_a_loadable_example() -> None:
+    assert "unsupported_expression" in backticked()
+    assert str(SkipStatus.UNSUPPORTED_EXPRESSION) == "unsupported_expression"
+    text = " ".join(GUIDE.split())
+    for kind in ExpressionKind:
+        assert f"`{kind}`" in text
+    for low, high in ("-48", "48"), ("0", "1"):
+        assert low in text
+        assert high in text
+    expressive = [
+        note
+        for song in yaml_examples()
+        for track in song.tracks
+        if isinstance(track, Track)
+        for note in track.notes
+        if note.expressions
+    ]
+    assert expressive
+    assert {kind for note in expressive for kind in note.expressions} == {
+        ExpressionKind.BEND,
+        ExpressionKind.PRESSURE,
+    }
+    assert "ExpressionPoint(" in GUIDE
+
+
 def test_report_fields_exist() -> None:
     fields = {
         field.name
@@ -417,6 +444,7 @@ def test_song_keys_match_the_code() -> None:
         | CLIP_KEYS
         | OPTIONAL_CLIP_KEYS
         | song.NOTE_KEYS
+        | song.OPTIONAL_NOTE_KEYS
         | song.WINDOW_KEYS
         | song.POINT_KEYS
         | song.OPTIONAL_POINT_KEYS
@@ -455,7 +483,7 @@ def with_key(key: str, value: object) -> dict[str, object]:
         data["meter"] = [span]
     if key in song.TRACK_KEYS | song.OPTIONAL_TRACK_KEYS:
         track[key] = value
-    if key in song.NOTE_KEYS:
+    if key in song.NOTE_KEYS | song.OPTIONAL_NOTE_KEYS:
         note[key] = value
     clip_keys = CLIP_KEYS | OPTIONAL_CLIP_KEYS
     if key in clip_keys or key == "clips":
@@ -504,6 +532,7 @@ VALID_VALUES: dict[str, object] = {
     "offset": 0.5,
     "fade_in": 0.25,
     "fade_out": 0.25,
+    "expressions": {"bend": [{"at": 0, "value": 1.5, "shape": "linear"}, {"at": 0.5, "value": 0}]},
 }
 
 

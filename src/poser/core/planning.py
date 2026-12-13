@@ -40,7 +40,7 @@ from poser.core.graph import (
     Wire,
 )
 from poser.core.names import Identifier, NodeName
-from poser.core.performance import PitchProblem, Truncation, perform_for
+from poser.core.performance import ExpressionProblem, PitchProblem, Truncation, perform_for
 from poser.core.ports import (
     AudioDecoder,
     AudioFileError,
@@ -457,9 +457,10 @@ def plan(graph: Graph, resolutions: Mapping[str, Resolution]) -> Plan:
 
     A unit is unplanned when a unit it reads from is unplanned (upstream_failed, naming that
     upstream node), when a node's sound or recipe does not resolve (the failure's status and
-    detail), or when a track plays fractional pitches on an instrument that plays only whole ones
-    (unsupported_pitch). Upstream failures are checked first, so a node downstream of a failure
-    reports that failure whatever its own resolution.
+    detail), when a track plays fractional pitches on an instrument that plays only whole ones
+    (unsupported_pitch), or when a note carries an expression its sound does not declare
+    (unsupported_expression). Upstream failures are checked first, so a node downstream of a
+    failure reports that failure whatever its own resolution.
     """
     frames = graph.timeline.frames
     units: list[Unit] = []
@@ -521,13 +522,17 @@ def _plan_node(
     audio = tuple(_ref(places, wire, timeline) for wire in wires if wire.kind == "audio")
     match node, resolution:
         case InstrumentNode(), ResolvedInstrument():
+            sound = resolution.resolved
             performed = perform_for(
-                graph, node, resolution.adapter.pitches, resolution.resolved.voices
+                graph, node, resolution.adapter.pitches, sound.voices, sound.expressions
             )
             if isinstance(performed, PitchProblem):
                 instrument = parse_sound_ref(node.sound).instrument
                 detail = f"instrument '{instrument}' {performed.detail}"
                 return Unplanned((name,), SkipStatus.UNSUPPORTED_PITCH, detail, name)
+            if isinstance(performed, ExpressionProblem):
+                detail = f"sound '{node.sound}' {performed.detail}"
+                return Unplanned((name,), SkipStatus.UNSUPPORTED_EXPRESSION, detail, name)
             track_input = TrackInput(resolution.sound_key, performed.performance)
             return TrackUnit(name, track_input, resolution, performed.truncations)
         case AudioNode(), ResolvedAudio():

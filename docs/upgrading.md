@@ -54,15 +54,22 @@ search error; the PowerShell pipeline instead succeeds with no output.
   NoteOn.__init__() missing 1 required positional argument: 'velocity'` or `AttributeError:
   'NoteOff' object has no attribute 'pitch'`; a `Performance` raises `ValueError: ... ends voice
   60, which has no note-on before it` or `... ends voice 0, which already has a note-off`; a
-  script reading `render-song --json` or `report.json` meets a new `truncations` list; or the
-  first `analyze-song` after upgrading measures a song again.
-  **Cause:** events changed shape.
+  script reading `render-song --json` or `report.json` meets a new `truncations` list; a scsynth
+  sound fails to load with a message about its `expressions` table; or the first
+  `analyze-song` after upgrading measures a song again.
+  **Cause:** events changed shape, and the scsynth sidecar's `expressions` key is now validated:
+  it maps only `pressure` or `timbre` to parameter names other than `freq` and `gate`, with no
+  parameter shared between the two or with `cc`.
   - `NoteOn(sample, pitch, velocity)` is now `NoteOn(sample, voice, pitch, velocity)`. Each
     note-on starts a voice, numbered from 0 in note-on order.
   - `NoteOff(sample, pitch)` is now `NoteOff(sample, voice)`, and names the voice it ends. A voice
     has at most one note-off, and may have none.
-  - `Expression(sample, voice, kind, value)` is new. A sound receives it only if its
-    `ResolvedSound.expressions` declares the kind.
+  - `Expression(sample, voice, kind, value)` is new. `bend` is semitones relative to the
+    note-on's pitch, and `pressure` and `timbre` run from 0 to 1. Each kind of a note with that
+    expression gets an event at the note's start sample with its first value. A sound receives
+    an event only if its `ResolvedSound.expressions` declares the kind; a track with a note
+    using an undeclared kind is skipped as `unsupported_expression`, so an adapter that declares
+    nothing never receives one.
   - `ResolvedSound.voices` defaults to `Voices.PER_PITCH` (import `Voices` from
     `poser.core.ports`). An adapter that declares nothing gets same-pitch overlaps truncated
     before rendering: the earlier note ends where the later one starts, or is dropped when both
@@ -85,7 +92,8 @@ search error; the PowerShell pipeline instead succeeds with no output.
   ```
 
   Raise the adapter's version so cached stems render again. Read `truncations` as a list that is
-  always present; the re-measure happens once per song.
+  always present; the re-measure happens once per song. If a scsynth sound's JSON already holds an
+  unrelated `expressions` key, rename or remove it.
 
 ## Gain lanes in reports and records
 

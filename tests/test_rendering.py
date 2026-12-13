@@ -786,7 +786,9 @@ def test_planning_runs_before_the_old_stem_is_discarded(
     setup.render(make_song())
     units = dict(setup.store.state.units)
 
-    def refuse(graph: Graph, timed: object, pitches: PitchSupport, sound: object) -> None:
+    def refuse(
+        graph: Graph, timed: object, pitches: PitchSupport, voices: object, expressions: object
+    ) -> None:
         raise RuntimeError("perform failed")
 
     monkeypatch.setattr(planning, "perform_for", refuse)

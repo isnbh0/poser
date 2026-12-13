@@ -34,6 +34,7 @@ from poser.core.performance import Control, NoteOff, NoteOn, Performance
 from poser.core.ports import RenderRequest, ResolvedSound
 from poser.core.rendering import NodeResult, Rendered
 from poser.core.report import CompleteReport
+from poser.core.rules import ExpressionPoint
 from poser.core.song import Note, Song, Track
 
 pytestmark = pytest.mark.real_scsynth
@@ -209,6 +210,21 @@ def test_real_fractional_pitch_sounds_at_its_frequency(
     # A 2-second window has 0.5 Hz bins, fine enough to tell 440 from 452.893 within 1 Hz.
     assert strongest_frequency(instrument, tmp_path, 69) == pytest.approx(440.0, abs=1)
     assert strongest_frequency(instrument, tmp_path, 69.5) == pytest.approx(452.893, abs=1)
+
+
+def test_real_bend_moves_the_sounding_pitch(instrument: ScsynthInstrument, tmp_path: Path) -> None:
+    """A 2-semitone step bend at 1.5 s moves the strongest bin from A4 to B4."""
+    bend = {"bend": [ExpressionPoint(0, 0), ExpressionPoint(1.5, 2)]}
+    song = Song(60, (Track("lead", "sc", (Note(0, 69, 3, 100, expressions=bend),)),))
+    audio = render_song(instrument, tmp_path, song, "bend.npy")
+
+    def strongest(start_s: float, end_s: float) -> float:
+        window = audio.samples[0, round(SAMPLE_RATE * start_s) : round(SAMPLE_RATE * end_s)]
+        frequencies = np.fft.rfftfreq(window.size, 1 / SAMPLE_RATE)
+        return float(frequencies[np.argmax(np.abs(np.fft.rfft(window)))])
+
+    assert strongest(0.5, 1.4) == pytest.approx(440.0, abs=2)
+    assert strongest(1.7, 2.6) == pytest.approx(440.0 * 2 ** (2 / 12), abs=2)
 
 
 def test_real_polyphony_renders_inside_the_limits(

@@ -28,6 +28,7 @@ from poser.core.graph import (
 )
 from poser.core.meter import NO_METER, Meter, MeterSpan
 from poser.core.regions import Region, Regions
+from poser.core.rules import ExpressionPoint
 from poser.core.song import Note, Song, Track, parse_song
 from poser.core.timeline import Beats, Markers
 
@@ -474,6 +475,22 @@ def test_graph_past_the_song_limit_is_refused_with_the_song_rule() -> None:
 def test_graph_ending_at_the_song_limit_builds() -> None:
     node = make_node(name="lead", notes=(Note(3597, 60, 1, 100),))
     assert Graph(60, (node,)).bpm == 60
+
+
+def test_graph_expression_placement_errors_name_the_node_note() -> None:
+    bends = {
+        "bend": [ExpressionPoint(0, 0), ExpressionPoint(1, 1), ExpressionPoint(0.5, 2)],
+        "pressure": [ExpressionPoint(0, 0, "linear")],
+    }
+    node = make_node(name="lead", notes=(Note(0, 60, 1, 100, expressions=bends),))
+    with pytest.raises(GraphError) as raised:
+        Graph(120, (node,))
+    note = "Graph.nodes[0].notes[0].expressions"
+    assert raised.value.problems == [
+        f"{note}.bend[1].at: must fall before the end of the note at beat 0, got 1",
+        f"{note}.bend[2].at: must be after the previous point at 1, got 0.5",
+        f"{note}.pressure[0].shape: linear needs a later point to ramp to",
+    ]
 
 
 # Compilation (RC7): the scaffold demo and a two-track song compile to isolated nodes.

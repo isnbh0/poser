@@ -9,7 +9,14 @@ import struct
 from collections.abc import Sequence
 
 from poser.core.jsonvalue import Json
-from poser.core.performance import Control, Expression, NoteOff, NoteOn, Performance
+from poser.core.performance import (
+    Control,
+    Expression,
+    ExpressionKind,
+    NoteOff,
+    NoteOn,
+    Performance,
+)
 from poser_scsynth.formats import SoundRecipe
 
 FIRST_NODE_ID = 1000
@@ -72,18 +79,22 @@ def compile_score(recipe: SoundRecipe, performance: Performance, sample_rate: in
     """Compile an already-checked recipe, without any engine or filesystem access.
 
     Each voice owns a distinct node id, and a note-off releases the node of the voice it names,
-    so overlapping notes of one pitch release at their own ends; an off for an unknown voice
-    drops. Expression events are ignored: this sound declares no expressions. Controllers are
-    track-wide state: every mapped change sets the root group (all existing voices, even during
-    release), and is latched into every future note. Thus controls before simultaneous note-ons
-    and during silent gaps have the same meaning as the core's automation timeline. Unmapped
-    controls drop. The final empty
-    bundle runs the engine past the stem's last frame.
+    so overlapping notes of one pitch release at their own ends. An expression event sets its
+    voice's node: bend sets `freq` to the note's pitch plus the bend, on the note-on's pitch
+    scale, and a mapped pressure or timbre sets its parameter to the value; an unmapped kind
+    drops. A note without an expression leaves the mapped parameter at the synthdef's default.
+    Controllers are track-wide state: every mapped change sets the root group (all existing
+    voices, even during release), and is latched into every future note. Thus controls before
+    simultaneous note-ons and during silent gaps have the same meaning as the core's automation
+    timeline. Unmapped controls drop. The final empty bundle runs the engine past the stem's last
+    frame.
     """
     bundles = [osc_bundle(0.0, [_message("/d_recv", [recipe.synthdef])])]
     mapping = dict(recipe.controls)
     current: dict[str, float] = {}
     nodes: dict[int, int] = {}  # Voice to node id.
+    pitches: dict[int, float] = {}  # Voice to the pitch its note-on played.
+    expression_params = {ExpressionKind(kind): param for kind, param in recipe.expressions}
     next_id = FIRST_NODE_ID
     for event in performance.events:
         seconds = event.sample / sample_rate
@@ -92,6 +103,7 @@ def compile_score(recipe: SoundRecipe, performance: Performance, sample_rate: in
                 node_id = next_id
                 next_id += 1
                 nodes[event.voice] = node_id
+                pitches[event.voice] = event.pitch
                 args: list[int | float | str | bytes] = [
                     recipe.name,
                     node_id,
@@ -108,11 +120,18 @@ def compile_score(recipe: SoundRecipe, performance: Performance, sample_rate: in
                     args.extend([param, value])
                 bundles.append(osc_bundle(seconds, [_message("/s_new", args)]))
             case NoteOff():
-                if (node_id := nodes.get(event.voice)) is not None:
-                    release = _message("/n_set", [node_id, "gate", 0.0])
-                    bundles.append(osc_bundle(seconds, [release]))
+                release = _message("/n_set", [nodes[event.voice], "gate", 0.0])
+                bundles.append(osc_bundle(seconds, [release]))
             case Expression():
-                pass  # The sound declares no expressions.
+                node_id = nodes[event.voice]  # The performance's voice laws name a sounding voice.
+                if event.kind is ExpressionKind.BEND:
+                    # Bend moves the pitch the note-on started from, on the same scale.
+                    pitch = pitches[event.voice] + event.value
+                    message = _message("/n_set", [node_id, "freq", hz(pitch)])
+                    bundles.append(osc_bundle(seconds, [message]))
+                elif param := expression_params.get(event.kind):
+                    message = _message("/n_set", [node_id, param, event.value])
+                    bundles.append(osc_bundle(seconds, [message]))
             case Control():
                 if param := mapping.get(event.control):
                     value = event.value / 127

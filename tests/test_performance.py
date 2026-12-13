@@ -12,6 +12,7 @@ from poser.core.performance import (
     Event,
     Expression,
     ExpressionKind,
+    ExpressionProblem,
     NoteOff,
     NoteOn,
     Performance,
@@ -25,7 +26,8 @@ from poser.core.performance import (
     performance_from_data,
     performance_to_data,
 )
-from poser.core.song import Note, Song, Track
+from poser.core.rules import ExpressionPoint
+from poser.core.song import Note, Song, SongError, Track
 from poser.core.timeline import TAIL_S, Beats, Markers, Seconds, Window
 
 
@@ -533,11 +535,13 @@ def test_an_integer_performance_serializes_to_the_pinned_literal() -> None:
 
 PER_PITCH = Voices.PER_PITCH
 PER_NOTE = Voices.PER_NOTE
+ALL_KINDS = frozenset(ExpressionKind)
+NO_KINDS = frozenset[ExpressionKind]()
 
 
 def performed_on(track: Track, voices: Voices, song: Song | None = None) -> Performed:
     song = song or make_song(track)
-    result = perform_for(song.graph(), track, PitchSupport.CONTINUOUS, voices)
+    result = perform_for(song.graph(), track, PitchSupport.CONTINUOUS, voices, ALL_KINDS)
     assert isinstance(result, Performed), result
     return result
 
@@ -546,15 +550,17 @@ def test_perform_for_refuses_a_fraction_unless_support_is_exactly_continuous() -
     quarter = make_track("lead", Note(0, 60.5, 1, 100))
     song = make_song(quarter)
     # A third-party instrument might declare the plain string; only the enum member plays fractions.
-    assert isinstance(perform_for(song, quarter, "semitones", PER_NOTE), PitchProblem)  # ty: ignore[invalid-argument-type]
-    assert isinstance(perform_for(song, quarter, "continuous", PER_NOTE), PitchProblem)  # ty: ignore[invalid-argument-type]
+    assert isinstance(perform_for(song, quarter, "semitones", PER_NOTE, NO_KINDS), PitchProblem)  # ty: ignore[invalid-argument-type]
+    assert isinstance(perform_for(song, quarter, "continuous", PER_NOTE, NO_KINDS), PitchProblem)  # ty: ignore[invalid-argument-type]
 
 
 def test_perform_for_refuses_a_fraction_only_on_a_semitone_instrument() -> None:
     whole = make_track("lead", Note(0, 60, 1, 100))
     quarter = make_track("lead", Note(2, 64.5, 1, 100), Note(0, 60, 1, 100), Note(1, 60.5, 1, 90))
 
-    problem = perform_for(make_song(quarter).graph(), quarter, PitchSupport.SEMITONES, PER_NOTE)
+    problem = perform_for(
+        make_song(quarter).graph(), quarter, PitchSupport.SEMITONES, PER_NOTE, NO_KINDS
+    )
 
     assert problem == PitchProblem(
         "plays only whole MIDI pitches; 2 notes are fractional, first at beat 1 with pitch 60.5"
@@ -565,7 +571,7 @@ def test_perform_for_refuses_a_fraction_only_on_a_semitone_instrument() -> None:
         (quarter, PitchSupport.CONTINUOUS),
     ]:
         song = make_song(track)
-        assert perform_for(song.graph(), track, pitches, PER_NOTE) == Performed(
+        assert perform_for(song.graph(), track, pitches, PER_NOTE, NO_KINDS) == Performed(
             perform(song.graph(), track), ()
         )
 
@@ -742,3 +748,240 @@ def test_controller_events_outside_the_render_are_dropped() -> None:
         (e.sample, e.value) for e in performed(track, song).events if isinstance(e, Control)
     ]
     assert controls == [(0, 1), (24000, 2)]
+
+
+# Note expressions
+
+BEND, PRESSURE, TIMBRE = ExpressionKind.BEND, ExpressionKind.PRESSURE, ExpressionKind.TIMBRE
+
+
+def expressions_of(performance: Performance, kind: ExpressionKind) -> list[tuple[int, float]]:
+    return [
+        (event.sample, event.value)
+        for event in performance.events
+        if isinstance(event, Expression) and event.kind is kind
+    ]
+
+
+def test_a_linear_bend_ramps_in_sixty_fourths_of_a_semitone_at_midpoint_samples() -> None:
+    track = make_track(
+        "lead",
+        Note(
+            0,
+            60,
+            2,
+            100,
+            expressions={"bend": [ExpressionPoint(0, 0, "linear"), ExpressionPoint(1, 2)]},
+        ),
+    )
+
+    bends = expressions_of(performed(track), BEND)
+
+    # The first value at the note-on, then 128 steps of 1/64 semitone; the point at beat 1 repeats
+    # the last step's value and drops.
+    assert len(bends) == 129
+    assert bends[0] == (0, 0.0)
+    for step in range(1, 129):
+        assert bends[step] == (round(24000 * (step - 0.5) / 128), step * 2 / 128)
+    assert bends[-1][1] == 2.0
+
+
+def test_pressure_steps_in_one_hundred_twenty_eighths() -> None:
+    track = make_track(
+        "lead",
+        Note(
+            0,
+            60,
+            2,
+            100,
+            expressions={"pressure": [ExpressionPoint(0, 0, "linear"), ExpressionPoint(1, 0.5)]},
+        ),
+    )
+
+    pressures = expressions_of(performed(track), PRESSURE)
+
+    assert len(pressures) == 1 + 64
+    assert pressures[-1][1] == 0.5
+
+
+def test_a_ramp_between_close_values_takes_one_step_at_its_midpoint() -> None:
+    track = make_track(
+        "lead",
+        Note(
+            0,
+            60,
+            2,
+            100,
+            expressions={"timbre": [ExpressionPoint(0, 0, "linear"), ExpressionPoint(1, 0.001)]},
+        ),
+    )
+
+    assert expressions_of(performed(track), TIMBRE) == [(0, 0.0), (12000, 0.001)]
+
+
+def test_the_first_point_holds_from_the_note_on_and_repeats_are_dropped() -> None:
+    track = make_track(
+        "lead",
+        Note(
+            1,
+            60,
+            2,
+            100,
+            expressions={
+                "bend": [ExpressionPoint(0.5, 1), ExpressionPoint(1, 1), ExpressionPoint(1.5, 0)]
+            },
+        ),
+    )
+
+    assert expressions_of(performed(track), BEND) == [(24000, 1.0), (60000, 0.0)]
+
+
+def test_an_expression_event_follows_its_note_on_and_precedes_nothing_after_the_note_off() -> None:
+    track = make_track(
+        "lead",
+        Note(0, 60, 1, 100, expressions={"bend": [ExpressionPoint(0, 1), ExpressionPoint(0.5, 2)]}),
+    )
+
+    events = performed(track).events
+
+    assert events == (
+        NoteOn(0, 0, 60, 100),
+        Expression(0, 0, BEND, 1.0),
+        Expression(12000, 0, BEND, 2.0),
+        NoteOff(24000, 0),
+    )
+
+
+def test_an_expression_past_the_performance_end_is_dropped() -> None:
+    track = make_track(
+        "lead",
+        Note(0, 60, 99, 100, expressions={"bend": [ExpressionPoint(0, 1), ExpressionPoint(4, 2)]}),
+    )
+    song = Song(120, (track,), window=Window(0, 2))
+
+    assert expressions_of(performed(track, song), BEND) == [(0, 1.0)]
+
+
+def test_a_truncated_notes_later_expression_events_drop_and_count() -> None:
+    bends = {"bend": [ExpressionPoint(0, 0), ExpressionPoint(1, 1), ExpressionPoint(3, 2)]}
+    track = make_track("lead", Note(0, 60, 4, 100, expressions=bends), Note(2, 60, 1, 100))
+
+    result = performed_on(track, PER_PITCH)
+
+    assert expressions_of(result.performance, BEND) == [(0, 0.0), (24000, 1.0)]
+    assert [t.expressions_removed for t in result.truncations] == [1]
+    full = performed_on(track, PER_NOTE)
+    assert expressions_of(full.performance, BEND) == [(0, 0.0), (24000, 1.0), (72000, 2.0)]
+
+
+def test_an_expression_event_on_the_cut_sample_drops_and_counts() -> None:
+    bends = {"bend": [ExpressionPoint(p, p) for p in range(4)]}
+    track = make_track("lead", Note(0, 60, 4, 100, expressions=bends), Note(2, 60, 1, 100))
+
+    result = performed_on(track, PER_PITCH)
+
+    # The point at beat 2 resolves to the later note's start sample, 48000, where the earlier
+    # note ends; it and the point at beat 3 are cut.
+    assert expressions_of(result.performance, BEND) == [(0, 0.0), (24000, 1.0)]
+    assert [t.expressions_removed for t in result.truncations] == [2]
+
+
+def test_a_linear_expression_interpolates_in_seconds_when_a_position_is_in_seconds() -> None:
+    # A ramp of 0.5 semitone is 32 steps of 1/64; the segment is 500 ms, 24000 samples.
+    ramp = ExpressionPoint(0, 0, "linear")
+    cases = [
+        (Note("250ms", 60, 2, 100, expressions={"bend": [ramp, ExpressionPoint(1, 0.5)]}), 12000),
+        (Note(0, 60, 2, 100, expressions={"bend": [ramp, ExpressionPoint("500ms", 0.5)]}), 0),
+    ]
+    for note, start in cases:
+        track = make_track("lead", note)
+
+        bends = expressions_of(performed(track), BEND)
+
+        assert len(bends) == 33
+        assert bends[0] == (start, 0.0)
+        for step in range(1, 33):
+            assert bends[step] == (start + 750 * step - 375, step / 64)
+
+
+def test_a_note_at_a_marker_carries_expressions_from_the_marker() -> None:
+    bends = {"bend": [ExpressionPoint(0, 1), ExpressionPoint(0.5, 2)]}
+    track = make_track("lead", Note("slam + 250ms", 60, 1, 100, expressions=bends))
+    song = Song(120, (track,), markers=Markers({"slam": 2}))
+
+    assert expressions_of(performed(track, song), BEND) == [(60000, 1.0), (72000, 2.0)]
+
+
+def test_a_ramp_span_that_is_not_exact_in_floats_takes_no_extra_step() -> None:
+    # 1.1 - 0.6 is 0.5000000000000001, so 64 * span would round up to 33 steps without rounding.
+    bends = {"bend": [ExpressionPoint(0, 0.6, "linear"), ExpressionPoint(1, 1.1)]}
+    track = make_track("lead", Note(0, 60, 2, 100, expressions=bends))
+
+    result = expressions_of(performed(track), BEND)
+
+    assert len(result) == 1 + 32
+    assert result[-1][1] == 1.1
+
+
+def test_a_dropped_notes_expression_events_are_counted_not_played() -> None:
+    bends = {"bend": [ExpressionPoint(0, 1), ExpressionPoint(1, 2)]}
+    track = make_track("lead", Note(0, 60, 2, 100, expressions=bends), Note(0, 60, 1, 90))
+
+    result = performed_on(track, PER_PITCH)
+
+    assert expressions_of(result.performance, BEND) == []
+    assert [t.expressions_removed for t in result.truncations] == [2]
+
+
+def test_an_expression_point_at_the_notes_end_is_a_load_error_naming_the_note() -> None:
+    note = Note(1, 60, 1, 100, expressions={"bend": [ExpressionPoint(1, 1)]})
+
+    with pytest.raises(SongError, match=r"notes\[0\]\.expressions\.bend\[0\]\.at.*note at beat 1"):
+        make_song(make_track("lead", note))
+
+
+def test_perform_for_refuses_an_undeclared_expression_kind() -> None:
+    note = Note(
+        0,
+        60,
+        1,
+        100,
+        expressions={"bend": [ExpressionPoint(0, 1)], "timbre": [ExpressionPoint(0, 0.5)]},
+    )
+    track = make_track("lead", note)
+    graph = make_song(track).graph()
+
+    problem = perform_for(
+        graph, track, PitchSupport.CONTINUOUS, PER_NOTE, frozenset({ExpressionKind.BEND})
+    )
+
+    assert problem == ExpressionProblem(
+        "does not honor the note expression timbre; 1 note uses it, first at beat 0 with pitch 60; "
+        "remove the expression or use a sound that honors it (see the instrument's guide)"
+    )
+    played = perform_for(graph, track, PitchSupport.CONTINUOUS, PER_NOTE, ALL_KINDS)
+    assert isinstance(played, Performed)
+    assert expressions_of(played.performance, TIMBRE) == [(0, 0.5)]
+
+
+def test_a_performance_from_a_song_with_expressions_round_trips() -> None:
+    notes = (
+        Note(
+            0,
+            60,
+            2,
+            100,
+            expressions={
+                "bend": [ExpressionPoint(0, 0, "linear"), ExpressionPoint("250ms", 1.5)],
+                "pressure": [ExpressionPoint(0.25, 0.5)],
+            },
+        ),
+        Note(2, 62, 1, 90, expressions={"timbre": [ExpressionPoint(0, 0.75)]}),
+    )
+    performance = performed(make_track("lead", *notes))
+
+    assert any(isinstance(event, Expression) for event in performance.events)
+    assert performance_from_data(performance_to_data(performance)) == performance
+    assert performance_from_data(json.loads(json.dumps(performance_to_data(performance)))) == (
+        performance
+    )

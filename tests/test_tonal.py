@@ -578,7 +578,7 @@ def test_the_default_tonal_songs_are_pinned() -> None:
     digest = hashlib.sha256()
     for seed in SEEDS:
         digest.update(repr(tonal_song(seed)).encode())
-    assert digest.hexdigest() == "0f3faaeb2b636baed54db67c223c119ad367b758e42cadae43e5275039513044"
+    assert digest.hexdigest() == "29f675855e82645b631353f5e975b9f87fc2e6ab6d23a2f47e5ea2db190e5635"
     assert tonal_song(5, 4) == tonal_song(5)
     song, _ = tonal_song(5, 7)
     assert ScoreRequest.default(song.graph()).end == 4 * 4 * 7

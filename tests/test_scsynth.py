@@ -35,8 +35,17 @@ from poser_scsynth.instrument import (
 from poser_scsynth.scores import build_score, hz
 
 from poser.core.audio import NUM_CHANNELS, SAMPLE_RATE, Audio, read_raw_audio
+from poser.core.jsonvalue import Json
 from poser.core.names import Identifier
-from poser.core.performance import Control, NoteOff, NoteOn, Performance, PitchSupport
+from poser.core.performance import (
+    Control,
+    Expression,
+    ExpressionKind,
+    NoteOff,
+    NoteOn,
+    Performance,
+    PitchSupport,
+)
 from poser.core.ports import (
     RenderFailure,
     RenderRequest,
@@ -50,7 +59,7 @@ from poser.core.watching import START, TimedOut, Watch, timed_out_detail
 if TYPE_CHECKING:
     from poser.core.jsonvalue import JsonValue
 
-from poser_scsynth.formats import synthdef_name
+from poser_scsynth.formats import SoundRecipe, synthdef_name
 from poser_scsynth.synthdefs import VOICE_BYTES
 
 STUB_SOURCE = Path(__file__).parent / "scsynth_stub.py"
@@ -115,7 +124,9 @@ def instrument(tmp_path: Path) -> ScsynthInstrument:
     return make_instrument(tmp_path, make_stub(tmp_path), {"demo": source})
 
 
-def performance_of(*events: Control | NoteOff | NoteOn, samples: int = SAMPLE_RATE) -> Performance:
+def performance_of(
+    *events: Control | Expression | NoteOff | NoteOn, samples: int = SAMPLE_RATE
+) -> Performance:
     return Performance(samples, events)
 
 
@@ -370,6 +381,82 @@ def test_note_off_releases_only_its_voice() -> None:
     score = decode_score(build_score(DEMO_SYNTHDEF, {}, performance, SAMPLE_RATE))
     assert [args[1] for args in messages_of(score, "/s_new")] == [1000, 1001]
     assert messages_of(score, "/n_set") == [[1001, "gate", 0.0], [1000, "gate", 0.0]]
+
+
+def test_a_bend_sets_the_voices_freq_to_its_pitch_plus_the_bend() -> None:
+    performance = performance_of(
+        NoteOn(0, 0, 69, 100),
+        Expression(10, 0, ExpressionKind.BEND, 0.0),
+        Expression(20, 0, ExpressionKind.BEND, 2.0),
+        NoteOff(30, 0),
+    )
+    score = decode_score(build_score(DEMO_SYNTHDEF, {}, performance, SAMPLE_RATE))
+    (node,) = [args[1] for args in messages_of(score, "/s_new")]
+    sets = messages_of(score, "/n_set")
+    assert sets == [
+        [node, "freq", pytest.approx(hz(69))],
+        [node, "freq", pytest.approx(hz(71))],
+        [node, "gate", 0.0],
+    ]
+    assert hz(71) == pytest.approx(493.883, abs=1e-3)
+
+
+def test_a_mapped_pressure_sets_its_parameter_on_the_voices_node() -> None:
+    performance = performance_of(
+        NoteOn(0, 0, 60, 100),
+        Expression(5, 0, ExpressionKind.PRESSURE, 0.5),
+        Expression(6, 0, ExpressionKind.TIMBRE, 0.25),
+    )
+    meta: dict[str, object] = {"expressions": {"pressure": "amp_mod"}}
+    score = decode_score(build_score(DEMO_SYNTHDEF, meta, performance, SAMPLE_RATE))
+    assert messages_of(score, "/n_set") == [[1000, "amp_mod", 0.5]]
+
+
+@pytest.mark.parametrize(
+    "expressions", [{"bend": "freq"}, {"pressure": ""}, {"timbre": 3}, ["pressure"], "pressure"]
+)
+def test_a_bad_expressions_mapping_is_rejected(expressions: object) -> None:
+    with pytest.raises(ValueError, match="expressions must map pressure or timbre"):
+        SoundRecipe(DEMO_SYNTHDEF, Json.of({"expressions": expressions}))
+
+
+@pytest.mark.parametrize(
+    ("meta", "message"),
+    [
+        ({"expressions": {"pressure": "freq"}}, "cannot map to freq"),
+        ({"expressions": {"timbre": "gate"}}, "cannot map to gate"),
+        (
+            {"expressions": {"pressure": "bright", "timbre": "bright"}},
+            "pressure and timbre to different parameters",
+        ),
+        (
+            {"cc": {"74": "cutoff"}, "expressions": {"timbre": "cutoff"}},
+            "expressions and cc must not map the same parameter, cutoff",
+        ),
+    ],
+)
+def test_an_expression_mapping_that_collides_is_rejected(
+    meta: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        SoundRecipe(DEMO_SYNTHDEF, Json.of(meta))
+
+
+def test_an_expression_may_map_to_amp() -> None:
+    meta: dict[str, object] = {"cc": {"7": "level"}, "expressions": {"pressure": "amp"}}
+    assert SoundRecipe(DEMO_SYNTHDEF, Json.of(meta)).expressions == (("pressure", "amp"),)
+
+
+def test_a_sound_declares_bend_and_the_kinds_its_sidecar_maps(tmp_path: Path) -> None:
+    source = make_source(tmp_path)
+    plain = make_instrument(tmp_path, None, {"demo": source})
+    assert resolve(plain).expressions == frozenset({ExpressionKind.BEND})
+
+    (source / f"{SYNTH_NAME}.json").write_text(
+        '{"cc": {}, "expressions": {"timbre": "brightness"}}', encoding="utf-8", newline="\n"
+    )
+    mapped = make_instrument(tmp_path, None, {"demo": source})
+    assert resolve(mapped).expressions == frozenset({ExpressionKind.BEND, ExpressionKind.TIMBRE})
 
 
 def test_overlapping_same_pitch_notes_are_each_released_at_their_own_end() -> None:

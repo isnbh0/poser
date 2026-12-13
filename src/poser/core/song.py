@@ -19,6 +19,7 @@ from poser.core.automation import (
     Target,
     automation_problems,
     automation_to_data,
+    expression_placement_problems,
     gain_problems,
     gain_steps,
     gain_to_data,
@@ -73,11 +74,16 @@ from poser.core.regions import (
     regions_field_problems,
 )
 from poser.core.rules import (
+    ExpressionKind,
+    ExpressionPoint,
+    Expressions,
     Note,
     NoteData,
     SongError,
     duplicate_name_problems,
     effects_problems,
+    expression_kind,
+    expression_point_problems,
     field_path,
     is_int,
     is_number,
@@ -124,6 +130,7 @@ OPTIONAL_TRACK_KEYS = {"gain", "automation", "effects", "pitched"}
 AUDIO_TRACK_KEYS = {"name", "clips"}
 OPTIONAL_AUDIO_TRACK_KEYS = {"gain", "effects"}
 NOTE_KEYS = {"at", "pitch", "length", "velocity"}
+OPTIONAL_NOTE_KEYS = {"expressions"}
 POINT_KEYS = {"at", "value"}
 OPTIONAL_POINT_KEYS = {"shape"}
 
@@ -359,7 +366,7 @@ def _clip_members(
     ]
 
 
-def _clip_problems(
+def _built_timeline_problems(
     bpm: float,
     markers: Markers,
     window: Window | None,
@@ -367,10 +374,12 @@ def _clip_problems(
     tracks: Sequence[Track | AudioTrack],
     where: str,
 ) -> list[str]:
-    """Check the clips against the timeline the song's events set, which exists once the timing
-    rules hold."""
+    """Check the clips and note expressions against the timeline the song's events set, which
+    exists once the timing rules hold."""
     timeline = Timeline(bpm, markers, window, preroll, tuple(_song_extents(tracks, where)))
-    return clip_timing_problems(timeline, _clip_members(tracks, where))
+    return clip_timing_problems(
+        timeline, _clip_members(tracks, where)
+    ) + expression_placement_problems(timeline, _members(tracks, where))
 
 
 def _leaf_flags(recipes: Sequence[str]) -> Sequence[tuple[bool, str]]:
@@ -460,7 +469,7 @@ def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
                 _gain_series(all_tracks, where),
             )
             if not problems:
-                problems += _clip_problems(
+                problems += _built_timeline_problems(
                     bpm, markers, cast("Window | None", window), preroll, all_tracks, where
                 )
     return problems
@@ -492,20 +501,75 @@ def _check_keys(
     problems.extend(f"{prefix}missing key {key!r}" for key in sorted(required - set(data)))
 
 
+def _parse_expression_point(
+    value: object, kind: ExpressionKind, where: str, problems: list[str]
+) -> ExpressionPoint | None:
+    data = _mapping(value)
+    if data is None:
+        problems.append(f"{where}: must be a mapping, got {value!r}")
+        return None
+    _check_keys(data, POINT_KEYS, where, problems, OPTIONAL_POINT_KEYS)
+
+    field_problems = expression_point_problems(
+        _present(data, POINT_KEYS | OPTIONAL_POINT_KEYS), where, kind
+    )
+    problems += field_problems
+    at, point_value, shape = data.get("at"), data.get("value"), data.get("shape", "step")
+    # These fail only when a problem was reported. A missing key reads as None.
+    if field_problems or at is None or not is_number(point_value) or not is_shape(shape):
+        return None
+    return ExpressionPoint(
+        at=cast("DurationLike", at), value=point_value, shape=cast("Shape", shape)
+    )
+
+
+def _parse_expressions(value: object, where: str, problems: list[str]) -> Expressions | None:
+    """Parse a note's expressions, reporting every problem at its path, such as
+    `tracks[0].notes[1].expressions.bend[0].value`."""
+    data = _mapping(value)
+    if data is None:
+        problems.append(f"{where}: must be a mapping of expression kinds to points, got {value!r}")
+        return None
+    before = len(problems)
+    names = ", ".join(str(kind) for kind in ExpressionKind)
+    kinds: dict[ExpressionKind, list[ExpressionPoint]] = {}
+    for key, raw in data.items():
+        location = f"{where}.{key}"
+        kind = expression_kind(key)
+        if kind is None:
+            problems.append(f"{location}: must be one of {names}, got {key!r}")
+        elif not isinstance(raw, list) or not raw:
+            problems.append(f"{location}: must list at least one point, got {raw!r}")
+        else:
+            points = [
+                _parse_expression_point(item, kind, f"{location}[{index}]", problems)
+                for index, item in enumerate(cast("list[object]", raw))
+            ]
+            kinds[kind] = [point for point in points if point is not None]
+    return None if len(problems) > before else Expressions(kinds)
+
+
 def _parse_note(value: object, where: str, problems: list[str]) -> Note | None:
     data = _mapping(value)
     if data is None:
         problems.append(f"{where}: must be a mapping, got {value!r}")
         return None
-    _check_keys(data, NOTE_KEYS, where, problems)
+    _check_keys(data, NOTE_KEYS, where, problems, OPTIONAL_NOTE_KEYS)
 
-    field_problems = note_problems(_present(data, NOTE_KEYS), where)
-    problems += field_problems
+    before = len(problems)
+    problems += note_problems(_present(data, NOTE_KEYS), where)
+    expressions = (
+        _parse_expressions(data["expressions"], f"{where}.expressions", problems)
+        if "expressions" in data
+        else Expressions()
+    )
     at, pitch = data.get("at"), data.get("pitch")
     length, velocity = data.get("length"), data.get("velocity")
     # These fail only when a problem was reported. A missing key reads as None.
-    if field_problems or not (
-        at is not None and is_number(pitch) and length is not None and is_int(velocity)
+    if (
+        len(problems) > before
+        or expressions is None
+        or not (at is not None and is_number(pitch) and length is not None and is_int(velocity))
     ):
         return None
     return Note(
@@ -513,6 +577,7 @@ def _parse_note(value: object, where: str, problems: list[str]) -> Note | None:
         pitch=pitch,
         length=parse_duration(length, f"{where}.length"),
         velocity=velocity,
+        expressions=expressions,
     )
 
 
@@ -939,7 +1004,7 @@ def parse_song(value: object) -> Song:
         _gain_series(tracks, ""),
     ):
         raise SongError(problems)
-    if problems := _clip_problems(bpm, markers, window, preroll, tracks, ""):
+    if problems := _built_timeline_problems(bpm, markers, window, preroll, tracks, ""):
         raise SongError(problems)
     return Song(
         bpm=bpm,
