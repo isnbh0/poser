@@ -6,6 +6,7 @@ import pytest
 from workspaces import make_workspace
 
 from poser.adapters.chords import GUIDE as CHORDS_GUIDE
+from poser.adapters.ffmpeg import GUIDE as FFMPEG_GUIDE
 from poser.adapters.tonal import GUIDE as TONAL_GUIDE
 from poser.adapters.tonal import KEY_GUIDE
 from poser.compose import Composition, load
@@ -171,6 +172,24 @@ def test_the_tonal_guide_comes_with_the_tonal_framework(
     composition = load(workspace.config, workspace.root / "sounds", workspace.renders)
 
     assert (TONAL_GUIDE in required_guide(composition)) is has_tonal
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["wav-only", "with-ffmpeg"])
+def test_the_ffmpeg_guide_comes_with_a_configured_ffmpeg_decoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    workspace = make_workspace(tmp_path / "studio", monkeypatch)
+    if configured:
+        executables = tmp_path / "bin"
+        workspace.write_config(
+            workspace.config.read_text(encoding="utf-8")
+            + "[adapters]\ndecoders = ['wav', {{use = 'ffmpeg', "
+            + f"ffmpeg = '{executables / 'ffmpeg'}', ffprobe = '{executables / 'ffprobe'}'}}}}]\n"
+        )
+    composition = load(workspace.config, workspace.root / "sounds", workspace.renders)
+
+    assert (FFMPEG_GUIDE in required_guide(composition)) is configured
+    assert not (tmp_path / "bin").exists()
 
 
 @pytest.mark.parametrize(

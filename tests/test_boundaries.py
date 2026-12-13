@@ -25,6 +25,7 @@ USE_CASES = (
     "poser.core.checking",
     "poser.core.capturing",
     "poser.core.analysis",
+    "poser.core.measuring",
     "poser.core.delivery",
     "poser.core.bouncing",
     "poser.core.interpreting",

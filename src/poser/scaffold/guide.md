@@ -445,6 +445,48 @@ any other code means nothing was published, and the message says why. The manife
 [export contract](https://github.com/isnbh0/poser/blob/main/docs/setup.md#export-contract)
 for manifest details, portability, and reproducibility limits.
 
+## Measuring a file
+
+`uv run measure-audio <file>` measures an audio file that did not come from a render, such as a
+delivery or a bounce, with the same measurer as `analyze-song`. Each configured decoder claims
+suffixes and reads those files at the file's own sample rate. The command refuses a suffix no
+decoder claims, naming the suffixes that are readable, a file with no audio, and a file with more
+than 2 channels, naming the count. Other formats need a decoder adapter in `poser.toml`; the
+adapter reference in this file lists what is configured. The report holds
+`sha256`, the SHA-256 of the file's bytes; `frames`, `sample_rate`, `channels`, and `decoder`, the
+decoder's definition; `measurements`; `region_levels` and `marker_levels`; `dropout_candidates`;
+`deliberate_quiet`; `targets`; `length_mismatch`; `notes`; and `listening`, always
+`"not_auditioned"`. `measurements` holds the keys of the analysis, and its `span_dbfs` is empty.
+`--json` prints the report as JSON, and `--output <file>` also writes it to a file that must not
+exist yet.
+
+`--song <song>` lays the song's regions and markers over the file: the file's first sample is the
+start of the song's window, so `region_levels` and `marker_levels` are the song's, measured on the
+file and clipped to it, with null levels for a span wholly outside it. Findings are on the song's
+timeline, with beats. `length_mismatch` compares the file's length with the song window's at the
+file's rate: it is `{"file_frames", "window_frames"}` when they differ and null otherwise. It never
+changes the exit code, and a small difference is often priming or padding in a lossy format.
+Without `--song`,
+`region_levels` and `marker_levels` are empty, findings are in seconds from the file's first
+sample, and their beats are null. Dropout candidates and `deliberate_quiet` follow the rules of
+the `dropout_candidates` row above, in the file's samples; a `deliberate` region silences them only
+with `--song`.
+
+Targets turn the measurements into an exit code. `--target-lufs <LUFS>` passes when the integrated
+loudness is within `--tolerance-lu` of it (0.5 by default), and fails outside it or when the file
+has no loudness; `--tolerance-lu` without `--target-lufs`, a negative `--tolerance-lu`, and a
+target that is not a finite number are refused. `--max-true-peak <dBTP>` passes when the file's
+`true_peak_dbtp` is at or below it. Each entry of `targets` holds `name`, `target`, `tolerance`,
+the `measured` value, and `passed`. For example,
+`uv run measure-audio mix.mp3 --target-lufs -14 --tolerance-lu 1 --max-true-peak -1` passes when
+the loudness is within 1 LU of -14 LUFS and the true peak is at or below -1 dBTP. Exit 0 means every
+target passed, or none was given, whatever the findings; 1 means a target failed; 2 means the
+arguments, the configuration, the song, or the file could not be used.
+
+The numbers say nothing about how the file sounds: `listening` is `"not_auditioned"`. The report
+does not measure encoder delay or timestamp continuity; `notes` says so, and a decoder's entry in
+the adapter reference says how its format's length can differ from the source.
+
 ## Routing
 
 With the script format enabled, `build()` may return a `Graph` of named nodes joined by `Wire`s.
@@ -602,6 +644,7 @@ pins them.
 
 - `uv run render-song` and `uv run analyze-song`: render and analyze a song, as above.
 - `uv run bounce-node`: write a node's audio as a WAV and a sidecar, as above.
+- `uv run measure-audio`: measure an audio file, with an optional song and targets, as above.
 - `uv run prune-records`: keep a song's newest keyed records and delete the rest, as above.
 - `uv run piano-roll`: create an authored-note PNG with required `--output`, as above.
 - `uv run read-song`: show a song's regions and read its score through the configured frameworks,

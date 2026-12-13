@@ -434,6 +434,28 @@ def test_the_dropout_row_states_the_policy_the_code_records() -> None:
         )
 
 
+def test_the_measuring_section_names_the_report_and_the_defaults() -> None:
+    from poser.core import measuring
+
+    text = " ".join(section("Measuring a file").split())
+    assert measuring.DEFAULT_TOLERANCE_LU == 0.5
+    assert "(0.5 by default)" in text
+    assert measuring.MAX_CHANNELS == 2
+    assert "more than 2 channels" in text
+    assert measuring.LISTENING == "not_auditioned"
+    for field in dataclasses.fields(measuring.FileReport):
+        assert f"`{field.name}`" in text
+    assert {"file_frames", "window_frames"} <= set(re.findall(r'"(\w+)"', text))
+    assert "--target-lufs -14 --tolerance-lu 1 --max-true-peak -1" in text
+    assert "a negative `--tolerance-lu`" in text
+    assert "ADTS" not in GUIDE  # Text about one decoder is that decoder's guide.
+    assert report.MIX_CEILING_DBTP == -1.0
+    assert "`true_peak_dbtp` above -1 dBTP" in " ".join(GUIDE.split())
+    assert "over the true-peak ceiling (`headroom`)" in " ".join(
+        section("Verified delivery").split()
+    )
+
+
 def test_the_truncation_row_names_every_finding_field() -> None:
     row = next(line for line in GUIDE.splitlines() if line.startswith("| `truncations` |"))
     for field in dataclasses.fields(report.TruncationFinding):

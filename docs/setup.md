@@ -135,6 +135,38 @@ advice = false
 Then run `uv run update-guide` and `uv run update-guide --check`. Set `advice = true` to restore
 it.
 
+## Measure compressed audio (optional)
+
+`measure-audio` reads WAV files out of the box. To measure MP4, M4A, AAC, MP3, FLAC, Ogg, or Opus
+files too, install [ffmpeg](https://ffmpeg.org/download.html), which provides `ffmpeg` and
+`ffprobe` (`brew install ffmpeg` on macOS; `winget install --id Gyan.FFmpeg -e` on Windows; open
+a new PowerShell window afterwards so it finds them), and name both executables by absolute path
+in `poser.toml`. To find the paths:
+
+```bash
+command -v ffmpeg ffprobe
+```
+
+```powershell
+(Get-Command ffmpeg, ffprobe).Source
+```
+
+Homebrew installs to `/opt/homebrew/bin` on Apple silicon and `/usr/local/bin` on Intel Macs.
+winget installs shims under `%LOCALAPPDATA%\Microsoft\WinGet\Links`; write the paths
+`Get-Command` prints. Write a Windows path as a TOML literal string, in single quotes. If
+`poser.toml` already has an `[adapters]` table, add the `decoders` key to it, because a second
+`[adapters]` table is a TOML error:
+
+```toml
+[adapters]
+decoders = [
+  "wav",
+  { use = "ffmpeg", ffmpeg = "/opt/homebrew/bin/ffmpeg", ffprobe = "/opt/homebrew/bin/ffprobe" },
+]
+```
+
+A relative path or a missing option is a configuration error.
+
 ## Compose your first song (optional)
 
 Read the studio's `AGENTS.md` and generated `POSER.md`, and run `uv run list-sounds` to see every

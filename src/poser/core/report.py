@@ -12,7 +12,7 @@ from typing import ClassVar, Literal, cast
 
 import numpy as np
 
-from poser.core.audio import SILENCE_DBFS
+from poser.core.audio import SILENCE_DBFS, to_dbfs
 from poser.core.automation import OFF, Gain, Lane, Shape, is_shape
 from poser.core.graph import NODE_KINDS, Graph, NodeKind
 from poser.core.jsonvalue import JsonValue, json_object
@@ -739,7 +739,7 @@ class IncompleteReport:
 type Report = CompleteReport | IncompleteReport
 
 
-def _measurements_to_data(measurements: Measurements) -> JsonValue:
+def measurements_to_data(measurements: Measurements) -> JsonValue:
     return {
         "peak_dbfs": measurements.peak_dbfs,
         "true_peak_dbtp": measurements.true_peak_dbtp,
@@ -763,7 +763,7 @@ def _node_to_data(node: NodeRecord) -> JsonValue:
             data.update(
                 node_key=node.node_key,
                 sound_key=node.sound_key,
-                measurements=_measurements_to_data(node.measurements),
+                measurements=measurements_to_data(node.measurements),
                 defects=[str(defect) for defect in node.defects],
             )
             if isinstance(node, AnalyzedNode):
@@ -775,7 +775,7 @@ def _node_to_data(node: NodeRecord) -> JsonValue:
     return data
 
 
-def _region_level_to_data(level: RegionLevel) -> JsonValue:
+def region_level_to_data(level: RegionLevel) -> JsonValue:
     return {
         "layer": level.layer,
         "start": level.start,
@@ -787,7 +787,7 @@ def _region_level_to_data(level: RegionLevel) -> JsonValue:
     }
 
 
-def _marker_level_to_data(level: MarkerLevel) -> JsonValue:
+def marker_level_to_data(level: MarkerLevel) -> JsonValue:
     return {"name": level.name, "rms_dbfs": level.rms_dbfs}
 
 
@@ -818,11 +818,11 @@ def quiet_region_to_data(quiet: QuietRegion) -> dict[str, JsonValue]:
 def _mix_to_data(mix: MixReport) -> JsonValue:
     return {
         "path": mix.path,
-        "measurements": _measurements_to_data(mix.measurements),
+        "measurements": measurements_to_data(mix.measurements),
         "spectrogram": mix.spectrogram,
         "defects": [str(defect) for defect in mix.defects],
-        "region_levels": [_region_level_to_data(level) for level in mix.region_levels],
-        "marker_levels": [_marker_level_to_data(level) for level in mix.marker_levels],
+        "region_levels": [region_level_to_data(level) for level in mix.region_levels],
+        "marker_levels": [marker_level_to_data(level) for level in mix.marker_levels],
         "dropout_candidates": [dropout_to_data(dropout) for dropout in mix.dropout_candidates],
     }
 
@@ -1208,6 +1208,22 @@ def span_dbfs(audio: np.ndarray, bounds: Sequence[tuple[int, int]]) -> list[floa
         level = 20.0 * math.log10(rms) if rms > 0 else LEVEL_FLOOR_DBFS
         levels.append(round(max(level, LEVEL_FLOOR_DBFS), 2))
     return levels
+
+
+def measurements_of(
+    samples: np.ndarray, levels: Levels, span_dbfs: Sequence[float]
+) -> Measurements:
+    """Return the measurements of `samples`: the sample peak and the clipping count from one
+    `np.abs` pass, the measurer's `levels`, and the given span levels."""
+    magnitudes = np.abs(samples)
+    return Measurements(
+        peak_dbfs=to_dbfs(float(magnitudes.max(initial=0.0))),
+        true_peak_dbtp=levels.true_peak_dbtp,
+        integrated_lufs=levels.integrated_lufs,
+        clipped_samples=int(np.count_nonzero(magnitudes > 1.0)),
+        bands_db=levels.bands_db,
+        span_dbfs=tuple(span_dbfs),
+    )
 
 
 type Placer = Callable[[Position, Position], tuple[int, int]]

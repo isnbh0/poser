@@ -28,6 +28,7 @@ render-song = "poser.cli.render:main"
 analyze-song = "poser.cli.analyze:main"
 export-song = "poser.cli.export:main"
 bounce-node = "poser.cli.bounce:main"
+measure-audio = "poser.cli.measure:main"
 piano-roll = "poser.cli.piano_roll:main"
 read-song = "poser.cli.read:main"
 check-instruments = "poser.cli.check:main"
@@ -93,7 +94,7 @@ ignore = [
 testpaths = ["tests"]
 addopts = [
     "-m",
-    "not real_plugins and not real_scsynth",
+    "not real_plugins and not real_scsynth and not real_ffmpeg",
     "--strict-markers",
     "--strict-config",
     # The containment backstop for a test whose threads block past every coordinated
@@ -107,6 +108,7 @@ filterwarnings = ["error"]
 markers = [
     "real_plugins: loads the plugins installed on this machine",
     "real_scsynth: renders through the scsynth installed on this machine",
+    "real_ffmpeg: decodes through the ffmpeg named by FFMPEG_PATH and FFPROBE_PATH",
 ]
 
 [tool.ty.terminal]

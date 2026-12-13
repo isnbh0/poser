@@ -348,6 +348,16 @@ jobs:
           Invoke-Example 'upgrade-format-all'
           Invoke-Example 'setup-compose' @{ '<song-path>' = 'songs/demo.yaml' }
           Invoke-Example 'setup-export' @{ '<song-path>' = 'songs/demo.yaml' }
+          # CI has no ffmpeg, so command shims on PATH stand in for the two programs.
+          $shims = Join-Path $env:RUNNER_TEMP 'ffmpeg shims'
+          New-Item -ItemType Directory $shims | Out-Null
+          Set-Content -Encoding Ascii (Join-Path $shims 'ffmpeg.cmd') -Value '@exit /b 0'
+          Set-Content -Encoding Ascii (Join-Path $shims 'ffprobe.cmd') -Value '@exit /b 0'
+          $env:PATH = "$shims;$env:PATH"
+          $found = @(Invoke-Example 'setup-find-ffmpeg')
+          if ($found.Count -ne 2 -or -not $found[0].EndsWith('ffmpeg.cmd') -or -not $found[1].EndsWith('ffprobe.cmd')) {
+            throw "the ffmpeg lookup found [$found], expected the two shims"
+          }
           Copy-Item (Join-Path $env:GITHUB_WORKSPACE src/poser/reference_setups/surge/showcase.py) songs/showcase.py
           Invoke-Example 'showcase-export'
           # The adapter's examples run after the poser-only upgrade, which is for studios without it.

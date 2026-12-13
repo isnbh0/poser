@@ -712,6 +712,15 @@ class Timeline:
         last = min(max(self.sample(end) - self.window_offset, 0), self.window_frames)
         return first, last
 
+    def file_sample(self, position: Position, sample_rate: int) -> int:
+        """Return the sample a position falls on in a file at `sample_rate` whose first sample is
+        the window's start, which may be negative or past the file's end. At 48 kHz it equals
+        `sample(position) - window_offset`; at another rate it rounds the instant's own seconds, so
+        a span's length never drifts from the file's rate."""
+        return round(self.seconds(position) * sample_rate) - round(
+            self.window_start_s * sample_rate
+        )
+
     # Beat views, for readings, meter, and the piano roll
 
     @property

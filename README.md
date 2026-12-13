@@ -114,7 +114,7 @@ options:
 | Key | Default |
 |---|---|
 | `song_formats` | `["yaml", "script"]` |
-| `decoders` | `["wav"]` |
+| `decoders` | `["wav"]`; `ffmpeg` adds compressed formats ([setup](docs/setup.md#measure-compressed-audio-optional)) |
 | `frameworks` | `"western"`, a preset name; a list pins the frameworks |
 | `vocabularies` | `"western"`, a preset name; a list pins the vocabularies |
 
@@ -147,12 +147,16 @@ instrument notes. The guide, `POSER.md`, is generated; run `uv run update-guide`
   verified matching delivery; repeat `--include <source-relative-file>` for local dependencies.
 - `uv run bounce-node <song> <node> --output <file.wav> [--span render]`: render a song and write
   one node's audio as a WAV with a `.json` sidecar, which a song can place as an audio clip.
+- `uv run measure-audio <file> [--song <song>] [--target-lufs <LUFS> [--tolerance-lu <LU>]]
+  [--max-true-peak <dBTP>]`: measure any audio file, such as a delivery, for its levels, true peak, and the silent stretches
+  to audition; with `--song`, the file's first sample is the song window's start and the song's
+  regions and markers are measured on it. A missed target exits 1. Add `--json` for JSON.
 - `uv run save-sound <instrument> <name> --description <text>`: open an instrument's window and
   save its state as a sound when a person closes the window, so agents can't use it.
 - `uv run update-guide`: write `POSER.md` from poser and `poser.toml`; `--check` only compares.
 
 Commands that load a Python song (`render-song`, `analyze-song`, `export-song`, `piano-roll`,
-`read-song`) run its code; load only trusted songs.
+`read-song`, `measure-audio --song`) run its code; load only trusted songs.
 
 Every command but `init-workspace` takes `--config`, and those that use saved sounds or results
 take `--sounds-dir` or `--output-dir`, to work outside a workspace or on another one. With

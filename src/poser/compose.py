@@ -120,7 +120,12 @@ BUILTINS: Mapping[str, Mapping[str, str]] = MappingProxyType(
                 "script": "poser.adapters.song_formats:create_script",
             }
         ),
-        "decoders": MappingProxyType({"wav": "poser.adapters.wav:create_decoder"}),
+        "decoders": MappingProxyType(
+            {
+                "wav": "poser.adapters.wav:create_decoder",
+                "ffmpeg": "poser.adapters.ffmpeg:create_decoder",
+            }
+        ),
         "frameworks": MappingProxyType({"tonal": "poser.adapters.tonal:create_tonal"}),
         "vocabularies": MappingProxyType(
             {

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS, Audio, to_dbfs
+from poser.core.audio import SAMPLE_RATE, SILENCE_DBFS, Audio
 from poser.core.automation import Lane, ResolvedLane, resolve, resolved_envelope
 from poser.core.cache import RECORD_SCHEMA_VERSION, mix_key, record_key
 from poser.core.graph import Graph, GraphNode
@@ -74,6 +74,7 @@ from poser.core.report import (
     gain_record,
     level_spans,
     marker_levels,
+    measurements_of,
     mix_defects,
     place_regions,
     region_bounds,
@@ -139,16 +140,7 @@ def _measure(
     levels = measurer.measure(samples, SAMPLE_RATE, measured_spans)
     timeline = graph.timeline
     bounds = [timeline.window_bounds(Beats(span.beat), Beats(span.end)) for span in spans]
-    magnitudes = np.abs(samples)
-    measurements = Measurements(
-        peak_dbfs=to_dbfs(float(magnitudes.max(initial=0.0))),
-        true_peak_dbtp=levels.true_peak_dbtp,
-        integrated_lufs=levels.integrated_lufs,
-        clipped_samples=int(np.count_nonzero(magnitudes > 1.0)),
-        bands_db=levels.bands_db,
-        span_dbfs=tuple(span_dbfs(samples, bounds)),
-    )
-    return measurements, levels
+    return measurements_of(samples, levels, span_dbfs(samples, bounds)), levels
 
 
 def windowed(audio: Audio, timeline: Timeline) -> Audio:

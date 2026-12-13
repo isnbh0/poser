@@ -93,6 +93,9 @@ SCENARIOS = (
         SETUP,
         ("Create a studio", "Compose your first song (optional)", "Final handoff"),
     ),
+    Scenario(
+        "setup-find-ffmpeg", SETUP, ("Create a studio", "Measure compressed audio (optional)")
+    ),
     Scenario("upgrade", UPGRADE, ("Upgrade a studio",)),
     Scenario("upgrade-songs", UPGRADE, ("Upgrade a studio",), ordinal=2),
     Scenario("search-devices", UPGRADE, ("Upgrade a studio", "Names Windows cannot hold")),
@@ -127,6 +130,12 @@ EXCEPTIONS = (
         "uv run init-workspace --setup surge --plugin-path '/path/to/Surge XT.vst3'\n",
         "uv run init-workspace --setup surge --plugin-path 'D:\\Plugins\\Surge XT.vst3'\n",
         "Platform-specific plugin path placeholders; CI substitutes the installed Surge bundle.",
+    ),
+    ExceptionRule(
+        _BY_ID["setup-find-ffmpeg"],
+        "command -v ffmpeg ffprobe\n",
+        "(Get-Command ffmpeg, ffprobe).Source\n",
+        "Each shell's own lookup; CI has no ffmpeg, so it runs against stand-in command shims.",
     ),
     ExceptionRule(
         _BY_ID["upgrade-songs"],

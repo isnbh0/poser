@@ -315,6 +315,26 @@ def test_text_config_anchors_relative_paths_to_future_workspace(tmp_path: Path) 
     assert not root.exists()
 
 
+def test_the_ffmpeg_decoder_builds_from_absolute_paths_and_starts_nothing(tmp_path: Path) -> None:
+    ffmpeg = tmp_path / "bin" / "ffmpeg"
+    ffprobe = tmp_path / "bin" / "ffprobe"
+    adapters = (
+        f"[adapters]\ndecoders = ['wav', {{{{use = 'ffmpeg', ffmpeg = '{ffmpeg}', "
+        f"ffprobe = '{ffprobe}'}}}}]\n"
+    )
+
+    composition = compose(tmp_path, SERUM + adapters)
+
+    assert [type(decoder).__name__ for decoder in composition.decoders()] == [
+        "WavDecoder",
+        "FfmpegDecoder",
+    ]
+    relative = SERUM + adapters.replace(f"'{ffmpeg}'", "'ffmpeg'")
+    with pytest.raises(ConfigError, match="ffmpeg must be an absolute path"):
+        compose(tmp_path, relative).decoders()
+    assert not ffmpeg.parent.exists()
+
+
 def test_a_config_without_adapters_builds_the_built_in_adapters(tmp_path: Path) -> None:
     composition = compose(tmp_path, SERUM)
 
@@ -398,7 +418,7 @@ CONFIG_ERRORS = {
     "unknown-decoder": (
         SERUM + "[adapters]\ndecoders = ['flac']\n",
         "adapters.decoders[0]",
-        "'flac' is not a built-in ('wav') or an import path",
+        "'flac' is not a built-in ('wav', 'ffmpeg') or an import path",
     ),
     "effects-not-a-table": ("effects = 3\n" + SERUM, "effects", "must be a table of effects"),
     "effect-bad-name": (
