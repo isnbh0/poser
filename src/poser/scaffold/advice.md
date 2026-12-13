@@ -9,8 +9,8 @@ Invite the person to audition and give feedback.
 ## Judging a revision
 
 Compare a revision against an earlier record, and treat a band or span difference under 1 dB as
-possible render noise. Use `run` and `song_sha256` to tell versions apart, and `node_key` and
-`sound_key` to see which nodes changed between records. Compare relative band levels between
+possible render noise. Use `song_sha256` to tell versions apart, and `node_key` and `sound_key`
+to see which nodes changed between records. Compare relative band levels between
 nodes and versions. To clear `headroom`, lower track `gain` for a `Song`, or the appropriate
 leaf-node `gain` for a `Graph`.
 For `upstream_failed`, fix the named upstream and render again; for `not_rendered`, render
