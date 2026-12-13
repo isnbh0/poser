@@ -27,6 +27,7 @@ from poser.core.graph import (
 from poser.core.meter import NO_METER, Meter, MeterSpan
 from poser.core.regions import Region, Regions
 from poser.core.song import ControlChange, Note, Song, Track, parse_song
+from poser.core.timeline import Beats
 
 
 def construct[T](cls: type[T], **values: object) -> T:
@@ -296,7 +297,7 @@ def test_to_data_writes_the_record_of_a_wired_graph() -> None:
                 "kind": "instrument_track",
                 "gain": -3,
                 "sound": "serum",
-                "notes": [{"beat": 0, "pitch": 60, "length": 1, "velocity": 100}],
+                "notes": [{"at": 0, "pitch": 60, "length": 1, "velocity": 100}],
             },
             {"name": "drive", "kind": "effect", "gain": 0, "effect": "drive"},
         ],
@@ -415,12 +416,12 @@ def test_graph_past_the_song_limit_is_refused_with_the_song_rule() -> None:
     with pytest.raises(GraphError) as raised:
         Graph(60, (node,))
     assert raised.value.problems == [
-        "Graph: must end within 3600 seconds, but its last beat is at 3601 seconds"
+        "Graph: must render within 3600 seconds, but its render span is 3603 seconds"
     ]
 
 
 def test_graph_ending_at_the_song_limit_builds() -> None:
-    node = make_node(name="lead", notes=(Note(3599, 60, 1, 100),))
+    node = make_node(name="lead", notes=(Note(3597, 60, 1, 100),))
     assert Graph(60, (node,)).bpm == 60
 
 
@@ -452,7 +453,7 @@ def test_song_graph_is_one_isolated_node_per_track(song: Song) -> None:
     assert graph.bpm == song.bpm
     assert graph.wires == ()
     assert graph.mode == "acyclic"
-    assert graph.timeline.seconds(1) == pytest.approx(60 / song.bpm)
+    assert graph.timeline.seconds(Beats(1)) == pytest.approx(60 / song.bpm)
     assert [node.name for node in graph.nodes] == [track.name for track in song.tracks]
     for node, track in zip(graph.nodes, song.tracks, strict=True):
         assert isinstance(node, InstrumentNode)
@@ -770,7 +771,7 @@ def test_a_graph_of_each_node_type_keeps_its_plain_data() -> None:
                 "kind": "instrument_track",
                 "gain": -3,
                 "sound": "synth",
-                "notes": [{"beat": 0, "pitch": 60.5, "length": 1, "velocity": 100}],
+                "notes": [{"at": 0, "pitch": 60.5, "length": 1, "velocity": 100}],
                 "cc": [{"beat": 0, "control": 1, "value": 64}],
             },
             {
@@ -778,7 +779,7 @@ def test_a_graph_of_each_node_type_keeps_its_plain_data() -> None:
                 "kind": "instrument_track",
                 "gain": 0,
                 "sound": "kit",
-                "notes": [{"beat": 0, "pitch": 36, "length": 1, "velocity": 90}],
+                "notes": [{"at": 0, "pitch": 36, "length": 1, "velocity": 90}],
                 "pitched": False,
             },
             {"name": "wet", "kind": "effect", "gain": -6, "effect": "reverb"},

@@ -23,7 +23,7 @@ def track(
     return {
         "name": name,
         "sound": "synth",
-        "notes": [{"beat": b, "pitch": p, "length": n, "velocity": 100} for b, p, n in notes],
+        "notes": [{"at": b, "pitch": p, "length": n, "velocity": 100} for b, p, n in notes],
         **keys,
     }
 
@@ -314,14 +314,14 @@ def test_json_adds_the_regions(
             "vocabulary": "chords",
             "regions": [
                 {
-                    "beat": 0,
+                    "start": 0,
                     "end": 4,
                     "text": "Am",
                     "value": {"chord": "Am", "root": 9, "quality": "min", "bass": 9},
                     "check": "agrees",
                 },
                 {
-                    "beat": 4,
+                    "start": 4,
                     "end": 8,
                     "text": "F/A",
                     "value": {"chord": "F/A", "root": 5, "quality": "maj", "bass": 9},
@@ -329,7 +329,7 @@ def test_json_adds_the_regions(
                     "detail": F_A_DETAIL,
                 },
                 {
-                    "beat": 24,
+                    "start": 24,
                     "end": 27,
                     "text": "G7",
                     "value": {"chord": "G7", "root": 7, "quality": "7", "bass": 7},
@@ -341,8 +341,8 @@ def test_json_adds_the_regions(
         "parts": {
             "vocabulary": None,
             "regions": [
-                {"beat": 0, "end": 16, "text": "opening"},
-                {"beat": 16, "end": 27, "text": "lift"},
+                {"start": 0, "end": 16, "text": "opening"},
+                {"start": 16, "end": 27, "text": "lift"},
             ],
         },
     }
@@ -390,7 +390,7 @@ def test_a_stated_key_prints_above_the_inferred_key(
             "vocabulary": "key",
             "regions": [
                 {
-                    "beat": 0,
+                    "start": 0,
                     "end": 27,
                     "text": "A minor",
                     "value": {"key": "A minor", "tonic": 9, "mode": "minor"},
@@ -549,7 +549,7 @@ def test_a_region_nothing_checks_says_so_only_when_deliberate(
 
     assert read.main([str(song), "--json"]) == 0
     (written,) = json.loads(capsys.readouterr().out)["regions"]["parts"]["regions"]
-    assert written == {"beat": 0, "end": 11, "text": "opening", **flag}
+    assert written == {"start": 0, "end": 11, "text": "opening", **flag}
 
 
 def test_a_track_selection_narrows_the_notes_a_claim_is_checked_against(

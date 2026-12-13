@@ -1,6 +1,7 @@
 """Contract checks that every adapter of a port must pass.
 
-Every audio a suite passes is at least TAIL_S long, the precondition of measurers and visualizers.
+Measurers and visualizers take any audio of at least one frame; the contracts pass audio from a
+single frame to TAIL_S long.
 """
 
 import dataclasses
@@ -135,7 +136,7 @@ def check_instrument_contract(instrument: object, ref: SoundRef, tmp_path: Path)
     assert isinstance(second, ResolvedSound), second
     assert first.identity == second.identity
 
-    notes = (Note(beat=0, pitch=60, length=1, velocity=100), Note(1, 64, 1, 100))
+    notes = (Note(at=0, pitch=60, length=1, velocity=100), Note(1, 64, 1, 100))
     song = Song(bpm=120, tracks=(Track("contract", str(ref), notes),))
     performance = perform(song.graph(), song.tracks[0])
     path = tmp_path / "contract-render.npy"
@@ -541,6 +542,12 @@ def check_measurer_contract(measurer: object) -> None:
         assert isinstance(levels, Levels), f"measure returned a {type(levels).__name__}"
         assert set(levels.bands_db) == set(BANDS), f"measured bands {sorted(levels.bands_db)}"
     assert measurer.measure(constant_audio(0.0)).integrated_lufs is None
+    # The precondition is one frame: a short audio measures, and loudness may read None.
+    for frames in (1, 100, SAMPLE_RATE // 10):
+        levels = measurer.measure(constant_audio(0.1, frames))
+        assert set(levels.bands_db) == set(BANDS), (
+            f"{frames} frames measured {sorted(levels.bands_db)}"
+        )
 
 
 def check_visualizer_contract(visualizer: object, tmp_path: Path) -> None:
@@ -551,3 +558,8 @@ def check_visualizer_contract(visualizer: object, tmp_path: Path) -> None:
     visualizer.draw(constant_audio(0.1), path, "contract")
     assert path.is_file(), "draw wrote no file"
     assert path.stat().st_size > 0, "draw wrote an empty file"
+    # The precondition is one frame, fewer than a transform window.
+    for frames in (1, 100):
+        short = tmp_path / f"short-{frames}{visualizer.suffix}"
+        visualizer.draw(constant_audio(0.1, frames), short, "contract")
+        assert short.stat().st_size > 0, f"draw wrote an empty file for {frames} frames"

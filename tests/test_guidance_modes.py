@@ -152,7 +152,7 @@ def test_guidance_toggle_preserves_rendered_bytes_keys_and_cache(
     path = tmp_path / "song.yaml"
     path.write_text(
         "bpm: 120\ntracks:\n  - name: voice\n    sound: synth\n    notes:\n"
-        "      - {beat: 0, pitch: 60, length: 1, velocity: 100}\n",
+        "      - {at: 0, pitch: 60, length: 1, velocity: 100}\n",
         encoding="utf-8",
         newline="\n",
     )

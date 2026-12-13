@@ -12,7 +12,7 @@ from poser.core.regions import Region, Regions
 from poser.core.song import Song, SongError
 
 FORMATS = (YamlSongFormat(), ScriptSongFormat())
-NOTE = {"beat": 0, "pitch": 60, "length": 1, "velocity": 100}
+NOTE = {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
 
 
 def write_yaml(path: Path, effects: list[str]) -> Path:

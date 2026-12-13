@@ -18,14 +18,20 @@ poser renders songs through configured instruments and measures the result.
 Defaults are Python (`.py`, with `build()` returning a `Song`) and YAML (`.yaml` or `.yml`).
 `adapters.song_formats` can enable either, both, or other formats; consult `poser.toml` and the
 adapters. If present and YAML is enabled, `songs/demo.yaml` shows that form. Every song format
-uses the same keys and checks. Times are beats from 0; pitches are numbers on the MIDI scale:
+uses the same keys and checks. A position is a number of beats, a duration such as `"250ms"` or
+`"1.5s"`, a marker name, or a marker with an offset such as `"slam + 2"` or `"slam - 69ms"`, and
+a duration in a note is a number of beats or `"250ms"`; pitches are numbers on the MIDI scale:
 middle C is 60, A4 is 69 = 440 Hz, and each whole step of 1 is a twelve-tone equal-tempered
 semitone. Any number from 0 to 127 is allowed, so 60.5 is a quarter tone above middle C. An
 instrument plays either any pitch or only whole pitches, and a fractional pitch on a whole-pitch
 instrument fails as `unsupported_pitch`; poser's own adapters say which in their sections of this
 guide. Mark a track `pitched: false` when its pitches pick drums or other mapped sounds rather than
 notes; its pitches must then be whole, and it is left out of readings but sounds the same.
-A song's last note end or controller change must fall within 3600 seconds.
+The song renders from its render start to the end of its window, which must take at most 3600
+seconds. Without `window`, the window runs from 0 seconds to two seconds after the last note end or
+controller change, and the render starts at the earlier of the window's start and the first event.
+With `preroll`, the render starts that long before the window. A note must start at or after the
+render start and before the window's end. Every delivered file holds the window only.
 
 When the script format is enabled, write song scripts that import `poser` directly and run in
 this project's environment; omit any PEP 723 header. Loading a Python song runs its `build()`
@@ -51,16 +57,20 @@ def build() -> Song:
 | `gain` | track, optional | decibels | -60 to 12 |
 | `cc` | track, optional | list of controller changes, in time order | |
 | `pitched` | track, optional | true or false | false for drums and other key-mapped sounds |
-| `beat` | note, controller change, meter span | number | 0 or later |
-| `start` | region | number | 0 or later |
+| `markers` | song, optional | marker names to beats or durations | names are lowercase letters, digits, `_`, `-`, starting with a letter |
+| `window` | song, optional | mapping with `start` and `end` | `end` after `start` |
+| `preroll` | song, optional | beats or duration | 0 or more |
+| `at` | note | position | |
+| `beat` | controller change, meter span | number | 0 or later |
+| `start` | region; window | position | |
 | `pitch` | note | number | 0 to 127 |
-| `length` | note | beats | above 0 |
+| `length` | note | beats or duration | above 0 |
 | `velocity` | note | integer | 1 to 127 |
 | `control` | controller change | integer | 0 to 119 |
 | `value` | controller change | integer | 0 to 127 |
 | `shape` | controller change, optional | `step` or `linear` | |
 | `regions` | song, optional | layer names to lists of regions | lowercase letters, digits, `_`, `-`, starting with a letter or digit |
-| `end` | region; meter span, optional | number | after `start` or `beat` |
+| `end` | region; window; meter span, optional | position; number for a meter span | after `start` or `beat` |
 | `text` | region | text | one line, no leading or trailing spaces |
 | `deliberate` | region, optional | `true` or `false` | true when the label is intended despite the notes |
 | `meter` | song, optional | list of meter spans | in order without overlap |
@@ -97,8 +107,8 @@ Music helpers, from `poser`; their docstrings give the parameters:
 - `scale` — one octave of a mode (such as major, minor, dorian) from a root.
 - `degree` — a scale's nth note from 0, continuing into other octaves.
 - `chord` — a chord's pitches (such as maj, min7, sus4), optionally inverted.
-- `notes` — notes from pitches, together as a chord or `step` beats apart as a line.
-- `swing` — notes with every off-beat moved later, for a swung feel.
+- `notes` — notes from pitches at a position, together as a chord or `step` apart as a line.
+- `swing` — notes placed in beats with every off-beat moved later, for a swung feel.
 - `humanize` — notes with seeded, repeatable velocity and timing variation.
 - `transpose` — notes moved by an interval in semitones, any number; works on any pitch.
 - `transpose_degrees` — notes moved along a scale; refuses off-scale notes unless

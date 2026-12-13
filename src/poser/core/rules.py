@@ -7,9 +7,24 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Literal, NotRequired, Protocol, TypedDict, TypeGuard, cast
 
+from poser.core.errors import SongError
 from poser.core.names import Identifier, TrackName
 from poser.core.sounds import parse_sound_ref
-from poser.core.timeline import length_problem
+from poser.core.timeline import (
+    Beats,
+    Duration,
+    DurationLike,
+    Extent,
+    Position,
+    PositionLike,
+    Timeline,
+    duration_problem,
+    duration_to_data,
+    parse_duration,
+    parse_position,
+    position_problem,
+    position_to_data,
+)
 
 # A track's level in decibels, applied at mixdown.
 GAIN_MIN_DB, GAIN_MAX_DB = -60, 12
@@ -21,36 +36,52 @@ type Shape = Literal["step", "linear"]
 SHAPES: tuple[Shape, ...] = ("step", "linear")
 
 
-class SongError(Exception):
-    """A song could not be read or failed validation. Holds one message per problem."""
-
-    def __init__(self, problems: list[str]) -> None:
-        super().__init__("\n".join(problems))
-        self.problems = problems
-
-
 # Every song object is valid: its constructor raises `SongError` listing every problem.
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Note:
-    beat: float
+    """A note: where it starts, its pitch, how long it lasts, and its velocity.
+
+    `at` is a position and `length` a duration, each a number of beats, text such as `"250ms"`, or
+    a `Beats`, `Seconds`, or `FromMarker`; the constructor reads either into the model type.
+    """
+
+    at: Position
     # A number on the MIDI scale: 69 is A4 at 440 Hz, and 1 is a twelve-tone equal-tempered
     # semitone. An integral pitch is stored as an int, any other as a float.
     pitch: float
-    length: float
+    length: Duration
     velocity: int
 
-    def __post_init__(self) -> None:
-        values = {
-            "beat": self.beat,
-            "pitch": self.pitch,
-            "length": self.length,
-            "velocity": self.velocity,
-        }
+    def __init__(self, at: PositionLike, pitch: float, length: DurationLike, velocity: int) -> None:
+        values = {"at": at, "pitch": pitch, "length": length, "velocity": velocity}
         if problems := note_problems(values, "Note"):
             raise SongError(problems)
-        object.__setattr__(self, "pitch", normal_pitch(self.pitch))
+        object.__setattr__(self, "at", parse_position(at, "Note.at"))
+        object.__setattr__(self, "pitch", normal_pitch(pitch))
+        object.__setattr__(self, "length", parse_duration(length, "Note.length"))
+        object.__setattr__(self, "velocity", velocity)
+
+
+@dataclass(frozen=True)
+class BeatNote:
+    """A note resolved to beats on the timeline: what readings and the piano roll speak."""
+
+    start: float
+    end: float
+    pitch: float
+    velocity: int
+
+
+def beat_note(timeline: Timeline, note: Note) -> BeatNote:
+    """Return the note with its start and end in beats on the timeline."""
+    return BeatNote(
+        timeline.beats(note.at),
+        timeline.beats(timeline.end(note.at, note.length)),
+        note.pitch,
+        note.velocity,
+    )
 
 
 @dataclass(frozen=True)
@@ -132,15 +163,18 @@ def field_path(where: str, field: str) -> str:
 
 
 def note_problems(values: Mapping[str, object], where: str) -> list[str]:
-    beat, pitch = values.get("beat"), values.get("pitch")
-    length, velocity = values.get("length"), values.get("velocity")
+    pitch, velocity = values.get("pitch"), values.get("velocity")
     problems: list[str] = []
-    if "beat" in values and not (is_number(beat) and beat >= 0):
-        problems.append(f"{where}.beat: must be a number that is not negative, got {beat!r}")
+    if "at" in values and (problem := position_problem(values["at"], f"{where}.at")):
+        problems.append(problem)
     if "pitch" in values and not is_pitch(pitch):
         problems.append(f"{where}.pitch: must be a number from 0 to 127, got {pitch!r}")
-    if "length" in values and not (is_number(length) and length > 0):
-        problems.append(f"{where}.length: must be a positive number, got {length!r}")
+    if "length" in values:
+        length = values["length"]
+        if problem := duration_problem(length, f"{where}.length"):
+            problems.append(problem)
+        elif parse_duration(length, f"{where}.length").value <= 0:
+            problems.append(f"{where}.length: must be a positive duration, got {length!r}")
     if "velocity" in values and not _is_int_in_range(velocity, 1, 127):
         problems.append(f"{where}.velocity: must be an integer from 1 to 127, got {velocity!r}")
     return problems
@@ -362,16 +396,20 @@ def duplicate_name_problems(
     return problems
 
 
-def last_beat(values: Sequence[Timed]) -> float:
-    """Return the latest note end or controller change, or 0 when the values hold neither."""
-    note_ends = [note.beat + note.length for value in values for note in value.notes]
-    return max([*note_ends, *(change.beat for value in values for change in value.cc)], default=0)
-
-
-def length_problems(bpm: float, values: Sequence[Timed], where: str) -> list[str]:
-    """Check that a song or graph with a valid bpm and valid members ends within `MAX_SONG_S`."""
-    problem = length_problem(bpm, last_beat(values), where)
-    return [] if problem is None else [problem]
+def timed_extents(members: Sequence[tuple[str, Timed]]) -> list[Extent]:
+    """Return the extents of members' notes and controller changes, each located below the
+    member's own location, such as `tracks[0]`. The members' values must be valid."""
+    extents: list[Extent] = []
+    for prefix, member in members:
+        extents += [
+            Extent(f"{prefix}.notes[{index}].at", note.at, note.length)
+            for index, note in enumerate(member.notes)
+        ]
+        extents += [
+            Extent(f"{prefix}.cc[{index}].beat", Beats(change.beat))
+            for index, change in enumerate(member.cc)
+        ]
+    return extents
 
 
 # The plain-data form of the timed values, shared by the song and graph records so both write a
@@ -381,9 +419,9 @@ def length_problems(bpm: float, values: Sequence[Timed], where: str) -> list[str
 class NoteData(TypedDict):
     """A note's plain-data form, the song format's own shape for it."""
 
-    beat: float
+    at: float | str
     pitch: float
-    length: float
+    length: float | str
     velocity: int
 
 
@@ -405,9 +443,9 @@ def plain_number(value: float) -> float:
 
 def note_to_data(note: Note) -> NoteData:
     return {
-        "beat": plain_number(note.beat),
+        "at": position_to_data(note.at),
         "pitch": note.pitch,
-        "length": plain_number(note.length),
+        "length": duration_to_data(note.length),
         "velocity": note.velocity,
     }
 

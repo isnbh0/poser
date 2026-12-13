@@ -18,6 +18,7 @@ from poser.core.meter import Stretch
 from poser.core.rules import plain_number, span_problems
 from poser.core.song import is_int, is_number
 from poser.core.statuses import SkipStatus, SoundFailureStatus, UnrenderedStatus
+from poser.core.timeline import Beats
 
 MIX_NAME = "mix"
 
@@ -143,7 +144,8 @@ class LevelSpan:
 
 
 def level_spans(graph: Graph) -> tuple[LevelSpan, ...]:
-    """Return the spans a graph's levels cover, up to its last beat.
+    """Return the spans a graph's levels cover, up to its last beat, less any span that lies
+    wholly outside the graph's window.
 
     A metered stretch gives its bars, numbered as `Meter.bars` numbers them. An unmetered stretch
     gives unnumbered spans of UNMETERED_SPAN_BEATS counted from its start, the last cut at its
@@ -159,7 +161,14 @@ def level_spans(graph: Graph) -> tuple[LevelSpan, ...]:
         else:
             bars = islice(numbered, len(stretch.bars()))
             spans += [LevelSpan(bar.beat, bar.end, bar.number) for bar in bars]
-    return tuple(spans)
+    timeline = graph.timeline
+    inside = [
+        span
+        for span in spans
+        if timeline.window_bounds(Beats(span.beat), Beats(span.end))[0]
+        < timeline.window_bounds(Beats(span.beat), Beats(span.end))[1]
+    ]
+    return tuple(inside)
 
 
 def _key(owner: str, name: str, value: object, *, optional: bool = False) -> None:

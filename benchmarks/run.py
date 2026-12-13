@@ -39,6 +39,7 @@ from typing import Literal
 
 from poser.core.rules import Note
 from poser.core.song import Song, Track
+from poser.core.timeline import duration_to_data, position_to_data
 
 PROG = "benchmarks/run.py"
 CONFIG_NAME = "poser.toml"
@@ -162,7 +163,7 @@ def edited_song(song: Song) -> Song:
     tracks = list(song.tracks)
     first = tracks[0]
     notes = tuple(
-        Note(note.beat, note.pitch + 12.0, note.length, note.velocity) for note in first.notes
+        Note(note.at, note.pitch + 12.0, note.length, note.velocity) for note in first.notes
     )
     tracks[0] = Track(
         first.name,
@@ -203,8 +204,8 @@ def scenario_script_text(song: Song) -> str:
             "                (",
         ]
         lines += [
-            f"                    Note(beat={note.beat!r}, pitch={note.pitch!r}, "
-            f"length={note.length!r}, velocity={note.velocity!r}),"
+            f"                    Note(at={position_to_data(note.at)!r}, pitch={note.pitch!r}, "
+            f"length={duration_to_data(note.length)!r}, velocity={note.velocity!r}),"
             for note in track.notes
         ]
         lines += ["                ),"]

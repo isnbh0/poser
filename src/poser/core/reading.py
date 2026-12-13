@@ -9,15 +9,15 @@ with `isinstance`, never by reading its JSON form.
 import itertools
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import ClassVar, Protocol, cast, runtime_checkable
 
 from poser.core.graph import Graph, InstrumentNode
 from poser.core.jsonvalue import JsonValue
 from poser.core.names import Identifier, NodeName
-from poser.core.regions import LAYER_PATTERN, LayerName, Region
-from poser.core.rules import Note, line_problems, plain_number, span_problems
+from poser.core.regions import LAYER_PATTERN, BeatRegion, LayerName, beat_region
+from poser.core.rules import BeatNote, beat_note, line_problems, plain_number, span_problems
 from poser.core.song import is_number
 
 
@@ -199,10 +199,39 @@ class ScoreRequest:
         """The song's last beat: its latest note end or controller change, over every track."""
         return float(self.song.timeline.end_beat)
 
-    def notes(self) -> tuple[Note, ...]:
-        """The selected tracks' notes, track by track in selection order."""
+    def notes(self) -> tuple[BeatNote, ...]:
+        """The selected tracks' notes in beats, track by track in selection order, clipped to
+        beats 0 through `end`. A note wholly outside that range is left out."""
+        timeline = self.song.timeline
         known = {node.name: node for node in self.song.instrument_nodes}
-        return tuple(note for name in self.tracks for note in known[name].notes)
+        end = self.end
+        clipped: list[BeatNote] = []
+        for name in self.tracks:
+            for note in known[name].notes:
+                beat = beat_note(timeline, note)
+                start, stop = max(beat.start, 0.0), min(beat.end, end)
+                if start < stop:
+                    clipped.append(replace(beat, start=start, end=stop))
+        return tuple(clipped)
+
+    def regions(self) -> dict[LayerName, tuple[BeatRegion, ...]]:
+        """The song's region layers in beats, in authored order, clipped to beats 0 through `end`.
+
+        A region wholly outside that range is left out, and a layer left empty is dropped.
+        """
+        timeline = self.song.timeline
+        end = self.end
+        layers: dict[LayerName, tuple[BeatRegion, ...]] = {}
+        for name, layer in self.song.regions.pairs:
+            kept = []
+            for region in layer:
+                beat = beat_region(timeline, region)
+                start, stop = max(beat.start, 0.0), min(beat.end, end)
+                if start < stop:
+                    kept.append(replace(beat, start=start, end=stop))
+            if kept:
+                layers[name] = tuple(kept)
+        return layers
 
 
 @dataclass(frozen=True)
@@ -271,7 +300,7 @@ def _sequence(owner: str, field: str, value: object) -> tuple[object, ...]:
     return items
 
 
-def _ordered(owner: str, regions: Sequence[Region]) -> None:
+def _ordered(owner: str, regions: Sequence[BeatRegion]) -> None:
     for previous, region in itertools.pairwise(regions):
         if region.start < previous.end:
             raise ValueError(
@@ -327,13 +356,13 @@ class ParsedRegion:
     `check` is None when the value makes no claim about the notes.
     """
 
-    region: Region
+    region: BeatRegion
     value: ReadingValue
     check: Check | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.region, Region):
-            raise ValueError(f"ParsedRegion.region must be a Region, got {self.region!r}")
+        if not isinstance(self.region, BeatRegion):
+            raise ValueError(f"ParsedRegion.region must be a BeatRegion, got {self.region!r}")
         if not isinstance(self.value, ReadingValue):
             raise ValueError(f"ParsedRegion.value must be a ReadingValue, got {self.value!r}")
         if not (self.check is None or isinstance(self.check, Agrees | Contradicts | Unchecked)):
@@ -365,14 +394,14 @@ class ParsedLayer:
 class TextLayer:
     """A layer no configured vocabulary reads: its regions, in order, as authored text."""
 
-    regions: tuple[Region, ...]
+    regions: tuple[BeatRegion, ...]
 
     def __post_init__(self) -> None:
         items = _sequence("TextLayer", "regions", self.regions)
         for item in items:
-            if not isinstance(item, Region):
-                raise ValueError(f"TextLayer.regions must hold only Region, got {item!r}")
-        regions = cast("tuple[Region, ...]", items)
+            if not isinstance(item, BeatRegion):
+                raise ValueError(f"TextLayer.regions must hold only BeatRegion, got {item!r}")
+        regions = cast("tuple[BeatRegion, ...]", items)
         _ordered("TextLayer", regions)
         object.__setattr__(self, "regions", regions)
 
@@ -393,7 +422,7 @@ class LayerError:
 type LayerOutcome = ParsedLayer | TextLayer | LayerError
 
 
-def _layer_regions(layer: LayerOutcome) -> tuple[Region, ...]:
+def _layer_regions(layer: LayerOutcome) -> tuple[BeatRegion, ...]:
     match layer:
         case ParsedLayer(regions=regions):
             return tuple(parsed.region for parsed in regions)
@@ -441,15 +470,15 @@ class AuthoredRegions:
         )
 
 
-def _region_data(region: Region) -> dict[str, JsonValue]:
+def _region_data(region: BeatRegion) -> dict[str, JsonValue]:
     return {
-        "beat": plain_number(region.start),
+        "start": plain_number(region.start),
         "end": plain_number(region.end),
         "text": region.text,
     }
 
 
-def _flag_data(region: Region) -> dict[str, JsonValue]:
+def _flag_data(region: BeatRegion) -> dict[str, JsonValue]:
     return {"deliberate": True} if region.deliberate else {}
 
 

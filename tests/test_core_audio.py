@@ -20,7 +20,7 @@ from poser.core.audio import (
     write_raw_audio,
 )
 from poser.core.song import ControlChange, Note, Song, Track
-from poser.core.timeline import TAIL_S
+from poser.core.timeline import TAIL_S, Beats
 
 FRAMES = 1000
 
@@ -53,7 +53,8 @@ def song_of(bpm: float, notes: tuple[Note, ...], cc: tuple[ControlChange, ...] =
 )
 def test_stem_samples_cover_the_last_beat_and_the_tail(song: Song) -> None:
     graph = song.graph()
-    expected = int((graph.timeline.seconds(graph.timeline.end_beat) + TAIL_S) * SAMPLE_RATE)
+    end_s = graph.timeline.seconds(Beats(graph.timeline.end_beat))
+    expected = round((end_s + TAIL_S) * SAMPLE_RATE)
     assert graph.timeline.frames == expected
 
 

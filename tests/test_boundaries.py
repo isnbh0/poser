@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from poser.core.timeline import Beats
+
 SRC = Path(__file__).resolve().parent.parent / "src"
 POSER = SRC / "poser"
 CORE = POSER / "core"
@@ -580,7 +582,7 @@ def test_the_showcase_states_its_chords() -> None:
     song = build()
     chords = song.regions.layers["chords"]
     assert len(chords) == 16
-    assert (chords[0].start, chords[-1].end) == (0, 64)
+    assert (chords[0].start, chords[-1].end) == (Beats(0), Beats(64))
     root = Path()
     layer = interpret_regions(
         ScoreRequest.default(song.graph()), [create_chords({}, adapter_context(root, root, root))]
@@ -607,7 +609,7 @@ def test_the_showcase_states_its_key() -> None:
 
     song = build()
     (region,) = song.regions.layers["key"]
-    assert (region.start, region.end, region.text) == (0, 64, "A minor")
+    assert (region.start, region.end, region.text) == (Beats(0), Beats(64), "A minor")
     root = Path()
     layer = interpret_regions(
         ScoreRequest.default(song.graph()), [create_key({}, adapter_context(root, root, root))]

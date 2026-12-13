@@ -133,7 +133,7 @@ def make_workspace(
     return workspace
 
 
-NOTE = {"beat": 0, "pitch": 60, "length": 1, "velocity": 100}
+NOTE = {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
 
 
 def write_song(path: Path, *tracks: tuple[str, str], velocity: int = 100) -> Path:

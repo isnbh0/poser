@@ -14,9 +14,8 @@ from poser.core.rules import (
     is_number,
     is_pitch,
     normal_pitch,
-    plain_number,
 )
-from poser.core.timeline import Timeline
+from poser.core.timeline import Beats, Timeline, position_text
 
 
 class PitchSupport(StrEnum):
@@ -115,6 +114,12 @@ class Performance:
             previous = order
 
 
+def _control_sample(timeline: Timeline, beat: float) -> int:
+    """Return the sample of a controller event, held at the render's first sample when it falls
+    before it. An event past the render's end is dropped by `_control_events`."""
+    return max(timeline.sample(Beats(beat)), 0)
+
+
 def _ramp_events(timeline: Timeline, start: ControlChange, end: ControlChange) -> list[Control]:
     """Return one event per value along a linear segment, at the beat where the line rounds to it.
 
@@ -124,7 +129,7 @@ def _ramp_events(timeline: Timeline, start: ControlChange, end: ControlChange) -
     direction = 1 if end.value > start.value else -1
     return [
         Control(
-            timeline.sample(start.beat + (step - 0.5) / span * (end.beat - start.beat)),
+            _control_sample(timeline, start.beat + (step - 0.5) / span * (end.beat - start.beat)),
             start.control,
             start.value + direction * step,
         )
@@ -143,7 +148,7 @@ def _control_events(timeline: Timeline, timed: Timed) -> list[Control]:
     events: list[Control] = []
     seen: set[int] = set()
     for index, change in enumerate(timed.cc):
-        events.append(Control(timeline.sample(change.beat), change.control, change.value))
+        events.append(Control(_control_sample(timeline, change.beat), change.control, change.value))
         if change.control not in seen:
             seen.add(change.control)
             events.append(Control(0, change.control, change.value))
@@ -151,6 +156,7 @@ def _control_events(timeline: Timeline, timed: Timed) -> list[Control]:
             # The constructor guarantees a later change to the same controller.
             target = next(c for c in timed.cc[index + 1 :] if c.control == change.control)
             events.extend(_ramp_events(timeline, change, target))
+    events = [event for event in events if event.sample < timeline.frames]
     events.sort(key=lambda event: event.sample)
 
     last_at_sample = {
@@ -174,15 +180,17 @@ def perform(graph: Graph, timed: Timed) -> Performance:
 
     Times snap to whole samples, so float error, as in beats 0.1 + 0.2 against 0.3, cannot place
     a note-off just after the note-on it should precede. A note ends at least one sample after it
-    starts.
+    starts, and a note still sounding at the render's end gets no note-off. Samples count from the
+    render start.
     """
     timeline = graph.timeline
     events: list[Event] = []
     for note in timed.notes:
-        start = timeline.sample(note.beat)
-        end = max(timeline.sample(note.beat + note.length), start + 1)
+        start = timeline.sample(note.at)
+        end = max(timeline.sample(timeline.end(note.at, note.length)), start + 1)
         events.append(NoteOn(start, note.pitch, note.velocity))
-        events.append(NoteOff(end, note.pitch))
+        if end < timeline.frames:
+            events.append(NoteOff(end, note.pitch))
     events.extend(_control_events(timeline, timed))
     events.sort(key=lambda event: (event.sample, _rank(event)))
     return Performance(timeline.frames, tuple(events))
@@ -205,12 +213,12 @@ def perform_for(graph: Graph, timed: Timed, pitches: PitchSupport) -> Performanc
     if pitches is not PitchSupport.CONTINUOUS:
         fractional = [note for note in timed.notes if not isinstance(note.pitch, int)]
         if fractional:
-            first = min(fractional, key=lambda note: note.beat)
+            first = min(fractional, key=lambda note: graph.timeline.seconds(note.at))
             count = len(fractional)
             notes = "1 note is" if count == 1 else f"{count} notes are"
             return PitchProblem(
-                f"plays only whole MIDI pitches; {notes} fractional, first at beat "
-                f"{plain_number(first.beat)} with pitch {first.pitch}"
+                f"plays only whole MIDI pitches; {notes} fractional, first at "
+                f"{position_text(first.at)} with pitch {first.pitch}"
             )
     return perform(graph, timed)
 

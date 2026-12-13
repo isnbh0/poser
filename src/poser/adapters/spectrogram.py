@@ -1,6 +1,7 @@
 """The spectrogram visualizer: a PNG of each track's and the mix's spectrum over time.
 
-It relies on the port's precondition that audio is at least `timeline.TAIL_S` long.
+It relies on the port's precondition that audio holds at least one frame; audio that does not
+extend past one FFT window is zero-padded to just past it, so the image holds one segment.
 """
 
 from collections.abc import Mapping
@@ -44,10 +45,13 @@ def spectrogram_figure(audio: np.ndarray, title: str) -> "Figure":
     axes = figure.add_subplot()
     # This follows `Axes.specgram`, which takes the logarithm of the power directly, so silent
     # bins would give -inf and a warning. The floor goes on the power for that reason.
+    mono = audio.sum(axis=0, dtype=np.float64)
+    if mono.size <= SPECGRAM_NFFT:
+        mono = np.pad(mono, (0, SPECGRAM_NFFT + 1 - mono.size))
     power, freqs, times = (
         np.asarray(result, dtype=np.float64)
         for result in mlab.specgram(
-            audio.sum(axis=0, dtype=np.float64),
+            mono,
             NFFT=SPECGRAM_NFFT,
             Fs=SAMPLE_RATE,
             noverlap=SPECGRAM_NOVERLAP,

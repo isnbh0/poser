@@ -1,5 +1,6 @@
 """Tests for the song model. No plugins, files, or rendering."""
 
+import math
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from typing import cast
@@ -24,10 +25,11 @@ from poser.core.song import (
     song_to_data,
 )
 from poser.core.sounds import SoundRef
+from poser.core.timeline import Beats
 
 
 def valid_note() -> dict[str, object]:
-    return {"beat": 0, "pitch": 60, "length": 1, "velocity": 100}
+    return {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
 
 
 def valid_track(name: str = "lead") -> dict[str, object]:
@@ -40,7 +42,7 @@ def valid_song() -> dict[str, object]:
 
 def test_graph_timeline_uses_bpm() -> None:
     graph = parse_song({**valid_song(), "bpm": 90}).graph()
-    assert graph.timeline.seconds(3) == pytest.approx(2.0)
+    assert graph.timeline.seconds(Beats(3)) == pytest.approx(2.0)
 
 
 def first_item(container: dict[str, object], key: str) -> dict[str, object]:
@@ -99,8 +101,8 @@ def set_note(song: dict[str, object], key: str, value: object) -> None:
         (lambda s: set_note(s, "pitch", 127.5), "notes[0].pitch"),
         (lambda s: set_note(s, "velocity", 0), "notes[0].velocity"),
         (lambda s: set_note(s, "velocity", 128), "notes[0].velocity"),
-        (lambda s: set_note(s, "beat", -1), "notes[0].beat"),
-        (lambda s: set_note(s, "beat", float("nan")), "notes[0].beat"),
+        (lambda s: set_note(s, "at", float("nan")), "notes[0].at"),
+        (lambda s: set_note(s, "at", "1.5 sec"), "notes[0].at"),
         (lambda s: set_note(s, "length", 0), "notes[0].length"),
         (lambda s: set_note(s, "length", -0.5), "notes[0].length"),
         (lambda s: s.update(tempo=120), "unknown key 'tempo'"),
@@ -210,7 +212,7 @@ def test_integer_gain_is_stored_as_a_float() -> None:
 
 
 def gain_song() -> Song:
-    note = (Note(beat=0, pitch=60, length=1, velocity=100),)
+    note = (Note(at=0, pitch=60, length=1, velocity=100),)
     return Song(
         bpm=120,
         tracks=(
@@ -228,7 +230,7 @@ def test_song_to_data_writes_gain_between_sound_and_notes_only_when_set() -> Non
 
 
 def test_song_to_data_is_the_song_format() -> None:
-    note: NoteData = {"beat": 0, "pitch": 60, "length": 1, "velocity": 100}
+    note: NoteData = {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
     expected: SongData = {
         "bpm": 120,
         "tracks": [
@@ -251,7 +253,7 @@ def test_song_to_data_is_the_song_format() -> None:
         ["name", "sound", "notes"],
     ]
     assert [list(note) for track in data["tracks"] for note in track["notes"]] == [
-        ["beat", "pitch", "length", "velocity"]
+        ["at", "pitch", "length", "velocity"]
     ] * 2
 
 
@@ -405,7 +407,7 @@ def make_track(**changes: object) -> Track:
     return construct(Track, **(values | changes))
 
 
-NOTE: dict[str, object] = {"beat": 0, "pitch": 60, "length": 1, "velocity": 100}
+NOTE: dict[str, object] = {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
 CHANGE: dict[str, object] = {"beat": 0, "control": 1, "value": 0}
 
 
@@ -424,8 +426,8 @@ def make_song(bpm: object, tracks: object) -> Song:
 @pytest.mark.parametrize(
     ("build", "location"),
     [
-        (lambda: make_note(beat=-1), "Note.beat:"),
-        (lambda: make_note(beat="0"), "Note.beat:"),
+        (lambda: make_note(at=float("nan")), "Note.at:"),
+        (lambda: make_note(at="0"), "Note.at:"),
         (lambda: make_note(pitch=128), "Note.pitch:"),
         (lambda: make_note(pitch=-0.5), "Note.pitch:"),
         (lambda: make_note(length=0), "Note.length:"),
@@ -470,10 +472,10 @@ def test_invalid_object_raises_with_its_class_location(
 
 def test_note_reports_every_problem_at_once() -> None:
     with pytest.raises(SongError) as error:
-        Note(beat=-1, pitch=200, length=0, velocity=0)
+        Note(at=math.nan, pitch=200, length=0, velocity=0)
 
     assert [p.split(":")[0] for p in error.value.problems] == [
-        "Note.beat",
+        "Note.at",
         "Note.pitch",
         "Note.length",
         "Note.velocity",
@@ -798,27 +800,27 @@ def test_a_yaml_shaped_fractional_note_reaches_the_song() -> None:
             {
                 "name": "lead",
                 "sound": "serum",
-                "notes": [{"beat": 0, "pitch": 60.5, "length": 1, "velocity": 100}],
+                "notes": [{"at": 0, "pitch": 60.5, "length": 1, "velocity": 100}],
             }
         ],
     }
 
-    assert parse_song(data).tracks[0].notes == (Note(beat=0, pitch=60.5, length=1, velocity=100),)
+    assert parse_song(data).tracks[0].notes == (Note(at=0, pitch=60.5, length=1, velocity=100),)
 
 
 def test_an_integral_pitch_is_stored_as_an_int() -> None:
-    note = Note(beat=0, pitch=60.0, length=1, velocity=100)
+    note = Note(at=0, pitch=60.0, length=1, velocity=100)
 
     assert type(note.pitch) is int
     assert note.pitch == 60
-    assert note == Note(beat=0, pitch=60, length=1, velocity=100)
-    assert type(Note(beat=0, pitch=60.5, length=1, velocity=100).pitch) is float
+    assert note == Note(at=0, pitch=60, length=1, velocity=100)
+    assert type(Note(at=0, pitch=60.5, length=1, velocity=100).pitch) is float
 
 
 def test_the_record_keeps_a_fractional_pitch_and_writes_an_integral_one_as_an_int() -> None:
     notes = (
-        Note(beat=0, pitch=60.5, length=1, velocity=100),
-        Note(beat=1, pitch=60.0, length=1, velocity=100),
+        Note(at=0, pitch=60.5, length=1, velocity=100),
+        Note(at=1, pitch=60.0, length=1, velocity=100),
     )
     song = Song(bpm=120, tracks=(Track("lead", "serum", notes),))
 
@@ -904,7 +906,7 @@ def one_track_song(regions: Regions = NO_REGIONS) -> Song:
 @pytest.mark.parametrize("beat", [0, 3.5, 100])
 def test_regions_may_start_anywhere_after_the_song_starts(beat: float) -> None:
     song = one_track_song(Regions({"parts": [Region(beat, beat + 8, "x")]}))
-    assert song.regions.layers["parts"][0].start == beat
+    assert song.regions.layers["parts"][0].start == Beats(beat)
 
 
 def test_a_song_rejects_regions_that_are_not_regions() -> None:
@@ -994,10 +996,6 @@ MARK = {"start": 0, "end": 4, "text": "Am"}
         ({"chords": []}, "regions.chords: must list at least one region"),
         ({"chords": ["Am"]}, "regions.chords[0]: must be a mapping"),
         ({"chords": [{"start": 0, "text": "Am"}]}, "regions.chords[0]: missing key 'end'"),
-        (
-            {"chords": [{"start": -1, "text": "Am"}]},
-            "regions.chords[0].start: must not be negative",
-        ),
         ({"chords": [{**MARK, "bass": 1}]}, "regions.chords[0]: unknown key 'bass'"),
         ({"chords": [{**MARK, "text": 7}]}, "regions.chords[0].text: must be text; quote numbers"),
         ({"chords": [{**MARK, "text": True}]}, "regions.chords[0].text: must be text"),
@@ -1009,10 +1007,7 @@ MARK = {"start": 0, "end": 4, "text": "Am"}
         ({"chords": [{**MARK, "deliberate": 1}]}, "regions.chords[0].deliberate: must be true"),
         (
             {"chords": [MARK, {**MARK, "start": 3, "end": 5}]},
-            (
-                "regions.chords[1]: must start at or after the previous region's end, "
-                "beat 4, got beat 3"
-            ),
+            "regions.chords[1]: must start at or after the previous region's end, 4, got 3",
         ),
         ({"Chords": [MARK]}, "regions.Chords: layer names are lowercase letters"),
         ({1: [MARK]}, "regions.1: layer names are lowercase letters"),

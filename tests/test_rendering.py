@@ -106,7 +106,7 @@ class NamedEffect(Effect, Protocol):
 
 LEAD = TrackName("lead")
 BASS = TrackName("bass")
-NOTE = (Note(beat=0, pitch=60, length=1, velocity=100),)
+NOTE = (Note(at=0, pitch=60, length=1, velocity=100),)
 
 
 def make_song(lead: str = "fake", bass: str = "fake:pad", *, gain: float = 0.0) -> Song:
@@ -808,7 +808,7 @@ def broken_pad() -> FakeInstrument:
 def edited_song() -> Song:
     """A changed song: its units' keys differ from `make_song()`'s, so a render of it changes
     the store, where a gain edit would reuse every stem."""
-    other = (Note(beat=0, pitch=61, length=1, velocity=100),)
+    other = (Note(at=0, pitch=61, length=1, velocity=100),)
     return Song(bpm=120, tracks=(Track("lead", "fake", other), Track("bass", "fake:pad", other)))
 
 
@@ -1725,9 +1725,9 @@ def test_an_adapter_without_a_block_pass_refuses_the_group(tmp_path: Path) -> No
 
 def pinned_song() -> Song:
     """A fixed integer-pitch song: a chord with one controller change, and a line, at bpm 100."""
-    chord = tuple(Note(beat=0, pitch=p, length=2, velocity=90) for p in (60, 64, 67))
+    chord = tuple(Note(at=0, pitch=p, length=2, velocity=90) for p in (60, 64, 67))
     line = tuple(
-        Note(beat=b, pitch=p, length=0.5, velocity=100)
+        Note(at=b, pitch=p, length=0.5, velocity=100)
         for b, p in ((0, 72), (0.5, 74), (1, 76), (1.5, 79))
     )
     return Song(
@@ -1740,7 +1740,7 @@ def pinned_song() -> Song:
 
 
 def pitch_key(tmp_path: Path, pitch: float, *, pitched: bool = True) -> str:
-    note = (Note(beat=0, pitch=pitch, length=1, velocity=100),)
+    note = (Note(at=0, pitch=pitch, length=1, velocity=100),)
     song = Song(120, (Track("lead", "fake", note, pitched=pitched),))
     instrument = FakeInstrument("fake", {None: FakeSound()}, pitches=PitchSupport.CONTINUOUS)
     return Setup(tmp_path, instrument).key(song, LEAD)
@@ -1752,7 +1752,7 @@ def test_track_key_is_one_for_a_whole_pitch_and_distinct_for_a_fraction(tmp_path
     assert pitch_key(tmp_path, 60, pitched=True) == pitch_key(tmp_path, 60, pitched=False)
 
 
-QUARTER = (Note(beat=0, pitch=60, length=1, velocity=100), Note(4, 60.5, 1, 100))
+QUARTER = (Note(at=0, pitch=60, length=1, velocity=100), Note(4, 60.5, 1, 100))
 
 
 def pitch_setup(tmp_path: Path, pitches: PitchSupport) -> Setup:

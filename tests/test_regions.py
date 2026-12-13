@@ -1,12 +1,16 @@
-"""Regions: the laws of `Region` and `Regions`, and `Regions.within`, by exhaustive enumeration."""
+"""Regions: the laws of `Region` and `Regions`, and their clip to the song, by enumeration."""
 
 import math
 from itertools import pairwise, product
 
 import pytest
+from beats import region_end, region_start
 
-from poser.core.regions import LAYER_PATTERN, Region, Regions
-from poser.core.song import SongError
+from poser.core.reading import ScoreRequest
+from poser.core.regions import LAYER_PATTERN, BeatRegion, Region, Regions
+from poser.core.rules import Note
+from poser.core.song import Song, SongError, Track
+from poser.core.timeline import Beats
 
 BOUNDS = (-math.inf, -1, 0, 0.5, 1, 2, math.inf, math.nan)
 TEXTS = ("", " ", "a", " a", "a ", "a\nb", "a\rb", "a b")
@@ -14,12 +18,10 @@ TEXTS = ("", " ", "a", " a", "a ", "a\nb", "a\rb", "a b")
 
 @pytest.mark.parametrize(("start", "end"), list(product(BOUNDS, BOUNDS)))
 def test_a_region_needs_finite_bounds_with_start_before_end(start: float, end: float) -> None:
-    valid = math.isfinite(start) and math.isfinite(end) and 0 <= start < end
+    valid = math.isfinite(start) and math.isfinite(end) and start < end
     if valid:
         region = Region(start, end, "x")
-        assert (region.start, region.end) == (float(start), float(end))
-        assert isinstance(region.start, float)
-        assert isinstance(region.end, float)
+        assert (region.start, region.end) == (Beats(float(start)), Beats(float(end)))
     else:
         with pytest.raises(SongError, match=r"Region\.(start|end)"):
             Region(start, end, "x")
@@ -84,7 +86,7 @@ GRID_REGIONS = [Region(beat, end, "x") for beat, end in product(GRID, GRID) if b
 
 @pytest.mark.parametrize(("first", "second"), list(product(GRID_REGIONS, GRID_REGIONS)))
 def test_regions_in_a_layer_are_ordered_and_do_not_overlap(first: Region, second: Region) -> None:
-    if second.start >= first.end:
+    if region_start(second) >= region_end(first):
         assert Regions({"a": [first, second]}).layers["a"] == (first, second)
     else:
         with pytest.raises(SongError, match=r"Regions\.a\[1\]"):
@@ -153,26 +155,24 @@ def layer_sequences() -> list[tuple[Region, ...]]:
     ]
 
 
+def clipped_to(
+    layers: dict[str, tuple[Region, ...]], end: float
+) -> dict[str, tuple[BeatRegion, ...]]:
+    """The layers as a score reading sees them in a song whose last beat is `end`."""
+    note = Note(at=0, pitch=60, length=end, velocity=100)
+    song = Song(bpm=120, tracks=(Track("lead", "fake", (note,)),), regions=Regions(layers))
+    return dict(ScoreRequest.default(song.graph()).regions())
+
+
 @pytest.mark.parametrize("end", ENDS)
-def test_within_keeps_and_clips_regions_before_the_end(end: float) -> None:
+def test_a_score_reading_keeps_and_clips_regions_before_the_end(end: float) -> None:
     for layer in layer_sequences():
-        regions = Regions({"a": layer, "b": [Region(4, 5, "late")]})
-        clipped = regions.within(end)
-        kept = [region for region in layer if region.start < end]
-        expected = tuple(Region(m.start, min(m.end, end), m.text) for m in kept)
-        assert clipped.layers.get("a", ()) == expected
-        assert ("b" in clipped.layers) == (end > 4)
-        assert all(clipped.layers.values())
-        assert Regions(dict(clipped.layers)) == clipped
-        assert clipped.within(end) == clipped
-        if all(region.end <= end for region in layer) and end > 4:
-            assert clipped.layers["a"] == layer
-
-
-@pytest.mark.parametrize("end", [0, -1, math.nan, math.inf, True])
-def test_within_needs_a_positive_finite_end(end: float) -> None:
-    with pytest.raises(ValueError, match="positive finite"):
-        Regions({"a": [Region(0, 1, "x")]}).within(end)
+        clipped = clipped_to({"a": layer, "b": (Region(4, 5, "late"),)}, end)
+        kept = [region for region in layer if region_start(region) < end]
+        expected = tuple(BeatRegion(region_start(m), min(region_end(m), end), m.text) for m in kept)
+        assert clipped.get("a", ()) == expected
+        assert ("b" in clipped) == (end > 4)
+        assert all(clipped.values())
 
 
 def test_a_region_is_not_deliberate_unless_it_says_so() -> None:
@@ -187,12 +187,10 @@ def test_a_region_rejects_a_deliberate_flag_that_is_not_a_bool(value: object) ->
         Region(0, 1, "x", deliberate=value)  # ty: ignore[invalid-argument-type]
 
 
-def test_within_keeps_the_flag_on_a_region_it_cuts() -> None:
-    regions = Regions(
-        {"a": [Region(0, 2, "kept", deliberate=True), Region(2, 8, "cut", deliberate=True)]}
-    )
+def test_a_score_reading_keeps_the_flag_on_a_region_it_cuts() -> None:
+    layer = (Region(0, 2, "kept", deliberate=True), Region(2, 8, "cut", deliberate=True))
 
-    assert regions.within(4).layers["a"] == (
-        Region(0, 2, "kept", deliberate=True),
-        Region(2, 4, "cut", deliberate=True),
+    assert clipped_to({"a": layer}, 4)["a"] == (
+        BeatRegion(0, 2, "kept", deliberate=True),
+        BeatRegion(2, 4, "cut", deliberate=True),
     )

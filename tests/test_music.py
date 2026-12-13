@@ -21,6 +21,7 @@ from poser.core.music import (
     transpose_degrees,
 )
 from poser.core.song import Note
+from poser.core.timeline import Beats, FromMarker, Seconds
 
 
 @pytest.mark.parametrize(
@@ -127,13 +128,19 @@ def test_chord_rejects_bad_inversion_and_quality(quality: str, inversion: int) -
         chord(60, quality, inversion)
 
 
+def beat(note: Note) -> float:
+    """The note's position, which the test placed in beats."""
+    assert isinstance(note.at, Beats)
+    return note.at.value
+
+
 def at(*beats: float) -> tuple[Note, ...]:
-    return tuple(Note(beat=b, pitch=60 + i, length=0.25, velocity=90) for i, b in enumerate(beats))
+    return tuple(Note(at=b, pitch=60 + i, length=0.25, velocity=90) for i, b in enumerate(beats))
 
 
 def test_swing_moves_off_beats_to_the_ratio() -> None:
     swung = swing(at(0, 0.5, 1, 1.5, 0.25), 2 / 3)
-    assert [n.beat for n in swung] == pytest.approx([0, 2 / 3, 1, 5 / 3, 0.25])
+    assert [beat(n) for n in swung] == pytest.approx([0, 2 / 3, 1, 5 / 3, 0.25])
     assert [(n.pitch, n.length, n.velocity) for n in swung] == [
         (n.pitch, n.length, n.velocity) for n in at(0, 0.5, 1, 1.5, 0.25)
     ]
@@ -141,7 +148,7 @@ def test_swing_moves_off_beats_to_the_ratio() -> None:
 
 def test_swing_catches_off_beats_with_float_error() -> None:
     early, late = swing(at(1.5 - 1e-9, 1.5 + 1e-9), 2 / 3)
-    assert (early.beat, late.beat) == pytest.approx((5 / 3, 5 / 3))
+    assert (beat(early), beat(late)) == pytest.approx((5 / 3, 5 / 3))
 
 
 def test_swing_half_is_straight() -> None:
@@ -161,10 +168,10 @@ def test_swing_rejects_non_positive_grid() -> None:
 
 def test_swing_uses_the_grid() -> None:
     (moved,) = swing(at(0.25), 0.6, grid=0.25)
-    assert moved.beat == pytest.approx(0.6 * 0.5)
+    assert beat(moved) == pytest.approx(0.6 * 0.5)
 
 
-SIXTEEN = tuple(Note(beat=i * 0.5, pitch=60, length=0.5, velocity=64) for i in range(16))
+SIXTEEN = tuple(Note(at=i * 0.5, pitch=60, length=0.5, velocity=64) for i in range(16))
 
 
 def test_humanize_is_repeatable_per_seed() -> None:
@@ -179,19 +186,18 @@ def test_humanize_is_repeatable_per_seed() -> None:
 def test_humanize_stays_within_bounds() -> None:
     for before, after in zip(SIXTEEN, humanize(SIXTEEN, 3, velocity=10, timing=0.05), strict=True):
         assert abs(after.velocity - before.velocity) <= 10
-        assert abs(after.beat - before.beat) <= 0.05
+        assert abs(beat(after) - beat(before)) <= 0.05
         assert (after.pitch, after.length) == (before.pitch, before.length)
 
 
-def test_humanize_clamps_velocity_and_beat() -> None:
+def test_humanize_clamps_velocity() -> None:
     edge = (
-        Note(beat=0, pitch=60, length=1, velocity=1),
-        Note(beat=0, pitch=60, length=1, velocity=127),
+        Note(at=0, pitch=60, length=1, velocity=1),
+        Note(at=0, pitch=60, length=1, velocity=127),
     )
     for seed in range(50):
         for note in humanize(edge, seed, velocity=10, timing=0.1):
             assert 1 <= note.velocity <= 127
-            assert note.beat >= 0
 
 
 def test_humanize_zero_spread_changes_nothing() -> None:
@@ -200,7 +206,7 @@ def test_humanize_zero_spread_changes_nothing() -> None:
 
 @pytest.mark.parametrize(("velocity", "timing"), [(-1, 0.0), (0, -0.1)])
 def test_humanize_rejects_negative_spread(velocity: int, timing: float) -> None:
-    with pytest.raises(ValueError, match=r"spread .* must not be negative"):
+    with pytest.raises(ValueError, match=r"(spread|timing).* must not be negative"):
         humanize(SIXTEEN, 1, velocity=velocity, timing=timing)
 
 
@@ -213,14 +219,14 @@ def test_notes_without_step_is_a_chord() -> None:
 
 
 def test_notes_with_step_is_a_line() -> None:
-    assert [n.beat for n in notes([60, 62, 64], 0, 0.5, 80, step=0.5)] == [0, 0.5, 1]
+    assert [beat(n) for n in notes([60, 62, 64], 0, 0.5, 80, step=0.5)] == [0, 0.5, 1]
 
 
 @pytest.mark.parametrize(
     ("pitches", "beat", "length", "velocity", "step"),
     [
         ([128], 0, 1, 80, None),
-        ([60], -1, 1, 80, None),
+        ([60], True, 1, 80, None),
         ([60], 0, 0, 80, None),
         ([60], 0, 1, 0, None),
         ([60], 0, 1, 80, -0.5),
@@ -232,7 +238,7 @@ def test_notes_rejects_bad_values(
 ) -> None:
     with pytest.raises(
         ValueError,
-        match=r"outside 0 to 127|must not be negative|must be positive|must be from 1 to 127",
+        match=r"outside 0 to 127|must not be negative|must be positive|from 1 to 127|position",
     ):
         notes(pitches, beat, length, velocity, step)
 
@@ -279,7 +285,7 @@ def untyped(function: Callable[..., object]) -> Callable[..., object]:
 def test_helpers_reject_wrong_types_with_value_error(call: Callable[[], object]) -> None:
     with pytest.raises(
         ValueError,
-        match=r"not an integer|must be an integer|must be a finite number|^note name 60 is not",
+        match=r"not an integer|must be an integer|must be a finite number|^note name 60|a position",
     ):
         call()
 
@@ -293,7 +299,7 @@ def test_humanize_draws_only_from_random_random() -> None:
         offset = math.floor(v * 21) - 10
         expected.append(
             Note(
-                note.beat + 0.05 * (2 * t - 1) if note.beat else max(0.0, 0.05 * (2 * t - 1)),
+                beat(note) + 0.05 * (2 * t - 1),
                 note.pitch,
                 note.length,
                 min(127, max(1, note.velocity + offset)),
@@ -304,8 +310,8 @@ def test_humanize_draws_only_from_random_random() -> None:
 
 def test_notes_places_fractional_pitches() -> None:
     assert notes([60.5, 64], 0, 1, 100) == (
-        Note(beat=0, pitch=60.5, length=1, velocity=100),
-        Note(beat=0, pitch=64, length=1, velocity=100),
+        Note(at=0, pitch=60.5, length=1, velocity=100),
+        Note(at=0, pitch=64, length=1, velocity=100),
     )
     with pytest.raises(ValueError, match="outside 0 to 127"):
         notes([127.5], 0, 1, 100)
@@ -326,8 +332,8 @@ def test_transpose_moves_any_pitch_by_any_interval() -> None:
     melody = notes([60, 60.5, 61], 0, 1, 100, step=1)
     assert pitches(transpose(melody, 7)) == [67, 67.5, 68]
     assert pitches(transpose(melody, -0.25)) == [59.75, 60.25, 60.75]
-    assert [(n.beat, n.length, n.velocity) for n in transpose(melody, 7)] == [
-        (n.beat, n.length, n.velocity) for n in melody
+    assert [(n.at, n.length, n.velocity) for n in transpose(melody, 7)] == [
+        (n.at, n.length, n.velocity) for n in melody
     ]
 
 
@@ -403,3 +409,32 @@ def test_transpose_helpers_refuse_bare_pitches() -> None:
         transpose(scale(60, "major"), 7)  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="transpose_degrees takes notes"):
         transpose_degrees([60], scale(60, "major"), 1)  # ty: ignore[invalid-argument-type]
+
+
+def test_notes_places_a_line_in_the_unit_of_its_start() -> None:
+    line = notes([60, 62, 64], "1s", 0.5, 80, step="250ms")
+    assert [n.at for n in line] == [Seconds(1.0), Seconds(1.25), Seconds(1.5)]
+    anchored = notes([60, 62], "slam + 250ms", 0.5, 80, step="250ms")
+    assert [n.at for n in anchored] == [
+        FromMarker("slam", Seconds(0.25)),
+        FromMarker("slam", Seconds(0.5)),
+    ]
+
+
+def test_notes_refuses_a_step_in_the_other_unit() -> None:
+    with pytest.raises(ValueError, match=r"beats.*seconds|seconds.*beats"):
+        notes([60, 62], 0, 1, 80, step="250ms")
+
+
+def test_humanize_shifts_in_the_unit_of_its_timing() -> None:
+    placed = (Note(at="1s", pitch=60, length=1, velocity=64),)
+    (moved,) = humanize(placed, 3, timing="50ms")
+    assert isinstance(moved.at, Seconds)
+    assert abs(moved.at.value - 1.0) <= 0.05
+    with pytest.raises(ValueError, match=r"beats.*seconds|seconds.*beats"):
+        humanize(placed, 3, timing=0.05)
+
+
+def test_swing_refuses_notes_placed_in_seconds() -> None:
+    with pytest.raises(ValueError, match="swing needs notes placed in beats"):
+        swing((Note(at="1s", pitch=60, length=1, velocity=64),), 0.6)

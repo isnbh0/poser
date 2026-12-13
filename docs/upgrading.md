@@ -247,13 +247,13 @@ search error; the PowerShell pipeline instead succeeds with no output.
 - **New:** a song may carry an optional `marks` key: layers of the author's labels over spans of
   beats, such as `chords` or `parts`. Marks never change audio or readings.
 
-- **New:** a song may carry a `chords` layer, such as `{beat: 0, end: 4, text: Am7}`, and
+- **New:** a song may carry a `chords` layer, such as `{start: 0, end: 4, text: Am7}`, and
   `read-song` shows the parsed chords above the framework readings; other layers show as text.
   `[adapters] vocabularies` selects what reads layers, by preset or list, as `[adapters]
   frameworks` does; the default `western` preset reads `chords`. A studio that sets
   `frameworks = "neutral"` may also want `vocabularies = "neutral"`.
 
-- **New:** a `key` layer, such as `{beat: 0, end: 64, text: A minor}`, states the song's key, and
+- **New:** a `key` layer, such as `{start: 0, end: 64, text: A minor}`, states the song's key, and
   `read-song` shows it above `tonal`'s inferred key. Studios on the `western` preset read it
   automatically; a studio with a pinned `vocabularies` list adds `"key"` to it.
 

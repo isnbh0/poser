@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from beats import start_of
 from fakes import adapter_context
 from generated_songs import noise_cluster, random_song, tonal_song
 from helpers import SURGE_DIR
@@ -577,12 +578,12 @@ def test_the_default_tonal_songs_are_pinned() -> None:
     digest = hashlib.sha256()
     for seed in SEEDS:
         digest.update(repr(tonal_song(seed)).encode())
-    assert digest.hexdigest() == "f37a8fabc2ae81b9483ca2886b37d6e7c76e6be0dca7d053425ffd7415608cff"
+    assert digest.hexdigest() == "6a349397d75124fef255012e2ca00d793ed9f4700dfd516b56bf86b986fe99a8"
     assert tonal_song(5, 4) == tonal_song(5)
     song, _ = tonal_song(5, 7)
     assert ScoreRequest.default(song.graph()).end == 4 * 4 * 7
     melody = song.tracks[1].notes
-    assert [note.beat for note in melody[:8]] == list(range(8))
+    assert [start_of(note) for note in melody[:8]] == list(range(8))
 
 
 @pytest.mark.parametrize("window", [0, -1, float("nan"), float("inf")])

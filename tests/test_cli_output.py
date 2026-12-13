@@ -40,7 +40,7 @@ def write_reading_fixture(directory: Path) -> tuple[Path, Path]:
         "bpm: 120\n"
         f"regions:\n  parts:\n    - {{start: 0, end: 4, text: {MARK}}}\n"
         "tracks:\n"
-        "  - {name: keys, sound: x, notes: [{beat: 0, pitch: 60, length: 1, velocity: 100}]}\n",
+        "  - {name: keys, sound: x, notes: [{at: 0, pitch: 60, length: 1, velocity: 100}]}\n",
         encoding="utf-8",
         newline="\n",
     )

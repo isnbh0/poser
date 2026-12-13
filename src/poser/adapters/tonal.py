@@ -181,7 +181,7 @@ def _distance(request: ScoreRequest, start: float, end: float) -> float:
     nearest twelve-tone pitch class."""
     distance: list[float] = []
     for note in request.notes():
-        weight = max(0.0, min(note.beat + note.length, end) - max(note.beat, start))
+        weight = max(0.0, min(note.end, end) - max(note.start, start))
         if weight > 0:
             distance.append(weight * abs(note.pitch - math.floor(note.pitch + 0.5)))
     return math.fsum(distance)

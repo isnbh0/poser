@@ -43,7 +43,7 @@ from poser.core.reading import (
     readings_to_data,
     regions_to_data,
 )
-from poser.core.regions import Region
+from poser.core.regions import BeatRegion
 from poser.core.rules import plain_number
 from poser.core.song import SongError
 
@@ -132,7 +132,7 @@ def format_readings(readings: SongReadings, bars: Sequence[Bar] = ()) -> str:
     return "\n".join(blocks)
 
 
-def _check_line(region: Region, check: Check | None) -> str | None:
+def _check_line(region: BeatRegion, check: Check | None) -> str | None:
     """What to say under a region about its check: nothing when it agreed and set no flag."""
     match check:
         case Contradicts(detail=detail):

@@ -25,13 +25,15 @@ def build_figure(roll: PianoRoll) -> "Figure":
         FigureCanvasAgg(figure)
         figure.suptitle(f"Authored notes — {roll.tempo:g} BPM")
         figure.text(0.5, 0.02, "Velocity: higher velocity = greater opacity", ha="center")
-        end = max((note.beat + note.length for p in roll.panels for note in p.notes), default=1)
+        notes = [note for panel in roll.panels for note in panel.notes]
+        end = max((note.end for note in notes), default=1)
+        begin = min([0.0, *(note.start for note in notes)])
         first = None
         for index in range(max(1, len(roll.panels))):
             axes = figure.add_subplot(max(1, len(roll.panels)), 1, index + 1, sharex=first)
             if first is None:
                 first = axes
-            axes.set_xlim(0, end)
+            axes.set_xlim(begin, end)
             axes.set_ylabel("MIDI pitch")
             if index == max(1, len(roll.panels)) - 1:
                 axes.set_xlabel("Beats")
@@ -49,8 +51,8 @@ def build_figure(roll: PianoRoll) -> "Figure":
             for note in panel.notes:
                 axes.add_patch(
                     Rectangle(
-                        (note.beat, note.pitch - 0.5),
-                        note.length,
+                        (note.start, note.pitch - 0.5),
+                        note.end - note.start,
                         1,
                         facecolor=color,
                         alpha=0.25 + 0.75 * note.velocity / 127,

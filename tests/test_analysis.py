@@ -25,6 +25,7 @@ from fakes import (
 
 from poser.core.analysis import (
     AnalysisTools,
+    _mix_key_of,
     analyze_song,
     measure,
     report_json,
@@ -38,10 +39,11 @@ from poser.core.audio import (
 from poser.core.graph import DelayNode, EffectNode, Graph, InstrumentNode, Wire
 from poser.core.loading import LoadedSong
 from poser.core.meter import Meter, MeterSpan
+from poser.core.timeline import Beats, Window
 
 if TYPE_CHECKING:
     from poser.core.jsonvalue import JsonValue
-from poser.core.names import Identifier, SongId, TrackName
+from poser.core.names import Identifier, NodeName, SongId, TrackName
 from poser.core.planning import Unplanned, plan, resolve_all
 from poser.core.ports import (
     Effect,
@@ -80,13 +82,13 @@ from poser.core.statuses import (
 SONG_ID = SongId("songs/demo.yaml")
 LEAD = TrackName("lead")
 BASS = TrackName("bass")
-BAR = (Note(beat=0, pitch=60, length=4, velocity=100),)
+BAR = (Note(at=0, pitch=60, length=4, velocity=100),)
 
 
 def make_song(
     lead: str = "fake", bass: str = "fake:pad", *, gain: float = 0.0, pitch: int = 60
 ) -> Song:
-    bass_note = (Note(beat=0, pitch=pitch, length=4, velocity=100),)
+    bass_note = (Note(at=0, pitch=pitch, length=4, velocity=100),)
     return Song(
         bpm=120,
         tracks=(Track("lead", lead, BAR, gain=gain), Track("bass", bass, bass_note)),
@@ -238,8 +240,8 @@ def test_measure_takes_peak_clipping_and_spans_from_the_audio_and_levels_from_th
 def test_the_last_level_stops_at_the_last_beat_and_leaves_out_the_tail() -> None:
     graph = Song(bpm=120, tracks=(Track("lead", "fake", (Note(0, 60, 10, 100),)),)).graph()
     samples = np.zeros((2, graph.timeline.frames), dtype=np.float32)
-    last = graph.timeline.sample(10)
-    samples[:, : graph.timeline.sample(8)] = 0.5
+    last = graph.timeline.sample(Beats(10))
+    samples[:, : graph.timeline.sample(Beats(8))] = 0.5
     samples[:, last:] = 0.5
     assert samples.shape[1] > last
 
@@ -550,7 +552,7 @@ def test_a_fractional_pitch_on_a_whole_pitch_instrument_reports_unsupported_pitc
 ) -> None:
     setup = Setup(tmp_path)
     song = make_song()
-    fractional = (Note(beat=0, pitch=60.5, length=4, velocity=100),)
+    fractional = (Note(at=0, pitch=60.5, length=4, velocity=100),)
     song = dataclasses.replace(
         song, tracks=(dataclasses.replace(song.tracks[0], notes=fractional), song.tracks[1])
     )
@@ -966,3 +968,32 @@ def test_a_feedback_graph_analyzes_through_its_group_keys(tmp_path: Path) -> Non
     again = setup.analyze_complete(graph)
 
     assert all(isinstance(node, AnalyzedNode) for node in again.nodes)
+
+
+# Windows
+
+
+def windowed_song(window: Window | None, *, at: float = 0) -> Song:
+    notes = (Note(at=at, pitch=60, length=2, velocity=100),)
+    return Song(bpm=120, tracks=(Track("lead", "fake", notes),), window=window)
+
+
+def test_the_mix_holds_only_the_window(tmp_path: Path) -> None:
+    song = windowed_song(Window(1, 3), at=-1)
+    line = song.graph().timeline
+    assert (line.window_offset, line.window_frames, line.frames) == (48000, 48000, 96000)
+    setup = Setup(tmp_path, song=song)
+
+    report = setup.analyze_complete(song)
+
+    mix = setup.audio_files.read(setup.mix_path(), line.window_frames)
+    assert mix.frames == 48000
+    assert report.nodes[0].measurements.peak_dbfs == pytest.approx(20 * np.log10(0.5))
+
+
+def test_the_window_enters_the_mix_key() -> None:
+    keys = {NodeName("lead"): "a" * 64}
+    wide = _mix_key_of(windowed_song(None).graph(), keys)
+    cut = _mix_key_of(windowed_song(Window(0, 1)).graph(), keys)
+    shifted = _mix_key_of(windowed_song(Window(1, 2)).graph(), keys)
+    assert len({wide, cut, shifted}) == 3

@@ -6,6 +6,8 @@ The framework calibration tests read them, and the lens laws transform them.
 import random
 from typing import Literal
 
+from beats import length_of, start_of
+
 from poser.core.rules import Note
 from poser.core.song import Song, Track
 
@@ -103,10 +105,10 @@ def chord_labels(song: Song) -> tuple[tuple[float, float, str], ...]:
     (track,) = (track for track in song.tracks if track.name == "chords")
     by_beat: dict[float, list[Note]] = {}
     for note in track.notes:
-        by_beat.setdefault(note.beat, []).append(note)
+        by_beat.setdefault(start_of(note), []).append(note)
     labels = []
     for beat, notes in sorted(by_beat.items()):
         root, third, _ = sorted(note.pitch for note in notes)
         suffix = {3: "m", 4: ""}[int(third - root)]
-        labels.append((beat, beat + notes[0].length, NAMES[int(root) % 12] + suffix))
+        labels.append((beat, beat + length_of(notes[0]), NAMES[int(root) % 12] + suffix))
     return tuple(labels)

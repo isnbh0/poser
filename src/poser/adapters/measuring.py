@@ -1,6 +1,7 @@
 """The standard measurer: loudness per ITU-R BS.1770, and mean power in each band.
 
-It relies on the port's precondition that audio is at least `timeline.TAIL_S` long.
+It relies on the port's precondition that audio holds at least one frame. Loudness needs one
+BS.1770 gating block, 400 ms, and reads None for shorter audio.
 """
 
 import math
@@ -17,12 +18,16 @@ from poser.core.jsonvalue import JsonValue
 from poser.core.ports import AdapterContext
 from poser.core.report import BANDS, Levels
 
+LOUDNESS_BLOCK_FRAMES = SAMPLE_RATE * 400 // 1000  # One BS.1770 gating block.
 POWER_FLOOR = 1e-12  # -120 dB, which keeps the logarithm finite for silence.
 WELCH_NPERSEG = 8192
 
 
 def integrated_lufs(audio: np.ndarray) -> float | None:
-    """Return loudness per ITU-R BS.1770, or None for silence, because JSON has no infinity."""
+    """Return loudness per ITU-R BS.1770, or None for silence or audio shorter than one gating
+    block, because JSON has no infinity."""
+    if audio.shape[1] < LOUDNESS_BLOCK_FRAMES:
+        return None
     # Pyloudnorm takes samples-first arrays, and stems are channels-first.
     loudness = pyloudnorm.Meter(SAMPLE_RATE).integrated_loudness(audio.T.astype(np.float64))
     return float(loudness) if math.isfinite(loudness) else None

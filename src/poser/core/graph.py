@@ -3,6 +3,7 @@
 import heapq
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import ClassVar, Literal, NotRequired, TypedDict
 
 from poser.core.meter import NO_METER, Meter, MeterData, meter_field_problems, meter_to_data
@@ -12,6 +13,7 @@ from poser.core.regions import (
     Regions,
     RegionsData,
     layers_to_data,
+    region_layers,
     regions_field_problems,
 )
 from poser.core.rules import (
@@ -25,14 +27,25 @@ from poser.core.rules import (
     duplicate_name_problems,
     is_int,
     is_number,
-    last_beat,
-    length_problems,
     note_to_data,
     plain_number,
     song_field_problems,
+    timed_extents,
     track_problems,
 )
-from poser.core.timeline import Timeline
+from poser.core.timeline import (
+    NO_MARKERS,
+    Duration,
+    Extent,
+    Markers,
+    Timeline,
+    Window,
+    duration_to_data,
+    markers_to_data,
+    position_to_data,
+    timing_field_problems,
+    timing_problems,
+)
 
 # A node is a track, an effect chain, or a delay line; a wire carries audio or control.
 type NodeKind = Literal["instrument_track", "effect", "delay"]
@@ -191,6 +204,10 @@ class Graph:
     regions: Regions = NO_REGIONS
     # The declared bars, which no render or key uses.
     meter: Meter = NO_METER
+    # The timeline's named positions, delivered window, and lead-in before the window.
+    markers: Markers = NO_MARKERS
+    window: Window | None = None
+    preroll: Duration | None = None
 
     def __post_init__(self) -> None:
         if problems := _graph_problems(self):
@@ -207,10 +224,13 @@ class Graph:
         """Return the wires into the named node, in declaration order."""
         return tuple(wire for wire in self.wires if wire.to_name == name)
 
-    @property
+    @cached_property
     def timeline(self) -> Timeline:
-        """The graph's tempo and last beat as the one converter of positions to time."""
-        return Timeline(self.bpm, last_beat(self.instrument_nodes))
+        """The graph's tempo, markers, window, preroll, and events as the one converter of
+        positions to time and samples."""
+        return Timeline(
+            self.bpm, self.markers, self.window, self.preroll, tuple(_graph_extents(self.nodes))
+        )
 
     def to_data(self) -> "GraphData":
         """Return the graph as plain data: its tempo and mode, each node's kind payload, and every
@@ -241,6 +261,15 @@ class Graph:
         # A graph without a meter keeps the record text it had before meter existed.
         if self.meter:
             data["meter"] = meter_to_data(self.meter)
+        if self.markers:
+            data["markers"] = markers_to_data(self.markers)
+        if self.window is not None:
+            data["window"] = {
+                "start": position_to_data(self.window.start),
+                "end": position_to_data(self.window.end),
+            }
+        if self.preroll is not None:
+            data["preroll"] = duration_to_data(self.preroll)
         return data
 
     def groups(self) -> tuple[tuple[GraphNode, ...], ...]:
@@ -326,6 +355,7 @@ def _graph_problems(graph: Graph) -> list[str]:
         problems.append(f"Graph.mode: must be acyclic or feedback, got {graph.mode!r}")
     problems += regions_field_problems(graph.regions, "Graph")
     problems += meter_field_problems(graph.meter, "Graph")
+    problems += timing_field_problems(graph.markers, graph.window, graph.preroll, "Graph")
     node_items = _listed(graph.nodes)
     problems += [
         f"Graph.nodes[{index}]: must be a graph node, got {node!r}"
@@ -338,8 +368,15 @@ def _graph_problems(graph: Graph) -> list[str]:
     problems += duplicate_name_problems(nodes, "Graph", group="nodes", noun="node")
     # The timeline rule needs a valid bpm and valid nodes, so other problems are reported first.
     if not problems and is_number(graph.bpm):
-        tracks = [node for node in nodes if isinstance(node, InstrumentNode)]
-        problems += length_problems(graph.bpm, tracks, "Graph")
+        problems += timing_problems(
+            graph.bpm,
+            graph.markers,
+            graph.window,
+            graph.preroll,
+            _graph_extents(nodes),
+            region_layers(graph.regions, "Graph"),
+            "Graph",
+        )
     wire_items = _listed(graph.wires)
     problems += [
         f"Graph.wires[{index}]: must be a Wire, got {wire!r}"
@@ -357,6 +394,17 @@ def _graph_problems(graph: Graph) -> list[str]:
         problems += _cycle_problems(nodes, instantaneous, "instantaneous wires")
         problems += _delay_bound_problems(nodes, wires)
     return problems
+
+
+def _graph_extents(nodes: Sequence[GraphNode]) -> list[Extent]:
+    """Return the extents of the instrument nodes' events, located at `Graph.nodes[<index>]`."""
+    return timed_extents(
+        [
+            (f"Graph.nodes[{index}]", node)
+            for index, node in enumerate(nodes)
+            if isinstance(node, InstrumentNode)
+        ]
+    )
 
 
 def _endpoint_problems(wires: Sequence[Wire], nodes: Sequence[GraphNode]) -> list[str]:
@@ -453,6 +501,11 @@ class WireData(TypedDict):
     gain: float
 
 
+class WindowData(TypedDict):
+    start: float | str
+    end: float | str
+
+
 class GraphData(TypedDict):
     """A graph's plain-data form, the analysis record's song text for a graph song."""
 
@@ -462,6 +515,9 @@ class GraphData(TypedDict):
     wires: list[WireData]
     regions: NotRequired[RegionsData]
     meter: NotRequired[MeterData]
+    markers: NotRequired[dict[str, float | str]]
+    window: NotRequired["WindowData"]
+    preroll: NotRequired[float | str]
 
 
 def _cycle_problems(nodes: Sequence[GraphNode], wires: Sequence[Wire], what: str) -> list[str]:

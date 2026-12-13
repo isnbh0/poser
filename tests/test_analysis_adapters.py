@@ -159,7 +159,7 @@ def test_standard_measurer_gives_no_loudness_for_silence() -> None:
 @pytest.mark.parametrize("bpm", [90, 100, 140])
 @pytest.mark.parametrize("bars", [1, 3, 8])
 def test_span_count_ends_at_the_last_beat(bpm: float, bars: int) -> None:
-    note = Note(beat=0, pitch=60, length=4 * bars, velocity=100)
+    note = Note(at=0, pitch=60, length=4 * bars, velocity=100)
     song = Song(bpm=bpm, tracks=(Track("lead", "Serum", (note,)),))
     audio = Audio(np.full((2, song.graph().timeline.frames), 0.5, dtype=np.float32))
 
@@ -194,3 +194,19 @@ def test_spectrogram_visualizer_writes_a_png(tmp_path: Path, amplitude: float) -
 
 def test_spectrogram_guide_is_a_section() -> None:
     assert SpectrogramVisualizer().guide.startswith("## ")
+
+
+@pytest.mark.parametrize("frames", [1, 2047, 2048, 2049, 19199, 19200])
+def test_the_adapters_take_audio_of_any_length(tmp_path: Path, frames: int) -> None:
+    audio = Audio(np.full((2, frames), 0.25, dtype=np.float32))
+    path = tmp_path / "short.png"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        levels = StandardMeasurer().measure(audio)
+        SpectrogramVisualizer().draw(audio, path, "short")
+        mixed = GainMixer().mix((MixInput(TrackName("lead"), audio, 0.0),), frames)
+
+    assert path.read_bytes().startswith(PNG_MAGIC)
+    assert mixed.frames == frames
+    assert (levels.integrated_lufs is None) == (frames < 19200)

@@ -4,20 +4,20 @@ tracks:
     sound: surge
     gain: -3
     notes:
-      - {beat: 0, pitch: 69, length: 1, velocity: 100}
-      - {beat: 1, pitch: 72, length: 0.5, velocity: 90}
-      - {beat: 1.5, pitch: 74, length: 0.5, velocity: 90}
-      - {beat: 2, pitch: 76, length: 2, velocity: 110}
-      - {beat: 4, pitch: 72, length: 1, velocity: 100}
-      - {beat: 5, pitch: 71, length: 1, velocity: 90}
-      - {beat: 6, pitch: 67, length: 2, velocity: 105}
+      - {at: 0, pitch: 69, length: 1, velocity: 100}
+      - {at: 1, pitch: 72, length: 0.5, velocity: 90}
+      - {at: 1.5, pitch: 74, length: 0.5, velocity: 90}
+      - {at: 2, pitch: 76, length: 2, velocity: 110}
+      - {at: 4, pitch: 72, length: 1, velocity: 100}
+      - {at: 5, pitch: 71, length: 1, velocity: 90}
+      - {at: 6, pitch: 67, length: 2, velocity: 105}
   - name: bass
     sound: surge
     gain: -3
     notes:
-      - {beat: 0, pitch: 45, length: 2, velocity: 100}
-      - {beat: 2, pitch: 41, length: 2, velocity: 100}
-      - {beat: 4, pitch: 48, length: 2, velocity: 100}
-      - {beat: 6, pitch: 43, length: 2, velocity: 100}
+      - {at: 0, pitch: 45, length: 2, velocity: 100}
+      - {at: 2, pitch: 41, length: 2, velocity: 100}
+      - {at: 4, pitch: 48, length: 2, velocity: 100}
+      - {at: 6, pitch: 43, length: 2, velocity: 100}
 meter:
   - {beat: 0, bar: 4}

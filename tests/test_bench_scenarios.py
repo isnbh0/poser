@@ -9,9 +9,11 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from beats import end_of, length_of
 
 from poser.compose import parse_config
 from poser.core.ports import default_concurrency
+from poser.core.timeline import Beats
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUN_SCRIPT = REPO_ROOT / "benchmarks" / "run.py"
@@ -71,15 +73,15 @@ def test_sparse_and_dense_differ() -> None:
     sparse_notes = sparse.tracks[0].notes
     dense_notes = dense.tracks[0].notes
     assert len(sparse_notes) < len(dense_notes)
-    assert min(note.length for note in sparse_notes) >= 4.0
-    assert max(note.length for note in dense_notes) <= 1.0
+    assert min(length_of(note) for note in sparse_notes) >= 4.0
+    assert max(length_of(note) for note in dense_notes) <= 1.0
 
 
 def test_durations_match_the_short_and_long_contracts() -> None:
     for item in bench.SCENARIOS:
         song = bench.build_scenario_song(item, "synth")
-        last_beat = max(note.beat + note.length for track in song.tracks for note in track.notes)
-        duration = song.graph().timeline.seconds(last_beat)
+        last_beat = max(end_of(note) for track in song.tracks for note in track.notes)
+        duration = song.graph().timeline.seconds(Beats(last_beat))
         expected = 30.0 if item.length == "short" else 180.0
         assert duration == pytest.approx(expected, rel=0.01), item.name
 
@@ -101,8 +103,8 @@ def test_edit_changes_exactly_one_track() -> None:
         assert after == before
     for before, after in zip(song.tracks[0].notes, edited.tracks[0].notes, strict=True):
         assert after.pitch == before.pitch + 12.0
-        assert (after.beat, after.length, after.velocity) == (
-            before.beat,
+        assert (after.at, after.length, after.velocity) == (
+            before.at,
             before.length,
             before.velocity,
         )

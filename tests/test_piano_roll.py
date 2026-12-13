@@ -1,5 +1,6 @@
 """Authored-note projection and headless drawing contracts."""
 
+import math
 import os
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from poser.adapters import piano_roll
 from poser.core.graph import DelayNode, EffectNode, Graph, Wire
 from poser.core.meter import Meter, MeterSpan
 from poser.core.piano_roll import PianoRoll, PianoRollPanel, project_piano_roll
-from poser.core.rules import ControlChange, Note
+from poser.core.rules import BeatNote, ControlChange, Note
 from poser.core.song import Song, Track
 
 
@@ -39,12 +40,12 @@ def test_projection_preserves_authored_events_without_compiling() -> None:
     roll = project_piano_roll(source.graph())
     assert roll.tempo == 123.5
     assert tuple(panel.name for panel in roll.panels) == ("lead", "bass")
-    assert tuple(panel.notes for panel in roll.panels) == tuple(t.notes for t in source.tracks)
-    assert [(n.beat, n.pitch, n.length, n.velocity) for n in roll.panels[0].notes] == [
-        (0.25, 0, 1.5, 1),
-        (0.5, 127, 2.25, 127),
-        (0.25, 0, 1.5, 1),
-    ]
+    assert roll.panels[0].notes == (
+        BeatNote(0.25, 1.75, 0, 1),
+        BeatNote(0.5, 2.75, 127, 127),
+        BeatNote(0.25, 1.75, 0, 1),
+    )
+    assert roll.panels[1].notes == (BeatNote(3.125, 3.625, 36, 64),)
     assert repr(source) == before
     changed = replace(
         source,
@@ -89,27 +90,29 @@ def test_a_panel_name_windows_reserves_says_why() -> None:
 def test_invalid_collections_and_duplicate_names() -> None:
     for notes in (None, (1,), ({"pitch": 60},)):
         with pytest.raises(ValueError, match="Panel notes"):
-            PianoRollPanel("valid", cast("tuple[Note, ...]", notes))
+            PianoRollPanel("valid", cast("tuple[BeatNote, ...]", notes))
     for panels in (None, (1,), (PianoRollPanel("a", ()), PianoRollPanel("A", ()))):
         with pytest.raises(ValueError, match=r"Panels|duplicate"):
             PianoRoll(120, cast("tuple[PianoRollPanel, ...]", panels))
     with pytest.raises(ValueError, match="finite"):
-        PianoRollPanel("a", (Note(1e308, 60, 1e308, 100),))
+        PianoRollPanel("a", (BeatNote(1e308, math.inf, 60, 100),))
+    with pytest.raises(ValueError, match="finite"):
+        PianoRollPanel("a", (BeatNote(2, 1, 60, 100),))
 
 
 def test_normalization_and_immutability() -> None:
-    notes = [Note(0, 60, 1, 100)]
-    panel = PianoRollPanel("track.name", cast("tuple[Note, ...]", notes))
+    notes = [BeatNote(0, 1, 60, 100)]
+    panel = PianoRollPanel("track.name", cast("tuple[BeatNote, ...]", notes))
     panels = [panel]
     roll = PianoRoll(120, cast("tuple[PianoRollPanel, ...]", panels))
     notes.clear()
     panels.clear()
     assert roll.panels == (panel,)
-    assert panel.notes == (Note(0, 60, 1, 100),)
+    assert panel.notes == (BeatNote(0, 1, 60, 100),)
     for target, field, value in (
         (roll, "tempo", 99),
         (panel, "notes", ()),
-        (panel.notes[0], "beat", 99),
+        (panel.notes[0], "start", 99),
     ):
         with pytest.raises(FrozenInstanceError):
             setattr(target, field, value)
@@ -130,8 +133,8 @@ def test_figure_geometry_and_labels() -> None:
             assert len(axes.patches) == len(panel.notes)
             for patch, note in zip(axes.patches, panel.notes, strict=True):
                 assert isinstance(patch, Rectangle)
-                assert (patch.get_x(), patch.get_y()) == (note.beat, note.pitch - 0.5)
-                assert (patch.get_width(), patch.get_height()) == (note.length, 1)
+                assert (patch.get_x(), patch.get_y()) == (note.start, note.pitch - 0.5)
+                assert (patch.get_width(), patch.get_height()) == (note.end - note.start, 1)
                 assert patch.get_alpha() == pytest.approx(0.25 + 0.75 * note.velocity / 127)
                 assert axes.get_ylim()[0] <= note.pitch - 0.5
                 assert axes.get_ylim()[1] >= note.pitch + 0.5
@@ -283,3 +286,9 @@ def test_figure_draws_no_lines_without_bars() -> None:
         assert bar_lines(figure) == [[], []]
     finally:
         figure.clear()
+
+
+def test_a_seconds_and_a_negative_note_project_in_beats() -> None:
+    notes = (Note("500ms", 60, "1s", 90), Note(-1, 62, 1, 80))
+    roll = project_piano_roll(Song(120, (Track("lead", "synth", notes),)).graph())
+    assert roll.panels[0].notes == (BeatNote(1.0, 3.0, 60, 90), BeatNote(-1.0, 0.0, 62, 80))

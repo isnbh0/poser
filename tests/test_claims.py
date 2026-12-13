@@ -40,7 +40,7 @@ from poser.core.reading import (
     TextLayer,
     Unchecked,
 )
-from poser.core.regions import Region, Regions
+from poser.core.regions import BeatRegion, Region, Regions
 from poser.core.rules import Note
 from poser.core.song import Song, Track
 from poser.reference_setups.surge.showcase import build as build_showcase
@@ -517,7 +517,7 @@ def test_interpreting_checks_each_claim_in_its_own_span() -> None:
         Agrees(),
     ]
     assert checks(authored.layers["key"]) == [Agrees()]
-    assert authored.layers["parts"] == TextLayer((Region(0, 4, "intro"),))
+    assert authored.layers["parts"] == TextLayer((BeatRegion(0, 4, "intro"),))
     assert checks(authored.layers["plain"]) == [None]
 
 
@@ -559,7 +559,7 @@ def test_a_region_past_the_song_s_end_is_tallied_up_to_the_end() -> None:
 
     layer = authored.layers["probe"]
     assert isinstance(layer, ParsedLayer)
-    assert layer.regions[0].region == Region(1, 4, "x")
+    assert layer.regions[0].region == BeatRegion(1, 4, "x")
     assert seen == [tally_pitches(score, 1, 4)]
     assert seen[0].total == 5
 

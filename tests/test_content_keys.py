@@ -36,7 +36,7 @@ from poser.core.report import BANDS, CompleteReport, IncompleteReport
 from poser.core.song import Graph, Note, Song, Track
 
 SONG_ID = SongId("songs/demo.yaml")
-BAR = (Note(beat=0, pitch=60, length=4, velocity=100),)
+BAR = (Note(at=0, pitch=60, length=4, velocity=100),)
 KEY_A = "a" * 64
 
 
@@ -45,7 +45,7 @@ def make_song(*, pitch: int = 60, pad: str = "pad") -> Song:
         bpm=120,
         tracks=(
             Track("lead", "fake", BAR),
-            Track("bass", f"fake:{pad}", (Note(beat=0, pitch=pitch, length=4, velocity=100),)),
+            Track("bass", f"fake:{pad}", (Note(at=0, pitch=pitch, length=4, velocity=100),)),
         ),
     )
 

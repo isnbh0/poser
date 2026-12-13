@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import yaml
+from beats import start_of
 from contracts import check_record_writer_contract, check_song_format_contract
 from helpers import SURGE_DIR, assert_mode
 from test_song import (
@@ -46,9 +47,7 @@ def test_valid_song_loads_with_expected_values(tmp_path: Path) -> None:
     song = loaded(path)
 
     assert song.bpm == 120
-    assert song.tracks == (
-        Track("lead", "serum", (Note(beat=0, pitch=60, length=1, velocity=100),)),
-    )
+    assert song.tracks == (Track("lead", "serum", (Note(at=0, pitch=60, length=1, velocity=100),)),)
 
 
 def test_demo_song_loads_with_two_bare_instrument_tracks_and_eight_notes() -> None:
@@ -78,7 +77,7 @@ def test_written_song_loads_back_equal(tmp_path: Path) -> None:
     write_yaml_song(song, path)
 
     assert loaded(path) == song
-    assert any(note.beat == 2 / 3 for note in loaded(path).tracks[0].notes)
+    assert any(start_of(note) == 2 / 3 for note in loaded(path).tracks[0].notes)
     assert [p.name for p in tmp_path.iterdir()] == ["song.yaml"]
 
 
@@ -90,7 +89,7 @@ def test_written_song_keeps_the_format_key_order(tmp_path: Path) -> None:
 
     assert list(data) == ["bpm", "tracks"]
     assert all(list(track) == ["name", "sound", "notes"] for track in data["tracks"])
-    assert list(data["tracks"][0]["notes"][0]) == ["beat", "pitch", "length", "velocity"]
+    assert list(data["tracks"][0]["notes"][0]) == ["at", "pitch", "length", "velocity"]
 
 
 def test_failed_replace_keeps_the_old_file_and_leaves_no_temp_file(
@@ -181,7 +180,7 @@ def test_writing_into_a_missing_directory_is_a_song_error(tmp_path: Path) -> Non
 
 
 def test_numpy_gain_writes_as_a_plain_float(tmp_path: Path) -> None:
-    note = (Note(beat=0, pitch=60, length=1, velocity=100),)
+    note = (Note(at=0, pitch=60, length=1, velocity=100),)
     song = Song(bpm=120, tracks=(Track("lead", "serum", note, gain=np.float64(-6)),))
     path = tmp_path / "song.yaml"
 
@@ -192,14 +191,14 @@ def test_numpy_gain_writes_as_a_plain_float(tmp_path: Path) -> None:
 
 def test_numbers_write_in_one_spelling(tmp_path: Path) -> None:
     def write(beat: float, length: float, bpm: float) -> str:
-        note = (Note(beat=beat, pitch=60, length=length, velocity=100),)
+        note = (Note(at=beat, pitch=60, length=length, velocity=100),)
         path = tmp_path / "song.yaml"
         write_yaml_song(Song(bpm=bpm, tracks=(Track("lead", "serum", note),)), path)
         return path.read_text(encoding="utf-8")
 
     assert write(0, 1, 120) == write(0.0, np.float64(1.0), 120.0)
     assert write(np.float64(0.5), 1, 120) == write(0.5, 1, 120)
-    assert "beat: 0.5" in write(np.float64(0.5), 1, 120)
+    assert "at: 0.5" in write(np.float64(0.5), 1, 120)
 
 
 class Velocity(int):
@@ -207,7 +206,7 @@ class Velocity(int):
 
 
 def test_unrepresentable_value_is_a_song_error(tmp_path: Path) -> None:
-    note = (Note(beat=0.5, pitch=60, length=1, velocity=Velocity(100)),)
+    note = (Note(at=0.5, pitch=60, length=1, velocity=Velocity(100)),)
     song = Song(bpm=120, tracks=(Track("lead", "serum", note),))
     with pytest.raises(SongError, match="cannot write"):
         write_yaml_song(song, tmp_path / "song.yaml")
@@ -593,7 +592,7 @@ def test_yaml_data_with_engine_is_refused(tmp_path: Path) -> None:
 # The dump of `helper_song()` before regions existed, pinned so records of songs without regions
 # keep
 # their bytes and their `song_sha256`.
-HELPER_SONG_SHA256 = "9c522a73c99dbbfb9b40dbf4226849606cb293d61776495ddfc0e0c323ec32ed"
+HELPER_SONG_SHA256 = "53296556044447b703f9daea2cb33fe79a036d94a985b277c4c2210607a07fe9"
 
 
 def test_a_dump_without_regions_is_unchanged() -> None:
@@ -668,7 +667,7 @@ tracks:
   - name: lead
     sound: serum
     notes:
-      - {beat: 0, pitch: 60, length: 4, velocity: 90}
+      - {at: 0, pitch: 60, length: 4, velocity: 90}
 regions:
   parts:
     - {start: 0, end: 4, text: intro}
@@ -680,7 +679,7 @@ regions:
     [
         (MARKED_SONG + "  parts:\n    - {start: 4, end: 8, text: verse}\n", "parts", 10),
         ("bpm: 90\n" + MARKED_SONG, "bpm", 2),
-        (MARKED_SONG.replace("velocity: 90}", "velocity: 90, beat: 1}"), "beat", 6),
+        (MARKED_SONG.replace("velocity: 90}", "velocity: 90, at: 1}"), "at", 6),
     ],
 )
 def test_a_repeated_yaml_key_fails_naming_the_key_and_line(
@@ -697,14 +696,14 @@ def test_yaml_merge_keys_still_load(tmp_path: Path) -> None:
     path = tmp_path / "song.yaml"
     path.write_text(
         "bpm: 120\ntracks:\n  - name: lead\n    sound: serum\n    notes:\n"
-        "      - &note {beat: 0, pitch: 60, length: 1, velocity: 90}\n"
-        "      - {<<: *note, beat: 1}\n",
+        "      - &note {at: 0, pitch: 60, length: 1, velocity: 90}\n"
+        "      - {<<: *note, at: 1}\n",
         encoding="utf-8",
         newline="\n",
     )
     song = loaded(path)
     assert isinstance(song, Song)
-    assert [(n.beat, n.pitch, n.velocity) for n in song.tracks[0].notes] == [
+    assert [(start_of(n), n.pitch, n.velocity) for n in song.tracks[0].notes] == [
         (0, 60, 90),
         (1, 60, 90),
     ]

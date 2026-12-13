@@ -69,6 +69,7 @@ from poser.core.report import (
 )
 from poser.core.session import restore_latest, song_session
 from poser.core.statuses import UnrenderedStatus
+from poser.core.timeline import Beats, Timeline
 
 # The report's name in a record.
 REPORT_NAME = "report.json"
@@ -95,12 +96,13 @@ def measure(
     audio: Audio, graph: Graph, measurer: Measurer, spans: Sequence[LevelSpan]
 ) -> Measurements:
     """Measure audio: its peak, clipping, and the level of each span here, and its loudness and
-    bands through the measurer. `spans` are the graph's `level_spans`. The one `np.abs` pass
-    feeds both the peak and the clipping count."""
+    bands through the measurer. `audio` is a node's stem or the mix cut to the graph's window, and
+    `spans` are the graph's `level_spans`. The one `np.abs` pass feeds both the peak and the
+    clipping count."""
     samples = audio.samples
     levels = measurer.measure(audio)
     timeline = graph.timeline
-    bounds = [timeline.span_samples(span.beat, span.end) for span in spans]
+    bounds = [timeline.window_bounds(Beats(span.beat), Beats(span.end)) for span in spans]
     magnitudes = np.abs(samples)
     return Measurements(
         peak_dbfs=to_dbfs(float(magnitudes.max(initial=0.0))),
@@ -109,6 +111,12 @@ def measure(
         bands_db=levels.bands_db,
         span_dbfs=tuple(span_dbfs(samples, bounds)),
     )
+
+
+def windowed(audio: Audio, timeline: Timeline) -> Audio:
+    """Return the part of a render-span stem that the timeline's window covers."""
+    start = timeline.window_offset
+    return Audio(audio.samples[:, start : start + timeline.window_frames])
 
 
 @dataclass(frozen=True)
@@ -187,7 +195,8 @@ def _analyze(
     analysis that keeps no record relinks `latest` to the record the session opened with."""
     loaded.check_effects([*effects])
     graph = loaded.graph
-    frames = graph.timeline.frames
+    timeline = graph.timeline
+    frames = timeline.frames
     spans = level_spans(graph)
     resolutions = resolve_all(graph, instruments, effects)
     planned = plan(graph, resolutions)
@@ -260,7 +269,7 @@ def _analyze(
             status, detail = UnrenderedStatus.NOT_RENDERED, NOT_RENDERED_DETAIL
         else:
             try:
-                stems[name] = audio_files.read(stored.stem_path(index), frames)
+                stems[name] = windowed(audio_files.read(stored.stem_path(index), frames), timeline)
                 continue
             except AudioFileError as error:
                 status, detail = UnrenderedStatus.UNREADABLE_STEM, str(error)
@@ -326,7 +335,7 @@ def _analyze(
                     )
 
             if complete:
-                mix_report = _mix(graph, stems, frames, spans, audio_files, tools, record)
+                mix_report = _mix(graph, stems, spans, audio_files, tools, record)
                 # A complete analysis planned every leaf, so its mix has a key.
                 report = CompleteReport(
                     song_name,
@@ -360,8 +369,13 @@ def _mix_key_of(graph: Graph, keys: Mapping[NodeName, str]) -> str:
     """Return the key of the mix the graph's leaves make: their stems, in graph order, each at
     its `gain`. Every leaf must be planned, as a complete analysis's are."""
     leaves = _leaves(graph)
+    timeline = graph.timeline
     return mix_key(
-        [float(leaf.gain) for leaf in leaves],
+        {
+            "faders": [float(leaf.gain) for leaf in leaves],
+            "window_offset": timeline.window_offset,
+            "window_frames": timeline.window_frames,
+        },
         [keys[NodeName(leaf.name)] for leaf in leaves],
     )
 
@@ -387,7 +401,6 @@ def _stored_report(store: SongStore, analysis_key: str, song_sha256: str) -> Com
 def _mix(
     graph: Graph,
     stems: Mapping[NodeName, Audio],
-    frames: int,
     spans: tuple[LevelSpan, ...],
     audio_files: AudioFiles,
     tools: AnalysisTools,
@@ -398,6 +411,7 @@ def _mix(
         MixInput(NodeName(node.name), stems[NodeName(node.name)], node.gain)
         for node in _leaves(graph)
     )
+    frames = graph.timeline.window_frames
     mixed = tools.mixer.mix(inputs, frames)
     if mixed.frames != frames:
         raise ValueError(f"the mixer returned {mixed.frames} frames, expected {frames}")

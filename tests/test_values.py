@@ -323,14 +323,15 @@ def _song(bpm: float, beat: float, length: float = 1) -> Song:
     return Song(bpm, (Track("lead", "serum", (Note(beat, 60, length, 100),)),))
 
 
-@pytest.mark.parametrize(("bpm", "beat"), [(1e-300, 1e300), (60, 3600)])
+@pytest.mark.parametrize(("bpm", "beat"), [(1e-300, 1e300), (60, 3598)])
 def test_song_past_the_limit_is_refused(bpm: float, beat: float) -> None:
-    with pytest.raises(SongError, match="must end within 3600 seconds"):
+    with pytest.raises(SongError, match=r"must render within 3600 seconds|too far"):
         _song(bpm, beat)
 
 
 def test_song_ending_at_the_limit_builds() -> None:
-    assert _song(60, 3599).bpm == 60
+    # The render span runs from the start through the last note end plus the two-second tail.
+    assert _song(60, 3597).bpm == 60
 
 
 # Audio

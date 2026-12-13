@@ -374,6 +374,7 @@ def test_song_keys_match_the_code() -> None:
         | song.TRACK_KEYS
         | song.OPTIONAL_TRACK_KEYS
         | song.NOTE_KEYS
+        | song.WINDOW_KEYS
         | song.CC_KEYS
         | song.OPTIONAL_CC_KEYS
     )
@@ -384,7 +385,7 @@ def test_song_keys_match_the_code() -> None:
 
 def with_key(key: str, value: object) -> dict[str, object]:
     """Return a valid one-track song with `key` set to `value` wherever its key sets place it."""
-    note: dict[str, object] = {"beat": 0, "pitch": 60, "length": 1, "velocity": 100}
+    note: dict[str, object] = {"at": 0, "pitch": 60, "length": 1, "velocity": 100}
     cc: dict[str, object] = {"beat": 0, "control": 1, "value": 0}
     track: dict[str, object] = {
         "name": "lead",
@@ -413,7 +414,7 @@ def with_key(key: str, value: object) -> dict[str, object]:
 
 
 # A valid value for every key in the Songs table, so `with_key` places each one.
-VALID_NOTES = [{"beat": 0, "pitch": 62, "length": 1, "velocity": 90}]
+VALID_NOTES = [{"at": 0, "pitch": 62, "length": 1, "velocity": 90}]
 VALID_VALUES: dict[str, object] = {
     "bpm": 120,
     "tracks": [{"name": "solo", "sound": "serum", "notes": VALID_NOTES}],
@@ -424,6 +425,10 @@ VALID_VALUES: dict[str, object] = {
     "gain": -3,
     "cc": [],
     "pitched": True,
+    "markers": {"slam": 4},
+    "window": {"start": 0, "end": 8},
+    "preroll": 1,
+    "at": 0.5,
     "beat": 0.5,
     "pitch": 64,
     "length": 2,
@@ -452,7 +457,11 @@ def test_every_song_key_is_placed_and_accepts_a_valid_value() -> None:
 def test_region_rows_match_validation() -> None:
     rows = {row[0]: row[1:] for row in table("Songs")}
     assert rows["`regions`"][0] == "song, optional"
-    assert rows["`end`"] == ["region; meter span, optional", "number", "after `start` or `beat`"]
+    assert rows["`end`"] == [
+        "region; window; meter span, optional",
+        "position; number for a meter span",
+        "after `start` or `beat`",
+    ]
     assert rows["`text`"][:2] == ["region", "text"]
     for rejected in (0, -1):
         with pytest.raises(SongError):

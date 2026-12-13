@@ -27,7 +27,7 @@ from poser.core.reading import (
     TextLayer,
     Unchecked,
 )
-from poser.core.regions import NO_REGIONS, LayerName, Region
+from poser.core.regions import NO_REGIONS, BeatRegion, LayerName
 from poser.core.rules import SongError
 
 
@@ -102,7 +102,7 @@ def _check(
 
 
 def _parse_layer(
-    name: LayerName, regions: Sequence[Region], vocabulary: Vocabulary, request: ScoreRequest
+    name: LayerName, regions: Sequence[BeatRegion], vocabulary: Vocabulary, request: ScoreRequest
 ) -> ParsedLayer | LayerError | list[str]:
     """Parse one layer's labels and check those that are claims: its values, its vocabulary's
     failure, or each rejected label's problem. A vocabulary that fails on any label fails the
@@ -150,11 +150,10 @@ def interpret_regions(request: ScoreRequest, vocabularies: Sequence[Vocabulary])
     check that raises, or returns no check result, makes its layer a LayerError.
     """
     end = request.end
-    regions = request.song.regions.within(end)
     by_name = {vocabulary.name: vocabulary for vocabulary in vocabularies}
     rejected: list[str] = []
     layers: dict[LayerName, LayerOutcome] = {}
-    for name, layer in regions.layers.items():
+    for name, layer in request.regions().items():
         vocabulary = by_name.get(name)
         if vocabulary is None:
             layers[name] = TextLayer(layer)

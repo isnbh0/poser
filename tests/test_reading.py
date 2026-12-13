@@ -39,7 +39,7 @@ from poser.core.reading import (
     readings_to_data,
     regions_to_data,
 )
-from poser.core.regions import Region, Regions
+from poser.core.regions import BeatRegion, Region, Regions
 from poser.core.rules import ControlChange, Note, SongError
 from poser.core.song import Song, Track
 
@@ -363,22 +363,22 @@ X, Y = Label("x"), Label("y")
 
 def test_authored_regions_hold_every_region_within_their_end() -> None:
     layers = {
-        "fake": ParsedLayer(Identifier("fake"), (ParsedRegion(Region(0, 4, "x"), X),)),
-        "parts": TextLayer((Region(1, 2, "a"),)),
+        "fake": ParsedLayer(Identifier("fake"), (ParsedRegion(BeatRegion(0, 4, "x"), X),)),
+        "parts": TextLayer((BeatRegion(1, 2, "a"),)),
         "broken": LayerError(Identifier("fake2"), "RuntimeError: boom"),
     }
     authored = AuthoredRegions(4, layers)
 
     assert list(authored.layers) == ["fake", "parts", "broken"]
     with pytest.raises(TypeError):
-        authored.layers["more"] = TextLayer((Region(0, 1, "a"),))  # ty: ignore[invalid-assignment]
+        authored.layers["more"] = TextLayer((BeatRegion(0, 1, "a"),))  # ty: ignore[invalid-assignment]
 
 
 @pytest.mark.parametrize(
     "layer",
     [
-        ParsedLayer(Identifier("fake"), (ParsedRegion(Region(0, 4.5, "x"), X),)),
-        TextLayer((Region(0, 1, "a"), Region(3, 5, "b"))),
+        ParsedLayer(Identifier("fake"), (ParsedRegion(BeatRegion(0, 4.5, "x"), X),)),
+        TextLayer((BeatRegion(0, 1, "a"), BeatRegion(3, 5, "b"))),
     ],
     ids=["parsed", "text"],
 )
@@ -394,16 +394,18 @@ def test_authored_regions_reject_a_region_ending_after_their_end(
     [
         (lambda: AuthoredRegions(0, {}), "above 0"),
         (lambda: AuthoredRegions(math.inf, {}), "finite"),
-        (lambda: AuthoredRegions(4, {"Fake": TextLayer((Region(0, 1, "a"),))}), "layer name"),
+        (lambda: AuthoredRegions(4, {"Fake": TextLayer((BeatRegion(0, 1, "a"),))}), "layer name"),
         (lambda: AuthoredRegions(4, {"fake": cast("TextLayer", "a")}), "ParsedLayer"),
         (lambda: TextLayer(()), "not be empty"),
-        (lambda: TextLayer((Region(2, 3, "a"), Region(0, 1, "b"))), "in order"),
+        (lambda: TextLayer((BeatRegion(2, 3, "a"), BeatRegion(0, 1, "b"))), "in order"),
         (lambda: ParsedLayer(Identifier("fake"), ()), "not be empty"),
         (
-            lambda: ParsedLayer(cast("Identifier", "a b"), (ParsedRegion(Region(0, 1, "x"), X),)),
+            lambda: ParsedLayer(
+                cast("Identifier", "a b"), (ParsedRegion(BeatRegion(0, 1, "x"), X),)
+            ),
             "Id",
         ),
-        (lambda: ParsedRegion(Region(0, 1, "x"), NOT_A_VALUE), "ReadingValue"),
+        (lambda: ParsedRegion(BeatRegion(0, 1, "x"), NOT_A_VALUE), "ReadingValue"),
         (lambda: LayerError(cast("Identifier", ""), "boom"), "Identifier"),
     ],
     ids=[
@@ -469,7 +471,7 @@ def test_interpreting_clips_regions_to_the_song_s_end() -> None:
     assert authored.layers == {
         "fake": ParsedLayer(
             Identifier("fake"),
-            (ParsedRegion(Region(0, 2, "x"), X), ParsedRegion(Region(2, 4, "y"), Y)),
+            (ParsedRegion(BeatRegion(0, 2, "x"), X), ParsedRegion(BeatRegion(2, 4, "y"), Y)),
         )
     }
 
@@ -479,7 +481,7 @@ def test_a_layer_no_vocabulary_reads_is_text() -> None:
 
     authored = interpret_regions(ScoreRequest.default(song.graph()), [FakeVocabulary()])
 
-    assert authored.layers["parts"] == TextLayer((Region(0, 2, "boom"),))
+    assert authored.layers["parts"] == TextLayer((BeatRegion(0, 2, "boom"),))
     assert isinstance(authored.layers["fake"], ParsedLayer)
     assert list(authored.layers) == ["parts", "fake"]
 
@@ -515,7 +517,7 @@ def test_a_vocabulary_that_raises_fails_only_its_layer() -> None:
 
     assert authored.layers["fake"] == LayerError(Identifier("fake"), "RuntimeError: boom")
     assert authored.layers["other"] == ParsedLayer(
-        Identifier("other"), (ParsedRegion(Region(0, 1, "y"), Y),)
+        Identifier("other"), (ParsedRegion(BeatRegion(0, 1, "y"), Y),)
     )
 
 
@@ -552,11 +554,11 @@ def test_authored_regions_have_a_json_form() -> None:
         "fake": {
             "vocabulary": "fake",
             "regions": [
-                {"beat": 0, "end": 1, "text": "x", "value": {"label": "x"}},
-                {"beat": 1.5, "end": 4, "text": "y", "value": {"label": "y"}},
+                {"start": 0, "end": 1, "text": "x", "value": {"label": "x"}},
+                {"start": 1.5, "end": 4, "text": "y", "value": {"label": "y"}},
             ],
         },
-        "parts": {"vocabulary": None, "regions": [{"beat": 0, "end": 2, "text": "intro"}]},
+        "parts": {"vocabulary": None, "regions": [{"start": 0, "end": 2, "text": "intro"}]},
         "other": {"vocabulary": "other", "error": "RuntimeError: boom"},
     }
 
@@ -567,13 +569,13 @@ def test_authored_regions_have_a_json_form() -> None:
 @pytest.mark.parametrize("check", ["contradicts", Rejected("no"), 1, True])
 def test_a_parsed_region_refuses_a_check_that_is_not_a_result(check: object) -> None:
     with pytest.raises(ValueError, match=r"ParsedRegion\.check"):
-        ParsedRegion(Region(0, 1, "x"), X, check)  # ty: ignore[invalid-argument-type]
+        ParsedRegion(BeatRegion(0, 1, "x"), X, check)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_parsed_region_holds_a_result_or_none() -> None:
-    assert ParsedRegion(Region(0, 1, "x"), X).check is None
+    assert ParsedRegion(BeatRegion(0, 1, "x"), X).check is None
     for check in (Agrees(), Contradicts("the notes differ"), Unchecked("nothing sounds")):
-        assert ParsedRegion(Region(0, 1, "x"), X, check).check == check
+        assert ParsedRegion(BeatRegion(0, 1, "x"), X, check).check == check
 
 
 @pytest.mark.parametrize("text", ["", " ", "a\nb", " a", 5, None])
@@ -586,7 +588,7 @@ def test_a_contradiction_and_an_unchecked_result_need_one_line_of_text(text: obj
 
 def test_checks_and_flags_have_a_json_form() -> None:
     def parsed(beat: float, check: object, deliberate: bool = False) -> ParsedRegion:
-        region = Region(beat, beat + 1, "x", deliberate=deliberate)
+        region = BeatRegion(beat, beat + 1, "x", deliberate=deliberate)
         return ParsedRegion(region, X, check)  # ty: ignore[invalid-argument-type]
 
     layer = ParsedLayer(
@@ -601,7 +603,7 @@ def test_checks_and_flags_have_a_json_form() -> None:
             parsed(6, None, deliberate=True),
         ),
     )
-    text = TextLayer((Region(0, 1, "intro"), Region(1, 2, "verse", deliberate=True)))
+    text = TextLayer((BeatRegion(0, 1, "intro"), BeatRegion(1, 2, "verse", deliberate=True)))
 
     data = regions_to_data(AuthoredRegions(8, {"fake": layer, "parts": text}))
 
@@ -610,10 +612,10 @@ def test_checks_and_flags_have_a_json_form() -> None:
         "fake": {
             "vocabulary": "fake",
             "regions": [
-                {"beat": 0, "end": 1, "text": "x", "value": value},
-                {"beat": 1, "end": 2, "text": "x", "value": value, "check": "agrees"},
+                {"start": 0, "end": 1, "text": "x", "value": value},
+                {"start": 1, "end": 2, "text": "x", "value": value, "check": "agrees"},
                 {
-                    "beat": 2,
+                    "start": 2,
                     "end": 3,
                     "text": "x",
                     "value": value,
@@ -621,7 +623,7 @@ def test_checks_and_flags_have_a_json_form() -> None:
                     "detail": "the notes differ",
                 },
                 {
-                    "beat": 3,
+                    "start": 3,
                     "end": 4,
                     "text": "x",
                     "value": value,
@@ -629,7 +631,7 @@ def test_checks_and_flags_have_a_json_form() -> None:
                     "detail": "nothing sounds",
                 },
                 {
-                    "beat": 4,
+                    "start": 4,
                     "end": 5,
                     "text": "x",
                     "value": value,
@@ -638,21 +640,21 @@ def test_checks_and_flags_have_a_json_form() -> None:
                     "deliberate": True,
                 },
                 {
-                    "beat": 5,
+                    "start": 5,
                     "end": 6,
                     "text": "x",
                     "value": value,
                     "check": "agrees",
                     "deliberate": True,
                 },
-                {"beat": 6, "end": 7, "text": "x", "value": value, "deliberate": True},
+                {"start": 6, "end": 7, "text": "x", "value": value, "deliberate": True},
             ],
         },
         "parts": {
             "vocabulary": None,
             "regions": [
-                {"beat": 0, "end": 1, "text": "intro"},
-                {"beat": 1, "end": 2, "text": "verse", "deliberate": True},
+                {"start": 0, "end": 1, "text": "intro"},
+                {"start": 1, "end": 2, "text": "verse", "deliberate": True},
             ],
         },
     }

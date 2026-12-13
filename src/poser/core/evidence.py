@@ -74,7 +74,7 @@ def tally_pitches(request: ScoreRequest, start: float, end: float) -> PitchTally
     by_class: list[list[float]] = [[] for _ in range(12)]
     between: list[float] = []
     for note in request.notes():
-        weight = max(0.0, min(note.beat + note.length, end) - max(note.beat, start))
+        weight = max(0.0, min(note.end, end) - max(note.start, start))
         if weight <= 0:
             continue
         nearest = math.floor(note.pitch + 0.5)

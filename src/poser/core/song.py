@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import NotRequired, TypedDict, cast
 
 from poser.core.graph import EffectNode, Graph, GraphNode, InstrumentNode, Wire
@@ -25,6 +26,7 @@ from poser.core.regions import (
     layer_name_problems,
     layer_order_problems,
     layers_to_data,
+    region_layers,
     region_problems,
     regions_field_problems,
 )
@@ -44,27 +46,45 @@ from poser.core.rules import (
     is_int,
     is_number,
     is_shape,
-    length_problems,
     note_problems,
     note_to_data,
     notes_problems,
     plain_number,
     song_field_problems,
+    timed_extents,
     track_field_problems,
     track_problems,
     unpitched_problems,
 )
 from poser.core.sounds import SoundRef, parse_sound_ref
+from poser.core.timeline import (
+    NO_MARKERS,
+    Duration,
+    Extent,
+    Markers,
+    Position,
+    Timeline,
+    Window,
+    duration_to_data,
+    markers_problems,
+    markers_to_data,
+    parse_duration,
+    parse_position,
+    position_to_data,
+    timing_field_problems,
+    timing_problems,
+)
 
 SONG_KEYS = {"bpm", "tracks"}
-OPTIONAL_SONG_KEYS = {"regions", "meter"}
+OPTIONAL_SONG_KEYS = {"regions", "meter", "markers", "window", "preroll"}
+WINDOW_KEYS = {"start", "end"}
 METER_KEYS = {"beat", "bar"}
 OPTIONAL_METER_KEYS = {"end"}
 REGION_KEYS = {"start", "end", "text"}
 OPTIONAL_REGION_KEYS = {"deliberate"}
 TRACK_KEYS = {"name", "sound", "notes"}
 OPTIONAL_TRACK_KEYS = {"gain", "cc", "effects", "pitched"}
-NOTE_KEYS = {"beat", "pitch", "length", "velocity"}
+NOTE_KEYS = {"at", "pitch", "length", "velocity"}
 CC_KEYS = {"beat", "control", "value"}
 OPTIONAL_CC_KEYS = {"shape"}
 
@@ -118,6 +138,10 @@ class Song:
     regions: Regions = NO_REGIONS
     # The declared bars, which no render or key uses.
     meter: Meter = NO_METER
+    # The timeline's named positions, delivered window, and lead-in before the window.
+    markers: Markers = NO_MARKERS
+    window: Window | None = None
+    preroll: Duration | None = None
 
     def __post_init__(self) -> None:
         values = {
@@ -125,10 +149,21 @@ class Song:
             "tracks": self.tracks,
             "regions": self.regions,
             "meter": self.meter,
+            "markers": self.markers,
+            "window": self.window,
+            "preroll": self.preroll,
         }
         if problems := _song_problems(values, "Song"):
             raise SongError(problems)
         object.__setattr__(self, "tracks", tuple(self.tracks))
+
+    @cached_property
+    def timeline(self) -> Timeline:
+        """The song's tempo, markers, window, preroll, and events as the one converter of
+        positions to time and samples."""
+        return Timeline(
+            self.bpm, self.markers, self.window, self.preroll, tuple(_song_extents(self.tracks))
+        )
 
     def graph(self) -> Graph:
         """Compile the song to its graph: each track's node followed by its effect chain, wired
@@ -178,7 +213,17 @@ class Song:
             wires=tuple(wires),
             regions=self.regions,
             meter=self.meter,
+            markers=self.markers,
+            window=self.window,
+            preroll=self.preroll,
         )
+
+
+def _song_extents(tracks: Sequence[Track], where: str = "Song") -> list[Extent]:
+    """Return the extents of the tracks' events, located at `<where>.tracks[<index>]`."""
+    return timed_extents(
+        [(field_path(where, f"tracks[{index}]"), track) for index, track in enumerate(tracks)]
+    )
 
 
 def _leaf_flags(recipes: Sequence[str]) -> Sequence[tuple[bool, str]]:
@@ -209,11 +254,19 @@ class TrackData(TypedDict):
     pitched: NotRequired[bool]
 
 
+class WindowData(TypedDict):
+    start: float | str
+    end: float | str
+
+
 class SongData(TypedDict):
     bpm: float
     tracks: list[TrackData]
     regions: NotRequired[RegionsData]
     meter: NotRequired[MeterData]
+    markers: NotRequired[dict[str, float | str]]
+    window: NotRequired[WindowData]
+    preroll: NotRequired[float | str]
 
 
 def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
@@ -223,6 +276,7 @@ def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
         problems += regions_field_problems(values["regions"], where)
     if "meter" in values:
         problems += meter_field_problems(values["meter"], where)
+    problems += timing_field_problems(values["markers"], values["window"], values["preroll"], where)
     tracks = values["tracks"]
     if isinstance(tracks, list | tuple):
         items = cast("Sequence[object]", tracks)
@@ -234,7 +288,16 @@ def _song_problems(values: Mapping[str, object], where: str) -> list[str]:
         problems += duplicate_name_problems([t for t in items if isinstance(t, Track)], where)
         bpm = values["bpm"]
         if not problems and is_number(bpm):
-            problems += length_problems(bpm, [t for t in items if isinstance(t, Track)], where)
+            regions, window = cast("Regions", values["regions"]), values["window"]
+            problems += timing_problems(
+                bpm,
+                cast("Markers", values["markers"]),
+                cast("Window | None", window),
+                cast("Duration | None", values["preroll"]),
+                _song_extents(cast("Sequence[Track]", items), where),
+                region_layers(regions, where),
+                where,
+            )
     return problems
 
 
@@ -273,14 +336,19 @@ def _parse_note(value: object, where: str, problems: list[str]) -> Note | None:
 
     field_problems = note_problems(_present(data, NOTE_KEYS), where)
     problems += field_problems
-    beat, pitch = data.get("beat"), data.get("pitch")
+    at, pitch = data.get("at"), data.get("pitch")
     length, velocity = data.get("length"), data.get("velocity")
     # These fail only when a problem was reported. A missing key reads as None.
     if field_problems or not (
-        is_number(beat) and is_number(pitch) and is_number(length) and is_int(velocity)
+        at is not None and is_number(pitch) and length is not None and is_int(velocity)
     ):
         return None
-    return Note(beat=beat, pitch=pitch, length=length, velocity=velocity)
+    return Note(
+        at=parse_position(at, f"{where}.at"),
+        pitch=pitch,
+        length=parse_duration(length, f"{where}.length"),
+        velocity=velocity,
+    )
 
 
 def _parse_control_change(value: object, where: str, problems: list[str]) -> ControlChange | None:
@@ -380,13 +448,18 @@ def _parse_region(value: object, where: str, problems: list[str]) -> Region | No
     deliberate = data.get("deliberate", False)
     # These fail only when a problem was reported. A missing key reads as None.
     if field_problems or not (
-        is_number(start)
-        and is_number(end)
+        start is not None
+        and end is not None
         and isinstance(text, str)
         and isinstance(deliberate, bool)
     ):
         return None
-    return Region(start=start, end=end, text=text, deliberate=deliberate)
+    return Region(
+        start=parse_position(start, f"{where}.start"),
+        end=parse_position(end, f"{where}.end"),
+        text=text,
+        deliberate=deliberate,
+    )
 
 
 def _parse_regions(value: object, problems: list[str]) -> Regions:
@@ -451,6 +524,46 @@ def _parse_meter(value: object, problems: list[str]) -> Meter:
     return NO_METER if len(problems) > before else Meter([span for _, span in valid])
 
 
+def _parse_markers(value: object, problems: list[str]) -> Markers:
+    """Parse a song's markers, reporting every problem at its path, such as `markers.slam`."""
+    if problems_found := markers_problems(value, "markers"):
+        problems += problems_found
+        return NO_MARKERS
+    return Markers(cast("Mapping[str, object]", value))
+
+
+def _parse_window(value: object, problems: list[str]) -> Window | None:
+    """Parse a song's window, reporting every problem at its path, such as `window.end`."""
+    data = _mapping(value)
+    if data is None:
+        problems.append(f"window: must be a mapping with start and end, got {value!r}")
+        return None
+    before = len(problems)
+    _check_keys(data, WINDOW_KEYS, "window", problems)
+    start, end = data.get("start"), data.get("end")
+    first = _parse_position(start, "window.start", problems) if "start" in data else None
+    last = _parse_position(end, "window.end", problems) if "end" in data else None
+    if len(problems) > before or first is None or last is None:
+        return None
+    return Window(start=first, end=last)
+
+
+def _parse_position(value: object, where: str, problems: list[str]) -> Position | None:
+    try:
+        return parse_position(value, where)
+    except SongError as error:
+        problems += error.problems
+        return None
+
+
+def _parse_preroll(value: object, problems: list[str]) -> Duration | None:
+    try:
+        return parse_duration(value, "preroll")
+    except SongError as error:
+        problems += error.problems
+        return None
+
+
 def parse_song(value: object) -> Song:
     """Validate loaded song data, reporting every problem found rather than only the first."""
     data = _mapping(value)
@@ -472,14 +585,33 @@ def parse_song(value: object) -> Song:
     problems += duplicate_name_problems(tracks, "")
     regions = _parse_regions(data["regions"], problems) if "regions" in data else Regions()
     meter = _parse_meter(data["meter"], problems) if "meter" in data else NO_METER
+    markers = _parse_markers(data["markers"], problems) if "markers" in data else NO_MARKERS
+    window = _parse_window(data["window"], problems) if "window" in data else None
+    preroll = _parse_preroll(data["preroll"], problems) if "preroll" in data else None
 
     bpm = data.get("bpm")
     # `bpm` fails `is_number` only when a problem was reported.
     if problems or not is_number(bpm):
         raise SongError(problems)
-    if problems := length_problems(bpm, tracks, "song"):
+    if problems := timing_problems(
+        bpm,
+        markers,
+        window,
+        preroll,
+        _song_extents(tracks, ""),
+        region_layers(regions, ""),
+        "",
+    ):
         raise SongError(problems)
-    return Song(bpm=bpm, tracks=tuple(tracks), regions=regions, meter=meter)
+    return Song(
+        bpm=bpm,
+        tracks=tuple(tracks),
+        regions=regions,
+        meter=meter,
+        markers=markers,
+        window=window,
+        preroll=preroll,
+    )
 
 
 def _track_to_data(track: Track) -> TrackData:
@@ -519,4 +651,13 @@ def song_to_data(song: Song) -> SongData:
     # A song without a meter keeps the record text it had before meter existed.
     if song.meter:
         data["meter"] = meter_to_data(song.meter)
+    if song.markers:
+        data["markers"] = markers_to_data(song.markers)
+    if song.window is not None:
+        data["window"] = {
+            "start": position_to_data(song.window.start),
+            "end": position_to_data(song.window.end),
+        }
+    if song.preroll is not None:
+        data["preroll"] = duration_to_data(song.preroll)
     return data

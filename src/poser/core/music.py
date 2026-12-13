@@ -14,7 +14,18 @@ from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import Literal
 
+from poser.core.errors import SongError
 from poser.core.song import Note, is_int, is_number
+from poser.core.timeline import (
+    Beats,
+    Duration,
+    DurationLike,
+    PositionLike,
+    parse_duration,
+    parse_position,
+    position_text,
+    shift,
+)
 
 NOTE_NAME = re.compile(r"([A-Ga-g])([#b]*)(-1|[0-9])")
 LETTER_SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -148,60 +159,92 @@ def swing(notes: Iterable[Note], ratio: float, grid: float = 0.5) -> tuple[Note,
         raise ValueError(f"swing grid {grid} must be a positive number of beats")
     pair = 2 * grid
     swung = []
-    for note in notes:
-        start = math.floor(note.beat / pair) * pair
-        off_beat = abs(note.beat - start - grid) < SWING_TOLERANCE
-        swung.append(replace(note, beat=start + ratio * pair) if off_beat else note)
+    for note in _given_notes(notes, "swing"):
+        if not isinstance(note.at, Beats):
+            raise ValueError(
+                f"swing needs notes placed in beats; the note at {position_text(note.at)} is not"
+            )
+        beat = note.at.value
+        start = math.floor(beat / pair) * pair
+        off_beat = abs(beat - start - grid) < SWING_TOLERANCE
+        swung.append(replace(note, at=Beats(start + ratio * pair)) if off_beat else note)
     return tuple(swung)
 
 
 def humanize(
-    notes: Iterable[Note], seed: int, velocity: int = 0, timing: float = 0.0
+    notes: Iterable[Note], seed: int, velocity: int = 0, timing: DurationLike = 0.0
 ) -> tuple[Note, ...]:
-    """Add seeded uniform offsets of up to `velocity` steps and `timing` beats to each note.
+    """Add seeded uniform offsets of up to `velocity` steps and `timing` to each note.
 
-    Each note draws its velocity offset, then its timing offset, in input order, so a seed always
-    gives the same result. Both come from `Random.random`, whose sequence for a seed Python keeps
-    stable across versions. Velocities clamp to 1 to 127 and beats to 0 or later.
+    `timing` is a number of beats or a duration such as `"20ms"`, and each note moves in that
+    unit, so a note placed in the other unit raises. Each note draws its velocity offset, then its
+    timing offset, in input order, so a seed always gives the same result. Both come from
+    `Random.random`, whose sequence for a seed Python keeps stable across versions. Velocities clamp
+    to 1 to 127; a position may move before 0, as the timeline's render start allows.
     """
     rng = random.Random(_require_int(seed, "humanize seed"))
     if _require_int(velocity, "velocity spread") < 0:
         raise ValueError(f"velocity spread {velocity} must not be negative")
-    if _require_number(timing, "timing spread") < 0:
-        raise ValueError(f"timing spread {timing} must not be negative")
+    spread = _duration(timing, "timing spread", allow_zero=True)
     result = []
-    for note in notes:
+    for note in _given_notes(notes, "humanize"):
         offset = math.floor(rng.random() * (2 * velocity + 1)) - velocity
         new_velocity = min(127, max(1, note.velocity + offset))
-        new_beat = max(0.0, note.beat + timing * (2 * rng.random() - 1))
-        result.append(replace(note, beat=new_beat, velocity=new_velocity))
+        draw = 2 * rng.random() - 1
+        at = note.at
+        if spread.value:
+            amount = type(spread)(spread.value * draw)
+            try:
+                at = shift(note.at, amount)
+            except ValueError as error:
+                raise ValueError(f"humanize: {error}") from error
+        result.append(replace(note, at=at, velocity=new_velocity))
     return tuple(result)
+
+
+def _duration(value: DurationLike, what: str, *, allow_zero: bool) -> Duration:
+    """Return a duration, or raise ValueError naming `what`."""
+    try:
+        duration = parse_duration(value, what)
+    except SongError as error:
+        raise ValueError(str(error)) from error
+    if not allow_zero and duration.value <= 0:
+        raise ValueError(f"{what}: must be positive, got {value!r}")
+    return duration
 
 
 def notes(
     pitches: Iterable[float],
-    beat: float,
-    length: float,
+    at: PositionLike,
+    length: DurationLike,
     velocity: int,
-    step: float | None = None,
+    step: DurationLike | None = None,
 ) -> tuple[Note, ...]:
-    """Place pitches from `beat`: together as a chord, or `step` beats apart as a line.
+    """Place pitches from `at`: together as a chord, or `step` apart as a line.
 
-    A pitch is any number from 0 to 127, such as 60.5 for a quarter tone above middle C.
+    `at` is a position and `length` and `step` are durations, each a number of beats or text such
+    as `"250ms"`. A step is in the unit of `at`, so a step in the other unit raises. A pitch is any
+    number from 0 to 127, such as 60.5 for a quarter tone above middle C.
     """
-    if _require_number(beat, "beat") < 0:
-        raise ValueError(f"beat {beat} must not be negative")
-    if _require_number(length, "length") <= 0:
-        raise ValueError(f"length {length} must be positive")
+    try:
+        start = parse_position(at, "at")
+    except SongError as error:
+        raise ValueError(str(error)) from error
+    span = _duration(length, "length", allow_zero=False)
     if not 1 <= _require_int(velocity, "velocity") <= 127:
         raise ValueError(f"velocity {velocity} must be from 1 to 127")
-    if step is not None and _require_number(step, "step") < 0:
-        raise ValueError(f"step {step} must not be negative")
+    gap = None if step is None else _duration(step, "step", allow_zero=True)
     placed = _check_pitch_numbers(list(pitches), "notes")
-    return tuple(
-        Note(beat=beat + (step or 0) * index, pitch=value, length=length, velocity=velocity)
-        for index, value in enumerate(placed)
-    )
+    result: list[Note] = []
+    for index, value in enumerate(placed):
+        position = start
+        if gap is not None and index:
+            try:
+                position = shift(start, type(gap)(gap.value * index))
+            except ValueError as error:
+                raise ValueError(f"notes: {error}") from error
+        result.append(Note(at=position, pitch=value, length=span, velocity=velocity))
+    return tuple(result)
 
 
 def _given_notes(notes: Iterable[Note], helper: str) -> tuple[Note, ...]:
@@ -219,7 +262,7 @@ def _moved(notes: Sequence[Note], results: Sequence[float], helper: str) -> tupl
     for note, result in zip(notes, results, strict=True):
         if not 0 <= result <= 127:
             raise ValueError(
-                f"{helper} moves the note at beat {note.beat} from pitch {note.pitch} to "
+                f"{helper} moves the note at {position_text(note.at)} from pitch {note.pitch} to "
                 f"{result}, outside 0 to 127"
             )
     return tuple(replace(note, pitch=result) for note, result in zip(notes, results, strict=True))
@@ -292,7 +335,8 @@ def transpose_degrees(
         first = off[0]
         counted = "1 note is" if len(off) == 1 else f"{len(off)} notes are"
         raise ValueError(
-            f"{counted} off the scale, first at beat {first.beat} with pitch {first.pitch}; "
+            f"{counted} off the scale, first at {position_text(first.at)} "
+            f"with pitch {first.pitch}; "
             f'pass off_scale="below" to move each by the same amount as the scale note below it'
         )
     return _moved(given, results, "transpose_degrees")

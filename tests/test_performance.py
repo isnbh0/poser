@@ -20,7 +20,7 @@ from poser.core.performance import (
     performance_to_data,
 )
 from poser.core.song import ControlChange, Note, Song, Track
-from poser.core.timeline import TAIL_S
+from poser.core.timeline import TAIL_S, Beats, Markers, Window
 
 
 def make_song(*tracks: Track, bpm: float = 120) -> Song:
@@ -470,3 +470,72 @@ def test_perform_for_refuses_a_fraction_only_on_a_semitone_instrument() -> None:
     ]:
         song = make_song(track)
         assert perform_for(song.graph(), track, pitches) == perform(song.graph(), track)
+
+
+# Positions: events fall relative to the render start
+
+
+def test_a_note_in_seconds_plays_at_its_sample() -> None:
+    track = make_track("lead", Note(at="250ms", pitch=60, length="500ms", velocity=100))
+    assert note_events(track) == [("note_on", 60, 12000), ("note_off", 60, 36000)]
+
+
+def test_a_note_at_a_marker_plays_at_the_marker() -> None:
+    track = make_track("lead", Note(at="slam + 250ms", pitch=60, length=1, velocity=100))
+    song = Song(120, (track,), markers=Markers({"slam": 2}))
+    performance = performed(track, song)
+    assert [(e.sample, e.pitch) for e in performance.events if isinstance(e, NoteOn | NoteOff)] == [
+        (48000 + 12000, 60),
+        (48000 + 12000 + 24000, 60),
+    ]
+
+
+def test_events_are_relative_to_the_render_start() -> None:
+    track = make_track("lead", Note(at=-1, pitch=60, length=2, velocity=100))
+    song = Song(120, (track,), window=Window(0, 4))
+    performance = performed(track, song)
+    assert [(e.sample, e.pitch) for e in performance.events if isinstance(e, NoteOn | NoteOff)] == [
+        (0, 60),
+        (48000, 60),
+    ]
+    assert performance.samples == 24000 + 4 * 24000
+
+
+def test_a_preroll_shifts_every_event_later() -> None:
+    track = make_track("lead", Note(at=0, pitch=60, length=1, velocity=100))
+    song = Song(120, (track,), preroll=Beats(2))
+    performance = performed(track, song)
+    assert [(e.sample, e.pitch) for e in performance.events if isinstance(e, NoteOn | NoteOff)] == [
+        (48000, 60),
+        (72000, 60),
+    ]
+
+
+def test_a_note_still_sounding_at_the_render_end_gets_no_note_off() -> None:
+    track = make_track("lead", Note(at=1, pitch=60, length=8, velocity=100))
+    song = Song(120, (track,), window=Window(0, 2))
+    performance = performed(track, song)
+    assert performance.samples == 48000
+    assert [type(e) for e in performance.events] == [NoteOn]
+    assert performance.events[0].sample == 24000
+
+
+def test_a_note_ending_exactly_at_the_render_end_gets_no_note_off() -> None:
+    track = make_track("lead", Note(at=1, pitch=60, length=1, velocity=100))
+    song = Song(120, (track,), window=Window(0, 2))
+    assert [type(e) for e in performed(track, song).events] == [NoteOn]
+    shorter = make_track("lead", Note(at=1, pitch=60, length=0.999, velocity=100))
+    assert [type(e) for e in performed(shorter, song).events] == [NoteOn, NoteOff]
+
+
+def test_controller_events_outside_the_render_are_dropped() -> None:
+    track = cc_track(
+        ControlChange(beat=0, control=1, value=1),
+        ControlChange(beat=1, control=1, value=2),
+        ControlChange(beat=5, control=1, value=3),
+    )
+    song = Song(120, (track,), window=Window(0, 2))
+    controls = [
+        (e.sample, e.value) for e in performed(track, song).events if isinstance(e, Control)
+    ]
+    assert controls == [(0, 1), (24000, 2)]

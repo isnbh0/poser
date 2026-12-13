@@ -18,7 +18,7 @@ from poser.core.song import Note, Song, Track
 
 DELAY_S = 0.05
 SONG_ID = SongId("songs/demo.yaml")
-NOTE = (Note(beat=0, pitch=60, length=1, velocity=100),)
+NOTE = (Note(at=0, pitch=60, length=1, velocity=100),)
 # One beat at 120 BPM (0.5 s) plus the fixed 2 s tail, per unit.
 UNIT_AUDIO_SECONDS = 2.5
 SUMMARY = r"rendered 2 units \(5\.0s audio\) in \d+\.\ds \(\d+\.\dx realtime\)"

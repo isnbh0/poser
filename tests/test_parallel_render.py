@@ -50,7 +50,7 @@ from poser.core.statuses import StemStatus
 from poser.core.watching import Watch
 
 SONG_ID = SongId("songs/demo.yaml")
-NOTE = (Note(beat=0, pitch=60, length=1, velocity=100),)
+NOTE = (Note(at=0, pitch=60, length=1, velocity=100),)
 SOUNDS = ("one", "two", "three", "four")
 KEY = "d" * 64  # A unit key's shape: 64 lowercase hex digits.
 

@@ -50,8 +50,8 @@ WAV, PNG, NPY, YAML = Suffix(".wav"), Suffix(".png"), Suffix(".npy"), Suffix(".y
 KEY_A, KEY_B, KEY_C = "a" * 64, "b" * 64, "c" * 64
 RECORD_A, RECORD_B, RECORD_C = "d" * 64, "e" * 64, "f" * 64
 SONG_ID = SongId("songs/demo.yaml")
-BAR = (Note(beat=0, pitch=60, length=4, velocity=100),)
-LONG_BAR = (Note(beat=0, pitch=60, length=8, velocity=100),)
+BAR = (Note(at=0, pitch=60, length=4, velocity=100),)
+LONG_BAR = (Note(at=0, pitch=60, length=8, velocity=100),)
 
 
 class WriteInterruptedError(Exception):
@@ -575,7 +575,7 @@ class SongRunner:
 
 def two_track_song(pitch: int = 60, bass_bar: tuple[Note, ...] | None = None) -> Song:
     """A lead and a pad bass; `bass_bar` replaces the bass's notes, as a different length."""
-    bar = bass_bar if bass_bar is not None else (Note(beat=0, pitch=pitch, length=4, velocity=100),)
+    bar = bass_bar if bass_bar is not None else (Note(at=0, pitch=pitch, length=4, velocity=100),)
     return Song(bpm=120, tracks=(Track("lead", "fake", BAR), Track("bass", "fake:pad", bar)))
 
 

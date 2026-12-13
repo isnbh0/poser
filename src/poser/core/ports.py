@@ -883,8 +883,9 @@ class Measurer(Protocol):
         ...
 
     def measure(self, audio: "Audio") -> "Levels":
-        """Return the audio's levels. Precondition: `audio` is at least `timeline.TAIL_S` long,
-        as every stem and mix is."""
+        """Return the audio's levels. Precondition: `audio` holds at least one frame, as
+        every stem and mix does. A measurement that needs more audio, such as integrated loudness
+        below the 400 ms gating block, reports None."""
         ...
 
 
@@ -904,8 +905,8 @@ class Visualizer(Protocol):
         ...
 
     def draw(self, audio: "Audio", path: Path, title: str) -> None:
-        """Write an image of the audio to `path`, whose parent exists. Precondition: `audio` is
-        at least `timeline.TAIL_S` long, as every stem and mix is."""
+        """Write an image of the audio to `path`, whose parent exists. Precondition: `audio` holds
+        at least one frame, as every stem and mix does."""
         ...
 
 

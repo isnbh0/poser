@@ -6,7 +6,8 @@ from itertools import pairwise
 from poser.core.graph import Graph
 from poser.core.names import NodeName
 from poser.core.rules import (
-    Note,
+    BeatNote,
+    beat_note,
     duplicate_name_problems,
     is_number,
     song_field_problems,
@@ -18,18 +19,18 @@ class PianoRollPanel:
     """One named note panel. Invalid names or note collections raise ValueError."""
 
     name: str
-    notes: tuple[Note, ...]
+    notes: tuple[BeatNote, ...]
 
     def __post_init__(self) -> None:
         if (problem := NodeName.problem(self.name)) is not None:
             raise ValueError(f"the panel name {problem}")
         if not isinstance(self.notes, list | tuple):
-            raise ValueError("Panel notes must be a list or tuple of Note values")
+            raise ValueError("Panel notes must be a list or tuple of BeatNote values")
         for note in self.notes:
-            if not isinstance(note, Note):
-                raise ValueError("Panel notes must contain only Note values")
-            if not is_number(note.beat + note.length):
-                raise ValueError("Note end must be finite")
+            if not isinstance(note, BeatNote):
+                raise ValueError("Panel notes must contain only BeatNote values")
+            if not (is_number(note.start) and is_number(note.end) and note.end > note.start):
+                raise ValueError("Note start and end must be finite, with the end after the start")
         object.__setattr__(self, "notes", tuple(self.notes))
 
 
@@ -66,11 +67,15 @@ class PianoRoll:
 
 
 def project_piano_roll(graph: Graph) -> PianoRoll:
-    """Project the track nodes' authored notes and the declared bar starts, without consulting
-    instruments."""
-    last = graph.timeline.end_beat
+    """Project the track nodes' authored notes in beats, including notes before beat 0, and the
+    declared bar starts, without consulting instruments."""
+    timeline = graph.timeline
+    last = timeline.end_beat
     return PianoRoll(
         graph.bpm,
-        tuple(PianoRollPanel(node.name, node.notes) for node in graph.instrument_nodes),
+        tuple(
+            PianoRollPanel(node.name, tuple(beat_note(timeline, note) for note in node.notes))
+            for node in graph.instrument_nodes
+        ),
         tuple(bar.beat for bar in graph.meter.bars(last)),
     )
