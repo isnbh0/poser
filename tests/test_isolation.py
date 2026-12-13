@@ -260,9 +260,10 @@ def test_a_worker_that_reports_nothing_is_stopped_in_the_start_phase(workers: Mo
 
 
 def test_a_worker_that_keeps_reporting_outlives_its_quiet_allowance(workers: ModuleType) -> None:
-    """Each step is shorter than the quiet allowance, and the steps together are longer."""
-    job: JsonValue = {"steps": 8, "seconds": 0.2}
-    assert run_isolated(target(workers, "steps"), job, quiet(work_s=0.8)) == {"done": True}
+    """Each step is much shorter than the quiet allowance, leaving room for a loaded runner, and
+    the steps together are longer."""
+    job: JsonValue = {"steps": 12, "seconds": 0.25}
+    assert run_isolated(target(workers, "steps"), job, quiet(work_s=2.0)) == {"done": True}
 
 
 def test_a_worker_that_stops_reporting_is_stopped_where_its_last_marker_left_it(
