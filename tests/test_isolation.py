@@ -326,6 +326,25 @@ def test_half_a_marker_waits_for_its_newline(workers: ModuleType) -> None:
     assert run_isolated(target(workers, "half_a_marker"), job, PATIENT) == {"done": True}
 
 
+def test_the_parent_opens_the_progress_file_once_for_the_whole_wait(
+    workers: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An open per wait slice would give an interrupt, in every slice, a moment after the open
+    and before anything owns the file, and an interrupt there leaves the file unclosed."""
+    real = cast("Callable[..., object]", Path.open)
+    opened: list[str] = []
+
+    def counting(path: Path, mode: str = "r", *args: object, **kwargs: object) -> object:
+        if path.name == "progress.jsonl" and "r" in mode:
+            opened.append(mode)
+        return real(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting)
+    job: JsonValue = {"steps": 5, "seconds": 0.1}
+    assert run_isolated(target(workers, "steps"), job, PATIENT) == {"done": True}
+    assert opened == ["rb"]
+
+
 def test_run_isolated_without_a_watch_waits(workers: ModuleType) -> None:
     assert run_isolated(target(workers, "sleep"), {"seconds": 1.5}, None) == {"slept": 1.5}
 

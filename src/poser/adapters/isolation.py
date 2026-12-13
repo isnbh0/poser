@@ -262,11 +262,12 @@ def run_isolated(target: WorkerTarget, job: JsonValue, watch: Watch | None) -> J
             str(result_path),
             str(progress_path),
         ]
-        progress = None if watch is None else _Progress(progress_path, watch)
-        if sys.platform == "win32":
-            returncode = _run_in_job(command, stderr_path, result_path, progress, cwd)
-        else:
-            returncode = _run_in_group(command, stderr_path, progress, cwd)
+        with progress_path.open("rb", buffering=0) as progress_file:
+            progress = None if watch is None else _Progress(progress_file, watch)
+            if sys.platform == "win32":
+                returncode = _run_in_job(command, stderr_path, result_path, progress, cwd)
+            else:
+                returncode = _run_in_group(command, stderr_path, progress, cwd)
 
         if returncode != 0:
             # Native code in the worker can write any bytes to its stderr.
@@ -305,11 +306,13 @@ def _malformed(what: str) -> WorkerCrashedError:
 class _Progress:
     """The parent's view of one worker's progress: its markers so far, applied to its watch.
 
-    Built just before the worker is spawned, which is when its watched time starts.
+    Built just before the worker is spawned, which is when its watched time starts. It reads
+    through `file`, the progress file opened once for the whole wait, so no wait slice opens a
+    file that an interrupt could leave unclosed.
     """
 
-    def __init__(self, path: Path, watch: Watch) -> None:
-        self._path = path
+    def __init__(self, file: io.FileIO, watch: Watch) -> None:
+        self._file = file
         self._offset = 0
         self._stopwatch = Stopwatch(time.monotonic())
         self._watcher = Watcher(watch, 0.0)
@@ -317,9 +320,8 @@ class _Progress:
     def _take(self, watched: float) -> None:
         """Give the watcher the file's new complete lines, as markers observed at `watched`. A
         trailing line without its newline waits for the next read."""
-        with self._path.open("rb") as file:
-            file.seek(self._offset)
-            new = file.read()
+        self._file.seek(self._offset)
+        new = self._file.readall()
         complete = new[: new.rfind(b"\n") + 1]
         self._offset += len(complete)
         for line in complete.splitlines():
@@ -666,16 +668,17 @@ class PooledWorker:
             assert stdin is not None  # noqa: S101 - stdin is a pipe by construction.
             stdin.write(spec.encode("utf-8") + b"\n")
             stdin.flush()
-            progress = None if watch is None else _Progress(progress_path, watch)
-            try:
-                marker = self._await_marker(progress)
-            except WorkerTimedOutError:
-                # The watch stopped this worker, as the fresh path stops one that passes its
-                # watch; its set replaces it.
-                self.kill()
-                raise
-            except WorkerCrashedError as error:
-                raise _WorkerDiedError(str(error)) from error
+            with progress_path.open("rb", buffering=0) as progress_file:
+                progress = None if watch is None else _Progress(progress_file, watch)
+                try:
+                    marker = self._await_marker(progress)
+                except WorkerTimedOutError:
+                    # The watch stopped this worker, as the fresh path stops one that passes its
+                    # watch; its set replaces it.
+                    self.kill()
+                    raise
+                except WorkerCrashedError as error:
+                    raise _WorkerDiedError(str(error)) from error
             if marker == "error":
                 raise WorkerCrashedError(self._crash_message("worker job failed"))
             result: object = self._read_result(result_path)
